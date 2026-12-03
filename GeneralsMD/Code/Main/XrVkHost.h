@@ -161,6 +161,7 @@ static const char *const kXrVkHandVert =
 	"layout(location=0) in vec3 aPosition;\n"
 	"layout(location=1) in vec4 aShape;\n"
 	"layout(location=0) out vec4 vShape;\n"
+	"invariant gl_Position;\n" // the ghost's colour pass tests depth EQUAL against its depth pass
 	"void main(){\n"
 	"  gl_Position=uMVP*vec4(aPosition,1.0);vShape=aShape;\n"
 	XR_VK_CLIP_GLSL

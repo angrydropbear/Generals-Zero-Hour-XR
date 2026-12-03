@@ -110,6 +110,11 @@ struct XrDiagHud {
 
 	// Leaves the texture bound on unit 2, like every other panel upload.
 	void upload() {
+		// GeneralsX @feature Vulkan 04/12/2026 In a Vulkan session the texture is the backend's.
+		if(g_xrVk.active) {
+			texture=gxvk_HostTexture(texture,XrDiagCanvas::kWidth,XrDiagCanvas::kHeight,canvas.rgba.data(),0);
+			allocated=texture!=0;return;
+		}
 		if(!texture) {xr_glGenTextures(1,&texture);allocated=false;}
 		xr_glActiveTexture(GL_TEXTURE2);xr_glBindTexture(GL_TEXTURE_2D,texture);
 		xr_glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);xr_glPixelStorei(GL_UNPACK_ALIGNMENT,4);
@@ -123,7 +128,8 @@ struct XrDiagHud {
 		} else xr_glTexSubImage2D(GL_TEXTURE_2D,0,0,0,XrDiagCanvas::kWidth,XrDiagCanvas::kHeight,GL_RGBA,GL_UNSIGNED_BYTE,canvas.rgba.data());
 	}
 	void shutdown() {
-		if(texture) xr_glDeleteTextures(1,&texture);
+		if(texture && g_xrVk.active) gxvk_HostDeleteTexture(texture);
+		else if(texture) xr_glDeleteTextures(1,&texture);
 		texture=0;allocated=visible=false;metricsOn=false;
 	}
 };

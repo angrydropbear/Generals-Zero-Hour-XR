@@ -29,6 +29,9 @@
 
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
+// GeneralsX @feature Vulkan 04/12/2026 The same host holds a Vulkan session
+// instead when the game runs on the native Vulkan backend (g_xrVk.active).
+#define XR_USE_GRAPHICS_API_VULKAN
 
 #include <jni.h>
 #include <android/log.h>
@@ -37,6 +40,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h> // GL_EXT_texture_filter_anisotropic tokens
+#include <vulkan/vulkan.h> // types for OpenXR's Vulkan structures only: nothing of Vulkan is called from here
 
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -57,6 +61,10 @@
 // the COM compat headers this TU deliberately doesn't include).
 extern "C" void d3d8gles_InvalidateCachedState();
 extern "C" void d3d8gles_RequireXRFullWorld();
+extern "C" bool d3d8gles_UseNativeVulkan();
+// GeneralsX @feature Vulkan 04/12/2026 The host's drawing through the Vulkan
+// backend, and g_xrVk: whether this session uses it.
+#include "XrVkHost.h"
 
 #define GX_XR_TAG "gx-xr"
 // Dual logging: logcat (live) AND stderr (lands in generals-xr-stderr.log
@@ -405,6 +413,7 @@ struct XrHello {
 	struct ViewSwapchain {
 		XrSwapchain handle = XR_NULL_HANDLE;
 		std::vector<XrSwapchainImageOpenGLESKHR> images;
+		std::vector<XrSwapchainImageVulkan2KHR> vkImages; // a Vulkan session's, instead
 	};
 	ViewSwapchain swapchains[2];
 	int64_t swapchainFormat = 0;
@@ -578,6 +587,100 @@ static bool hasExtension(const char *name)
 	return false;
 }
 
+// GeneralsX @feature Vulkan 04/12/2026 XR_KHR_vulkan_enable2: the runtime
+// creates the Vulkan instance and device itself, from the create-info the
+// backend would have used (gxvk_host.h), and adds what the headset needs.
+struct XrVkDeviceRequest {
+	XrInstance instance;
+	XrSystemId systemId;
+};
+static int xrVkCreateInstance(void *user, void *getInstanceProcAddr, const void *createInfo, void **instance)
+{
+	const auto *request = static_cast<const XrVkDeviceRequest *>(user);
+	PFN_xrCreateVulkanInstanceKHR create = nullptr;
+	xrGetInstanceProcAddr(request->instance, "xrCreateVulkanInstanceKHR", reinterpret_cast<PFN_xrVoidFunction *>(&create));
+	if (!create) return int(VK_ERROR_INITIALIZATION_FAILED);
+	XrVulkanInstanceCreateInfoKHR info = { XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR, nullptr };
+	info.systemId = request->systemId;
+	info.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+	info.vulkanCreateInfo = static_cast<const VkInstanceCreateInfo *>(createInfo);
+	VkInstance made = VK_NULL_HANDLE;
+	VkResult vulkanResult = VK_SUCCESS;
+	const XrResult r = create(request->instance, &info, &made, &vulkanResult);
+	if (!XR_SUCCEEDED(r) || vulkanResult != VK_SUCCESS) {
+		XR_LOGE("xrCreateVulkanInstanceKHR failed: xr=%d vk=%d", (int)r, (int)vulkanResult);
+		return int(vulkanResult != VK_SUCCESS ? vulkanResult : VK_ERROR_INITIALIZATION_FAILED);
+	}
+	*instance = made;
+	return int(VK_SUCCESS);
+}
+static int xrVkPhysicalDevice(void *user, void *instance, void **physicalDevice)
+{
+	const auto *request = static_cast<const XrVkDeviceRequest *>(user);
+	PFN_xrGetVulkanGraphicsDevice2KHR get = nullptr;
+	xrGetInstanceProcAddr(request->instance, "xrGetVulkanGraphicsDevice2KHR", reinterpret_cast<PFN_xrVoidFunction *>(&get));
+	if (!get) return int(VK_ERROR_INITIALIZATION_FAILED);
+	XrVulkanGraphicsDeviceGetInfoKHR info = { XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR, nullptr };
+	info.systemId = request->systemId;
+	info.vulkanInstance = static_cast<VkInstance>(instance);
+	VkPhysicalDevice device = VK_NULL_HANDLE;
+	const XrResult r = get(request->instance, &info, &device);
+	if (!XR_SUCCEEDED(r)) {
+		XR_LOGE("xrGetVulkanGraphicsDevice2KHR failed: %d", (int)r);
+		return int(VK_ERROR_INITIALIZATION_FAILED);
+	}
+	*physicalDevice = device;
+	return int(VK_SUCCESS);
+}
+static int xrVkCreateDevice(void *user, void *getInstanceProcAddr, void *physicalDevice, const void *createInfo, void **device)
+{
+	const auto *request = static_cast<const XrVkDeviceRequest *>(user);
+	PFN_xrCreateVulkanDeviceKHR create = nullptr;
+	xrGetInstanceProcAddr(request->instance, "xrCreateVulkanDeviceKHR", reinterpret_cast<PFN_xrVoidFunction *>(&create));
+	if (!create) return int(VK_ERROR_INITIALIZATION_FAILED);
+	XrVulkanDeviceCreateInfoKHR info = { XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR, nullptr };
+	info.systemId = request->systemId;
+	info.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+	info.vulkanPhysicalDevice = static_cast<VkPhysicalDevice>(physicalDevice);
+	info.vulkanCreateInfo = static_cast<const VkDeviceCreateInfo *>(createInfo);
+	VkDevice made = VK_NULL_HANDLE;
+	VkResult vulkanResult = VK_SUCCESS;
+	const XrResult r = create(request->instance, &info, &made, &vulkanResult);
+	if (!XR_SUCCEEDED(r) || vulkanResult != VK_SUCCESS) {
+		XR_LOGE("xrCreateVulkanDeviceKHR failed: xr=%d vk=%d", (int)r, (int)vulkanResult);
+		return int(vulkanResult != VK_SUCCESS ? vulkanResult : VK_ERROR_INITIALIZATION_FAILED);
+	}
+	*device = made;
+	return int(VK_SUCCESS);
+}
+// Fills the session's graphics binding. False (after logging why) if the
+// runtime or the backend could not produce a device.
+static bool xrVkBindSession(XrInstance instance, XrSystemId systemId, XrGraphicsBindingVulkan2KHR &binding)
+{
+	PFN_xrGetVulkanGraphicsRequirements2KHR getReqs = nullptr;
+	XR_CHECK(xrGetInstanceProcAddr(instance, "xrGetVulkanGraphicsRequirements2KHR",
+		reinterpret_cast<PFN_xrVoidFunction *>(&getReqs)),
+		"xrGetInstanceProcAddr(xrGetVulkanGraphicsRequirements2KHR)");
+	XrGraphicsRequirementsVulkan2KHR reqs = { XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR, nullptr };
+	XR_CHECK(getReqs(instance, systemId, &reqs), "xrGetVulkanGraphicsRequirements2KHR");
+	XR_LOG("Vulkan reqs: %d.%d to %d.%d", (int)XR_VERSION_MAJOR(reqs.minApiVersionSupported),
+		(int)XR_VERSION_MINOR(reqs.minApiVersionSupported), (int)XR_VERSION_MAJOR(reqs.maxApiVersionSupported),
+		(int)XR_VERSION_MINOR(reqs.maxApiVersionSupported));
+	XrVkDeviceRequest request = { instance, systemId };
+	const GXVkDeviceHooks hooks = { &request, xrVkCreateInstance, xrVkPhysicalDevice, xrVkCreateDevice };
+	GXVkDeviceInfo device = {};
+	if (!gxvk_CreateDevice(&hooks, &device)) {
+		XR_LOGE("the Vulkan backend could not create its device through the runtime");
+		return false;
+	}
+	binding.instance = static_cast<VkInstance>(device.instance);
+	binding.physicalDevice = static_cast<VkPhysicalDevice>(device.physicalDevice);
+	binding.device = static_cast<VkDevice>(device.device);
+	binding.queueFamilyIndex = device.queueFamily;
+	binding.queueIndex = device.queueIndex;
+	return true;
+}
+
 static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 {
 	// Loader init (Android): must precede every other xr call.
@@ -594,9 +697,13 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	XR_CHECK(initLoader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR *>(&loaderInfo)),
 		"xrInitializeLoaderKHR");
 
+	// GeneralsX @feature Vulkan 04/12/2026 The session's graphics API follows
+	// the backend the game was told to use (debug.gxvk.backend).
+	const bool vulkan = d3d8gles_UseNativeVulkan();
+	XR_LOG("V0 renderer: %s", vulkan ? "Vulkan (native backend, Vulkan OpenXR session)" : "OpenGL ES");
 	const char *wantExts[] = {
 		XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
-		XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
+		vulkan ? XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME : XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
 	};
 	for (size_t i = 0; i < sizeof(wantExts) / sizeof(wantExts[0]); i++) {
 		if (!hasExtension(wantExts[i])) {
@@ -715,26 +822,35 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	x.viewHeight = vcviews[0].recommendedImageRectHeight;
 	XR_LOG("per-eye: %ux%u", x.viewWidth, x.viewHeight);
 
+	// A Vulkan session keeps the EGL context too: nothing is shown through
+	// it, but the parts of this host not yet moved over (the keyboard's model,
+	// the GPU timer) still make and free their objects in it.
 	if (!initEgl(x))
 		return false;
 	if (!loadGlProcs())
 		return false;
 
-	// GLES requirements check.
-	PFN_xrGetOpenGLESGraphicsRequirementsKHR getGlesReqs = nullptr;
-	XR_CHECK(xrGetInstanceProcAddr(x.instance, "xrGetOpenGLESGraphicsRequirementsKHR",
-		reinterpret_cast<PFN_xrVoidFunction *>(&getGlesReqs)),
-		"xrGetInstanceProcAddr(xrGetOpenGLESGraphicsRequirementsKHR)");
-	XrGraphicsRequirementsOpenGLESKHR reqs = { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR, nullptr };
-	XR_CHECK(getGlesReqs(x.instance, systemId, &reqs), "xrGetOpenGLESGraphicsRequirementsKHR");
-	XR_LOG("GLES reqs: min %d.%d", (int)XR_VERSION_MAJOR(reqs.minApiVersionSupported),
-		(int)XR_VERSION_MINOR(reqs.minApiVersionSupported));
-
 	XrGraphicsBindingOpenGLESAndroidKHR binding = { XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR, nullptr };
-	binding.display = x.eglDisplay;
-	binding.config = x.eglConfig;
-	binding.context = x.eglContext;
+	XrGraphicsBindingVulkan2KHR vkBinding = { XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR, nullptr };
 	XrSessionCreateInfo sci = { XR_TYPE_SESSION_CREATE_INFO, &binding };
+	if (vulkan) {
+		if (!xrVkBindSession(x.instance, systemId, vkBinding))
+			return false;
+		sci.next = &vkBinding;
+	} else {
+		// GLES requirements check.
+		PFN_xrGetOpenGLESGraphicsRequirementsKHR getGlesReqs = nullptr;
+		XR_CHECK(xrGetInstanceProcAddr(x.instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+			reinterpret_cast<PFN_xrVoidFunction *>(&getGlesReqs)),
+			"xrGetInstanceProcAddr(xrGetOpenGLESGraphicsRequirementsKHR)");
+		XrGraphicsRequirementsOpenGLESKHR reqs = { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR, nullptr };
+		XR_CHECK(getGlesReqs(x.instance, systemId, &reqs), "xrGetOpenGLESGraphicsRequirementsKHR");
+		XR_LOG("GLES reqs: min %d.%d", (int)XR_VERSION_MAJOR(reqs.minApiVersionSupported),
+			(int)XR_VERSION_MINOR(reqs.minApiVersionSupported));
+		binding.display = x.eglDisplay;
+		binding.config = x.eglConfig;
+		binding.context = x.eglContext;
+	}
 	sci.systemId = systemId;
 	XR_CHECK(xrCreateSession(x.instance, &sci, &x.session), "xrCreateSession");
 
@@ -798,13 +914,16 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	std::vector<int64_t> formats(fmtCount);
 	XR_CHECK(xrEnumerateSwapchainFormats(x.session, fmtCount, &fmtCount, formats.data()),
 		"xrEnumerateSwapchainFormats");
+	// The same two formats under either API's name for them.
+	const int64_t wantSrgb = vulkan ? (int64_t)VK_FORMAT_R8G8B8A8_SRGB : (int64_t)GL_SRGB8_ALPHA8;
+	const int64_t wantPlain = vulkan ? (int64_t)VK_FORMAT_R8G8B8A8_UNORM : (int64_t)GL_RGBA8;
 	x.swapchainFormat = 0;
 	for (uint32_t i = 0; i < fmtCount; i++) {
-		if (formats[i] == (int64_t)GL_SRGB8_ALPHA8) { x.swapchainFormat = formats[i]; break; }
+		if (formats[i] == wantSrgb) { x.swapchainFormat = formats[i]; break; }
 	}
 	if (x.swapchainFormat == 0) {
 		for (uint32_t i = 0; i < fmtCount; i++) {
-			if (formats[i] == (int64_t)GL_RGBA8) { x.swapchainFormat = formats[i]; break; }
+			if (formats[i] == wantPlain) { x.swapchainFormat = formats[i]; break; }
 		}
 	}
 	if (x.swapchainFormat == 0) {
@@ -817,6 +936,8 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	for (int eye = 0; eye < 2; eye++) {
 		XrSwapchainCreateInfo swci = { XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr };
 		swci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		// Readable back, so an unattended run can save what the eyes were shown (debug.gxvk.capture).
+		if (vulkan) swci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
 		swci.format = x.swapchainFormat;
 		swci.sampleCount = 1;
 		swci.width = x.viewWidth;
@@ -829,11 +950,18 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 		uint32_t imgCount = 0;
 		XR_CHECK(xrEnumerateSwapchainImages(x.swapchains[eye].handle, 0, &imgCount, nullptr),
 			"xrEnumerateSwapchainImages(count)");
-		x.swapchains[eye].images.resize(imgCount,
-			{ XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR, nullptr });
-		XR_CHECK(xrEnumerateSwapchainImages(x.swapchains[eye].handle, imgCount, &imgCount,
-			reinterpret_cast<XrSwapchainImageBaseHeader *>(x.swapchains[eye].images.data())),
-			"xrEnumerateSwapchainImages");
+		if (vulkan) {
+			x.swapchains[eye].vkImages.resize(imgCount, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR, nullptr });
+			XR_CHECK(xrEnumerateSwapchainImages(x.swapchains[eye].handle, imgCount, &imgCount,
+				reinterpret_cast<XrSwapchainImageBaseHeader *>(x.swapchains[eye].vkImages.data())),
+				"xrEnumerateSwapchainImages");
+		} else {
+			x.swapchains[eye].images.resize(imgCount,
+				{ XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR, nullptr });
+			XR_CHECK(xrEnumerateSwapchainImages(x.swapchains[eye].handle, imgCount, &imgCount,
+				reinterpret_cast<XrSwapchainImageBaseHeader *>(x.swapchains[eye].images.data())),
+				"xrEnumerateSwapchainImages");
+		}
 		XR_LOG("eye %d: %u swapchain images", eye, imgCount);
 	}
 
@@ -872,6 +1000,15 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	xr_glBindBuffer(GL_ARRAY_BUFFER, x.vbo);
 	xr_glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
 	xr_glBindBuffer(GL_ARRAY_BUFFER, 0);
+	if (vulkan) {
+		// From here on everything shown is drawn through the Vulkan backend.
+		g_xrVk.active = true;
+		if (!g_xrVk.buildPrograms()) {
+			XR_LOGE("the host's Vulkan shaders did not build");
+			return false;
+		}
+		g_xrVk.triangleMesh = gxvk_HostMesh(0, verts, int(sizeof(verts)), nullptr, 0);
+	}
 	XR_LOG("XR init complete");
 	return true;
 }
@@ -983,6 +1120,10 @@ static bool buildQuadResources(XrHello &x)
 		5 * sizeof(float), reinterpret_cast<const void *>(3 * sizeof(float)));
 	xr_glBindVertexArray(0);
 	xr_glBindBuffer(GL_ARRAY_BUFFER, 0);
+	if (g_xrVk.active) {
+		g_xrVk.quadMesh = gxvk_HostMesh(g_xrVk.quadMesh, verts, int(sizeof(verts)), nullptr, 0);
+		if (!g_xrVk.quadMesh) { XR_LOGE("quad mesh failed (Vulkan)"); return false; }
+	}
 	XR_LOG("quad ready: game %dx%d shellWidth=%.2fm tableWidth=%.2fm",
 		gw, gh, kShellPanelWidthM, kGamePanelWidthM);
 	return true;
@@ -1018,6 +1159,10 @@ static bool buildDioramaResources(XrHello &x) {
 	xr_glBindVertexArray(0);xr_glBindBuffer(GL_ARRAY_BUFFER,0);
 	const GLenum error=xr_glGetError();
 	if(error!=GL_NO_ERROR) {XR_LOGE("P6 mesh upload error 0x%x",error);return false;}
+	if(g_xrVk.active) {
+		g_xrVk.dioramaMesh=gxvk_HostMesh(g_xrVk.dioramaMesh,mesh.vertices.data(),int(mesh.vertices.size()*sizeof(XrDioramaVertex)),nullptr,0);
+		if(!g_xrVk.dioramaMesh) {XR_LOGE("P6 mesh failed (Vulkan)");return false;}
+	}
 	XR_LOG("P6 diorama ready: %d triangles, +Z height scales with board; shell LT+Y toggles",x.dioramaVertices/3);
 	return true;
 }
@@ -1096,6 +1241,45 @@ static void applyWorkspaceReference(XrHello &x,const XrView *views,XrTime time) 
 }
 
 
+// GeneralsX @feature Vulkan 04/12/2026 The quad's uniforms and state, for
+// whichever API the session draws with. On OpenGL ES each does exactly what
+// the calls it replaced did; on Vulkan it only notes the value, and
+// quadDraw() draws with what was noted (XrVkHost.h).
+static void quadMvp(XrHello &x,const float *m) {
+	if(g_xrVk.active) memcpy(g_xrVk.q.mvp,m,sizeof(g_xrVk.q.mvp)); else xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,m);
+}
+static void quadLayer(XrHello &x,int layer) {
+	if(g_xrVk.active) g_xrVk.q.i[0]=layer; else xr_glUniform1i(x.qLayer,layer);
+}
+static void quadPointer(XrHello &x,float a,float b,float c,float d) {
+	if(g_xrVk.active) {g_xrVk.q.a[0]=a;g_xrVk.q.a[1]=b;g_xrVk.q.a[2]=c;g_xrVk.q.a[3]=d;} else xr_glUniform4f(x.qPointer,a,b,c,d);
+}
+static void quadUVRect(XrHello &x,float a,float b,float c,float d) {
+	if(g_xrVk.active) {g_xrVk.q.b[0]=a;g_xrVk.q.b[1]=b;g_xrVk.q.b[2]=c;g_xrVk.q.b[3]=d;} else xr_glUniform4f(x.qUVRect,a,b,c,d);
+}
+static void quadTexture(GLuint texture) {
+	if(g_xrVk.active) g_xrVk.texture=texture; else xr_glBindTexture(GL_TEXTURE_2D,texture);
+}
+// On: premultiplied "over" (ONE, ONE_MINUS_SRC_ALPHA).
+static void quadBlend(bool on) {
+	if(g_xrVk.active) g_xrVk.blend=on ? GXVK_HOST_BLEND_OVER:GXVK_HOST_BLEND_OFF;
+	else if(on) {xr_glEnable(GL_BLEND);xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
+	else xr_glDisable(GL_BLEND);
+}
+// The depth test and depth writes together.
+static void quadDepth(bool on) {
+	if(g_xrVk.active) g_xrVk.depth=on;
+	else if(on) {xr_glEnable(GL_DEPTH_TEST);xr_glDepthMask(GL_TRUE);}
+	else {xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);}
+}
+static void quadDraw() {
+	if(g_xrVk.active) g_xrVk.drawQuad(); else xr_glDrawArrays(GL_TRIANGLES,0,6);
+}
+// After something else drew: the quad's program and vertices again.
+static void quadRebind(XrHello &x) {
+	if(!g_xrVk.active) {xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);}
+}
+
 static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fov)
 {
 	XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr };
@@ -1113,18 +1297,6 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		return false;
 	}
 
-	const GLuint tex = x.swapchains[eye].images[imgIndex].image;
-	xr_glBindFramebuffer(GL_FRAMEBUFFER, x.fbo);
-	xr_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-	xr_glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,x.panelDepth);
-	if (xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-		XR_LOGE("eye %d FBO incomplete (glerr 0x%x)", eye, xr_glGetError());
-		return false;
-	}
-	xr_glViewport(0, 0, (GLsizei)x.viewWidth, (GLsizei)x.viewHeight);
-	// Clear must ignore the game's scissor and color-write mask too.
-	xr_glDisable(GL_SCISSOR_TEST);
-	xr_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	// Transparent clear: with passthrough active the real room shows
 	// through everywhere except the board (which writes alpha 1). Without
 	// passthrough (opaque fallback) the background is plain black.
@@ -1133,10 +1305,36 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	const bool observing=x.renderedObserver && x.stereoVisible;
 	// Opaque dark horizon prevents passthrough from appearing where the bounded
 	// terrain mesh has no fragment; the ordinary tabletop remains transparent.
-	xr_glClearColor(observing ? .055f:0.0f,observing ? .085f:0.0f,
-		observing ? .11f:0.0f,observing ? 1.0f:0.0f);
-	xr_glDepthMask(GL_TRUE); xr_glClearDepthf(1);
-	xr_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	const float clearColor[4]={observing ? .055f:0.0f,observing ? .085f:0.0f,
+		observing ? .11f:0.0f,observing ? 1.0f:0.0f};
+	const bool vk=g_xrVk.active;
+	if (vk) {
+		// One pass on the runtime's image, cleared to that colour, with a
+		// depth buffer of its own at 1 (gxvk_host.h).
+		if (!gxvk_HostBeginEye(reinterpret_cast<void *>(x.swapchains[eye].vkImages[imgIndex].image),
+				int(x.swapchainFormat), int(x.viewWidth), int(x.viewHeight), clearColor)) {
+			XR_LOGE("eye %d: the Vulkan pass could not begin", eye);
+			XrSwapchainImageReleaseInfo abandon = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
+			xrReleaseSwapchainImage(x.swapchains[eye].handle, &abandon);
+			return false;
+		}
+	} else {
+		const GLuint tex = x.swapchains[eye].images[imgIndex].image;
+		xr_glBindFramebuffer(GL_FRAMEBUFFER, x.fbo);
+		xr_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+		xr_glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,x.panelDepth);
+		if (xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			XR_LOGE("eye %d FBO incomplete (glerr 0x%x)", eye, xr_glGetError());
+			return false;
+		}
+		xr_glViewport(0, 0, (GLsizei)x.viewWidth, (GLsizei)x.viewHeight);
+		// Clear must ignore the game's scissor and color-write mask too.
+		xr_glDisable(GL_SCISSOR_TEST);
+		xr_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		xr_glClearColor(clearColor[0],clearColor[1],clearColor[2],clearColor[3]);
+		xr_glDepthMask(GL_TRUE); xr_glClearDepthf(1);
+		xr_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	}
 
 	float proj[16], view[16], model[16], viewModel[16], mvp[16];
 	matPerspectiveFromFov(proj, fov, 0.05f, 100.0f);
@@ -1148,37 +1346,45 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		// on is disabled explicitly -- the game leaves all of it dirty
 		// (blend for UI, depth for 3D, scissor from clears, cull from
 		// models).
-		xr_glEnable(GL_DEPTH_TEST); xr_glDepthFunc(GL_LEQUAL);
-		xr_glDisable(GL_BLEND);
-		xr_glDisable(GL_CULL_FACE);
-		xr_glDisable(GL_STENCIL_TEST);
-		xr_glDisable(GL_SCISSOR_TEST);
-		xr_glDisable(GL_POLYGON_OFFSET_FILL);
-		xr_glUseProgram(x.quadProgram);
-		xr_glActiveTexture(GL_TEXTURE2);
-		xr_glUniform1i(x.qTex, 2);
-		xr_glUniform1i(x.qStereoArray,3);xr_glUniform1i(x.qArrayEye,-1);
-		xr_glBindVertexArray(x.quadVAO);
+		if (vk) {
+			// The same starting point: depth on (LEQUAL), no blending, a 2D texture.
+			g_xrVk.depth=true;g_xrVk.blend=GXVK_HOST_BLEND_OFF;g_xrVk.q.i[1]=-1;g_xrVk.texture=0;
+		} else {
+			xr_glEnable(GL_DEPTH_TEST); xr_glDepthFunc(GL_LEQUAL);
+			xr_glDisable(GL_BLEND);
+			xr_glDisable(GL_CULL_FACE);
+			xr_glDisable(GL_STENCIL_TEST);
+			xr_glDisable(GL_SCISSOR_TEST);
+			xr_glDisable(GL_POLYGON_OFFSET_FILL);
+			xr_glUseProgram(x.quadProgram);
+			xr_glActiveTexture(GL_TEXTURE2);
+			xr_glUniform1i(x.qTex, 2);
+			xr_glUniform1i(x.qStereoArray,3);xr_glUniform1i(x.qArrayEye,-1);
+			xr_glBindVertexArray(x.quadVAO);
+		}
 		const float aspect=float(XrGameBoot_GameHeight())/XrGameBoot_GameWidth();
 		const bool hideWorkspace=x.scene.placing || x.roomPoseLost;
 		if(x.stereoVisible && !hideWorkspace) {
 			// The texture is already projected for this exact eye pose/FOV.
 			// UI remains a conventional overlay until cross-layer depth is integrated.
-			matScale(mvp,2,2/aspect,1);xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);
+			matScale(mvp,2,2/aspect,1);quadMvp(x,mvp);
 			const bool atlas=XrGameBoot_StereoAtlas();
-			xr_glUniform4f(x.qUVRect,atlas ? eye*.5f:0,0,atlas ? .5f:1,1);xr_glUniform1i(x.qLayer,3);xr_glUniform4f(x.qPointer,0,0,0,0);
-			xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);
-			xr_glEnable(GL_BLEND);xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+			quadUVRect(x,atlas ? eye*.5f:0,0,atlas ? .5f:1,1);quadLayer(x,3);quadPointer(x,0,0,0,0);
+			quadDepth(false);quadBlend(true);
 			const bool multiview=XrGameBoot_StereoMultiview();
-			if(multiview) {
+			if(vk) {
+				// The Vulkan backend's eyes are always the two layers of one image.
+				g_xrVk.texture=XrGameBoot_StereoTexture(eye);g_xrVk.q.i[1]=multiview ? eye:-1;
+			} else if(multiview) {
 				xr_glActiveTexture(GL_TEXTURE3);xr_glBindTexture(GL_TEXTURE_2D_ARRAY,XrGameBoot_StereoTexture(eye));
 				xr_glUniform1i(x.qArrayEye,eye);
 			} else xr_glBindTexture(GL_TEXTURE_2D,XrGameBoot_StereoTexture(eye));
-			xr_glDrawArrays(GL_TRIANGLES,0,6);
-			if(multiview) {
+			quadDraw();
+			if(vk) g_xrVk.q.i[1]=-1;
+			else if(multiview) {
 				xr_glBindTexture(GL_TEXTURE_2D_ARRAY,0);xr_glActiveTexture(GL_TEXTURE2);xr_glUniform1i(x.qArrayEye,-1);
 			}
-			xr_glEnable(GL_DEPTH_TEST);xr_glDepthMask(GL_TRUE);xr_glDisable(GL_BLEND);
+			quadDepth(true);quadBlend(false);
 		}
 		for(int slot=x.splitVisible ? 1:0;slot<=(x.splitVisible ? 3:0);++slot) {
 			if(observing)break;
@@ -1190,25 +1396,28 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			float base[16],scale[16]; surfaceMatrix(displayedSurface(x,slot),base);
 			matScale(scale,1,surfaceAspect(slot)/aspect,1); matMultiply(model,base,scale);
 			matMultiply(viewModel,view,model); matMultiply(mvp,proj,viewModel);
-			xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);
+			quadMvp(x,mvp);
 			const auto rect=surfaceRect(slot);
-			xr_glUniform4f(x.qUVRect,rect.x,rect.y,rect.w,rect.h);
-			xr_glUniform1i(x.qLayer,slot==3 ? 2:slot==2 ? 1:0);
-			if(slot==3) { xr_glEnable(GL_BLEND); xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA); }
-			else xr_glDisable(GL_BLEND);
-			xr_glBindTexture(GL_TEXTURE_2D,slot==1 ? XrGameBoot_WorldTexture():slot>=2 ? XrGameBoot_UITexture():XrGameBoot_GameTexture());
-			xr_glUniform4f(x.qPointer,x.pointerU,x.pointerV,x.pointerVisible && x.pointerPiece==slot ? 1.0f:0.0f,
+			quadUVRect(x,rect.x,rect.y,rect.w,rect.h);
+			quadLayer(x,slot==3 ? 2:slot==2 ? 1:0);
+			quadBlend(slot==3);
+			quadTexture(slot==1 ? XrGameBoot_WorldTexture():slot>=2 ? XrGameBoot_UITexture():XrGameBoot_GameTexture());
+			quadPointer(x,x.pointerU,x.pointerV,x.pointerVisible && x.pointerPiece==slot ? 1.0f:0.0f,
 				x.pointerPressed ? 1.0f:0.0f);
-			xr_glDrawArrays(GL_TRIANGLES,0,6);
+			quadDraw();
 		}
 		if(x.diorama && x.dioramaReady && !hideWorkspace && !observing) {
 			xrDioramaMatrix(x.surfaces[1],model);
 			matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-			xr_glDisable(GL_BLEND);xr_glUseProgram(x.dioramaProgram);
-			xr_glUniformMatrix4fv(x.dioramaMVP,1,GL_FALSE,mvp);
-			xr_glBindVertexArray(x.dioramaVAO);
-			xr_glDrawArrays(GL_TRIANGLES,0,x.dioramaVertices);
-			xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);
+			quadBlend(false);
+			if(vk) g_xrVk.drawMesh(g_xrVk.diorama,g_xrVk.dioramaMesh,int(x.dioramaVertices),mvp);
+			else {
+				xr_glUseProgram(x.dioramaProgram);
+				xr_glUniformMatrix4fv(x.dioramaMVP,1,GL_FALSE,mvp);
+				xr_glBindVertexArray(x.dioramaVAO);
+				xr_glDrawArrays(GL_TRIANGLES,0,x.dioramaVertices);
+			}
+			quadRebind(x);
 		}
 		// P8 smooth on-demand panels replace the permanent instruction strip.
 		// GeneralsX @feature Codex 14/09/2026 Highlight the exact selected
@@ -1221,10 +1430,10 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			float base[16],scale[16];surfaceMatrix(outline,base);
 			matScale(scale,1,outlineAspect/aspect,1);matMultiply(model,base,scale);
 			matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-			xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform1i(x.qLayer,7);
-			xr_glUniform4f(x.qPointer,.004f/outline.width,.004f/(outline.width*outlineAspect),0,0);
-			xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);xr_glDisable(GL_BLEND);
-			xr_glDrawArrays(GL_TRIANGLES,0,6);
+			quadMvp(x,mvp);quadLayer(x,7);
+			quadPointer(x,.004f/outline.width,.004f/(outline.width*outlineAspect),0,0);
+			quadDepth(false);quadBlend(false);
+			quadDraw();
 		}
 		// GeneralsX @feature Codex 14/09/2026 Show detected planes even when
 		// the proposed board does not fit. Cyan surface, orange valid, red invalid.
@@ -1239,10 +1448,10 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 				float base[16],scale[16];surfaceMatrix(edge,base);
 				matScale(scale,1,.005f/(len*aspect),1);matMultiply(model,base,scale);
 				matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-				xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform1i(x.qLayer,8);
-				xr_glUniform4f(x.qPointer,1,1,0,0);
-				xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);xr_glDisable(GL_BLEND);
-				xr_glDrawArrays(GL_TRIANGLES,0,6);
+				quadMvp(x,mvp);quadLayer(x,8);
+				quadPointer(x,1,1,0,0);
+				quadDepth(false);quadBlend(false);
+				quadDraw();
 			}
 		}
 		if(x.scene.placing && x.scene.detected) {
@@ -1250,19 +1459,19 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			float base[16],scale[16];surfaceMatrix(s,base);
 			matScale(scale,1,surfaceAspect(1)/aspect,1);matMultiply(model,base,scale);
 			matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-			xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform1i(x.qLayer,x.scene.preview ? 7:9);
-			xr_glUniform4f(x.qPointer,.008f/s.width,.008f/(s.width*surfaceAspect(1)),0,0);
-			xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);xr_glDisable(GL_BLEND);
-			xr_glDrawArrays(GL_TRIANGLES,0,6);
+			quadMvp(x,mvp);quadLayer(x,x.scene.preview ? 7:9);
+			quadPointer(x,.008f/s.width,.008f/(s.width*surfaceAspect(1)),0,0);
+			quadDepth(false);quadBlend(false);
+			quadDraw();
 		}
 		auto panel=[&](const XrSurface &s,float panelAspect,GLuint texture) {
 			if(!texture) return;
 			float base[16],scale[16];surfaceMatrix(s,base);matScale(scale,1,panelAspect/aspect,1);
 			matMultiply(model,base,scale);matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-			xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform4f(x.qPointer,0,0,0,0);
-			xr_glUniform4f(x.qUVRect,0,0,1,1);xr_glUniform1i(x.qLayer,6);
-			xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);xr_glEnable(GL_BLEND);xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-			xr_glBindTexture(GL_TEXTURE_2D,texture);xr_glDrawArrays(GL_TRIANGLES,0,6);
+			quadMvp(x,mvp);quadPointer(x,0,0,0,0);
+			quadUVRect(x,0,0,1,1);quadLayer(x,6);
+			quadDepth(false);quadBlend(true);
+			quadTexture(texture);quadDraw();
 		};
 		if(x.scene.placing && !observing)panel(x.menu.surface,.5f,x.sceneTexture);
 		if(x.recoveryVisible && !observing)panel(x.surfaces[0],.5f,x.recoveryTexture);
@@ -1290,17 +1499,22 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			const float elapsed=float(x.lastFrameTime-x.observerFadeStart)*1e-9f;
 			const float alpha=std::clamp(1.0f-elapsed/.18f,0.0f,1.0f);
 			if(alpha>0) {
-				matScale(mvp,2,2/aspect,1);xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);
-				xr_glUniform1i(x.qLayer,10);xr_glUniform4f(x.qPointer,alpha,0,0,0);
-				xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);
-				xr_glEnable(GL_BLEND);xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-				xr_glDrawArrays(GL_TRIANGLES,0,6);
+				matScale(mvp,2,2/aspect,1);quadMvp(x,mvp);
+				quadLayer(x,10);quadPointer(x,alpha,0,0,0);
+				quadDepth(false);quadBlend(true);
+				quadDraw();
 			}
 		}
-		xr_glDisable(GL_BLEND);xr_glEnable(GL_DEPTH_TEST);xr_glDepthMask(GL_TRUE);
+		quadBlend(false);quadDepth(true);
 		// Keyboard geometry uses a separate shader/VAO. Draw it before the
 		// pointer overlay, then restore the quad state for the visible ray.
-		if(x.keyboard.visible){x.keyboard.render(proj,view);xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);}
+		// (Not drawn in a Vulkan session yet: its model is still OpenGL ES only.)
+		if(x.keyboard.visible && !vk){x.keyboard.render(proj,view);quadRebind(x);}
+		else if(x.keyboard.visible) {
+			static bool said=false;
+			if(!said) XR_LOGE("the Quest keyboard is not drawn in a Vulkan session yet");
+			said=true;
+		}
 		// GeneralsX @feature Hands 03/12/2026 Hands go over the board and every
 		// panel: a cutout that lets passthrough show the real hand, or ghost
 		// hands when there is no passthrough (or by preference).
@@ -1313,40 +1527,47 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			for(int i=0;i<2 && x.diag.visible;++i)
 				states[i]=x.handInput.touching[i] ? 2:x.handInput.gestures.hands[i].hover ? 1:0;
 			x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost,states);
-			xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);
+			quadRebind(x);
 		}
 		// P7.4 Always show the tracked right aim, including misses. UI is an
 		// overlay, so the pointer is drawn last and stops at its selected surface.
 		if(x.rayVisible && !observing && xrRayRibbon(model,x.rayStart,x.rayEnd,pose.position,aspect)) {
-			xr_glDisable(GL_DEPTH_TEST);xr_glDepthMask(GL_FALSE);xr_glDisable(GL_BLEND);
+			quadDepth(false);quadBlend(false);
 			matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-			xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform1i(x.qLayer,5);
-			xr_glUniform4f(x.qPointer,0,0,x.rayHit ? 1:0,x.pointerPressed ? 1:0);
-			xr_glDrawArrays(GL_TRIANGLES,0,6);
+			quadMvp(x,mvp);quadLayer(x,5);
+			quadPointer(x,0,0,x.rayHit ? 1:0,x.pointerPressed ? 1:0);
+			quadDraw();
 			if(x.rayHit) {
 				XrSurface cursor;cursor.pose={pose.orientation,x.rayEnd};cursor.width=.014f;
 				float cm[16],cs[16];surfaceMatrix(cursor,cm);matScale(cs,1,1/aspect,1);
 				matMultiply(model,cm,cs);matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
-				xr_glUniformMatrix4fv(x.qMVP,1,GL_FALSE,mvp);xr_glUniform1i(x.qLayer,4);
-				xr_glDrawArrays(GL_TRIANGLES,0,6);
+				quadMvp(x,mvp);quadLayer(x,4);
+				quadDraw();
 			}
-			xr_glEnable(GL_DEPTH_TEST);xr_glDepthMask(GL_TRUE);
+			quadDepth(true);
 		}
-		xr_glBindVertexArray(0);
-		xr_glUseProgram(0);
+		if(!vk) {
+			xr_glBindVertexArray(0);
+			xr_glUseProgram(0);
+		}
 	} else {
 		matTranslate(model, 0.0f, 1.5f, -2.0f);
 		matMultiply(viewModel, view, model);
 		matMultiply(mvp, proj, viewModel);
-		xr_glUseProgram(x.program);
-		xr_glUniformMatrix4fv(x.uMVP, 1, GL_FALSE, mvp);
-		xr_glBindBuffer(GL_ARRAY_BUFFER, x.vbo);
-		xr_glEnableVertexAttribArray((GLuint)x.aPos);
-		xr_glVertexAttribPointer((GLuint)x.aPos, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-		xr_glDrawArrays(GL_TRIANGLES, 0, 3);
-		xr_glBindBuffer(GL_ARRAY_BUFFER, 0);
-		xr_glUseProgram(0);
+		if (vk) g_xrVk.drawMesh(g_xrVk.triangle, g_xrVk.triangleMesh, 3, mvp);
+		else {
+			xr_glUseProgram(x.program);
+			xr_glUniformMatrix4fv(x.uMVP, 1, GL_FALSE, mvp);
+			xr_glBindBuffer(GL_ARRAY_BUFFER, x.vbo);
+			xr_glEnableVertexAttribArray((GLuint)x.aPos);
+			xr_glVertexAttribPointer((GLuint)x.aPos, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+			xr_glDrawArrays(GL_TRIANGLES, 0, 3);
+			xr_glBindBuffer(GL_ARRAY_BUFFER, 0);
+			xr_glUseProgram(0);
+		}
 	}
+	// The eye is submitted and finished before the runtime gets its image back.
+	if (vk) gxvk_HostEndEye();
 
 	XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
 	r = xrReleaseSwapchainImage(x.swapchains[eye].handle, &releaseInfo);
@@ -1902,6 +2123,7 @@ static void shutdownXr(XrHello &x)
 	if (x.dioramaProgram) xr_glDeleteProgram(x.dioramaProgram);
 	if (x.fbo) xr_glDeleteFramebuffers(1, &x.fbo);
 	if (x.panelDepth) xr_glDeleteRenderbuffers(1,&x.panelDepth);
+	if (g_xrVk.active) gxvk_HostForgetImages(); // the backend's views of the swapchain images
 	for (int eye = 0; eye < 2; eye++) {
 		if (x.swapchains[eye].handle != XR_NULL_HANDLE) {
 			xrDestroySwapchain(x.swapchains[eye].handle);

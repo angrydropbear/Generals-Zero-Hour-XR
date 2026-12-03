@@ -20,6 +20,9 @@ static float xrPanelAnisotropy() {
 	return level;
 }
 static void xrUploadPanelTexture(GLuint &texture,int w,int h,const unsigned char *rgba) {
+	// GeneralsX @feature Vulkan 04/12/2026 The same texture in a Vulkan session:
+	// mipmapped, trilinear and anisotropic there too (gxvk_host.h).
+	if(g_xrVk.active) {texture=gxvk_HostTexture(texture,w,h,rgba,1);return;}
 	if(!texture) xr_glGenTextures(1,&texture);
 	xr_glActiveTexture(GL_TEXTURE2);xr_glBindTexture(GL_TEXTURE_2D,texture);
 	xr_glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);xr_glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
