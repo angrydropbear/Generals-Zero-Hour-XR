@@ -1,0 +1,119 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/*
+** gx_pipeline.h - the seam between the Direct3D 8 layer and a rendering
+** backend.
+**
+** GeneralsX @feature Vulkan 03/12/2026 d3d8gles.cpp keeps all Direct3D state
+** and resource bytes on the CPU and hands them to a backend at draw time.
+** This is everything it asks of that backend. WebGLPipeline (GLES 3) is the
+** first implementation; the Vulkan backend is the second. Exactly one backend
+** exists per process, chosen by GXPipeline::get() on first use.
+**
+** Signatures match WebGLPipeline's existing public methods on purpose, so the
+** GLES backend overrides them without any change to its declarations.
+*/
+
+#pragma once
+
+#include <cstdint>
+
+typedef struct SDL_Window SDL_Window;
+
+class WebGLDevice;
+class WebGLTexture;
+struct GLTextureState;
+struct GLBufferState;
+
+// An image the XR host samples, in the backend's own terms: a GL texture
+// name on GLES. 0 means "not available this frame".
+typedef uint64_t GXImageHandle;
+
+enum class GXImage {
+	Composed, // the whole game frame (world + UI)
+	World,    // split mode: world snapshot before the UI was drawn
+	UI,       // split mode: the UI alone on a transparent background
+	Stereo,   // one eye of the stereo world pass (atlas and array share one image)
+};
+
+class GXPipeline {
+public:
+	static GXPipeline *get(); // created on first use (game thread)
+	virtual ~GXPipeline() = default;
+
+	// Context management. Returns false if the backend is unavailable.
+	virtual bool initContext(int backbufferWidth, int backbufferHeight, SDL_Window *window) = 0;
+	virtual void resize(int backbufferWidth, int backbufferHeight) = 0;
+
+	// Direct3D entry points (called from WebGLDevice with its own state).
+	virtual void clear(WebGLDevice *dev, unsigned flags, uint32_t argbColor, float z, unsigned stencil) = 0;
+	virtual void drawIndexed(WebGLDevice *dev, unsigned primType, unsigned minIndex,
+	                         unsigned numVertices, unsigned startIndex, unsigned primCount) = 0;
+	virtual void draw(WebGLDevice *dev, unsigned primType, unsigned startVertex, unsigned primCount) = 0;
+	virtual void drawUP(WebGLDevice *dev, unsigned primType, unsigned primCount,
+	                    const void *vertexData, unsigned stride) = 0;
+	virtual void drawIndexedUP(WebGLDevice *dev, unsigned primType, unsigned minVertexIdx,
+	                           unsigned numVertices, unsigned primCount,
+	                           const void *indexData, unsigned indexFormat,
+	                           const void *vertexData, unsigned stride) = 0;
+	virtual void present() = 0;
+	// tex==nullptr selects the backbuffer.
+	virtual void setRenderTarget(WebGLDevice *dev, WebGLTexture *tex) = 0;
+	// Pull a render target's GPU contents back into its CPU bytes.
+	virtual void readbackRenderTarget(WebGLTexture *tex) = 0;
+	virtual void debugSampleRenderTarget(WebGLTexture *tex, const char *tag) = 0;
+
+	// Resource lifetime: free whatever the backend holds for a texture or
+	// buffer that Direct3D is releasing, and forget every cache entry naming it.
+	virtual void releaseTexture(GLTextureState &state) = 0;
+	virtual void releaseBuffer(GLBufferState &state) = 0;
+
+	// XR frame lifecycle and the images it publishes.
+	virtual void beginXRFrame(bool split, bool elideOrdinaryWorld = false) = 0;
+	virtual void requireXRFullWorld() = 0;
+	virtual unsigned xrOrdinarySkipped() const = 0;
+	virtual bool beginXRUI(bool elideWorldCopy = false) = 0;
+	virtual bool xrSplitReady() const = 0;
+	virtual GXImageHandle imageHandle(GXImage image, int eye = 0) const = 0;
+
+	// Shroud folded into the base draw (XR).
+	virtual void setShroudTexture(WebGLTexture *tex, const float *worldToUV) = 0;
+	virtual void setShroudFold(bool active) = 0;
+	virtual bool shroudFoldAvailable() = 0;
+
+	// Stereo world pass and the geometry the host adds to it.
+	virtual void configureXRMultiview(void *(*resolver)(const char *)) = 0;
+	virtual bool beginXRStereo(int width, int height, const float *left, const float *right,
+	                           const float *board, float aspect, const float *camera,
+	                           bool atlas, bool multiview = false) = 0;
+	virtual void endXRStereo() = 0;
+	virtual bool xrStereoMultiview() const = 0;
+	virtual bool xrStereoAtlas() const = 0;
+	virtual void drawXRDecorations(const float *vertices, int count) = 0;
+	virtual void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB,
+	                              int capCount, float metre, float strength) = 0;
+
+	// The XR host drew behind the backend's back on a shared context: drop
+	// every cached notion of current GPU state. A backend with no shared
+	// state has nothing to do.
+	virtual void invalidateCachedGLState() = 0;
+
+protected:
+	GXPipeline() = default;
+};

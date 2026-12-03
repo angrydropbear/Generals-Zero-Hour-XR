@@ -306,6 +306,48 @@ WebGLPipeline *WebGLPipeline::get()
 	return s_instance;
 }
 
+// GeneralsX @feature Vulkan 03/12/2026 Backend choice for the whole process.
+// GLES is the only backend so far; the Vulkan one is selected here.
+GXPipeline *GXPipeline::get()
+{
+	return WebGLPipeline::get();
+}
+
+// GL object deletion must happen on the GL thread with a context current,
+// which holds because resource release always comes from the game/render
+// thread in this port.
+void WebGLPipeline::releaseTexture(GLTextureState &state)
+{
+	if (state.fbo) {
+		glDeleteFramebuffers(1, &state.fbo);
+		state.fbo = 0;
+	}
+	if (state.name) {
+		// GeneralsX @build Android port GLES experiment - part 2/2 of the
+		// glBindTexture-skip cache correctness fix (see
+		// invalidateTextureBinding's declaration): GL itself clears this
+		// name's binding on every texture unit as a side effect of
+		// glDeleteTextures, but the cache doesn't observe that, and the driver
+		// commonly recycles freed names -- without this, a later unrelated
+		// texture reusing this exact name could be wrongly treated as
+		// "already bound" by a stale cache entry.
+		glDeleteTextures(1, &state.name);
+		invalidateTextureBinding(state.name);
+		state.name = 0;
+	}
+}
+
+// Same GL-name-reuse hazard as releaseTexture, for the array-buffer skip
+// cache and the VAO cache.
+void WebGLPipeline::releaseBuffer(GLBufferState &state)
+{
+	if (state.name) {
+		glDeleteBuffers(1, &state.name);
+		invalidateBufferBinding(state.name);
+		state.name = 0;
+	}
+}
+
 bool WebGLPipeline::initContextExternal(int w, int h)
 {
 	if (m_ctxReady) {

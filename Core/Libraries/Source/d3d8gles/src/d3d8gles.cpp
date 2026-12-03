@@ -500,23 +500,12 @@ public:
 		// happen on the GL thread with a context current, which holds here
 		// since resource release always happens from the game/render
 		// thread in this port.
-		if (m_gl.fbo) {
-			glDeleteFramebuffers(1, &m_gl.fbo);
-			m_gl.fbo = 0;
-		}
-		if (m_gl.name) {
-			// GeneralsX @build Android port GLES experiment - part 2/2 of the
-			// glBindTexture-skip cache correctness fix (see
-			// WebGLPipeline::invalidateTextureBinding's declaration): GL
-			// itself clears this name's binding on every texture unit as a
-			// side effect of glDeleteTextures, but the cache doesn't observe
-			// that, and the driver commonly recycles freed names -- without
-			// this, a later unrelated texture reusing this exact name could
-			// be wrongly treated as "already bound" by a stale cache entry.
-			glDeleteTextures(1, &m_gl.name);
-			WebGLPipeline::get()->invalidateTextureBinding(m_gl.name);
-			m_gl.name = 0;
-			g_texturesDeleted++;
+		// GeneralsX @feature Vulkan 03/12/2026 The backend frees its own
+		// objects and forgets its cache entries for them (GLES:
+		// WebGLPipeline::releaseTexture in gles_pipeline.cpp).
+		if (m_gl.fbo || m_gl.name) {
+			if (m_gl.name) g_texturesDeleted++;
+			GXPipeline::get()->releaseTexture(m_gl);
 		}
 		for (WebGLSurface *s : m_levels) {
 			RetireSurface(s); // quarantined, not deleted outright -- see RetireSurface's comment
@@ -845,9 +834,7 @@ public:
 	~WebGLVertexBuffer()
 	{
 		if (m_gl.name) {
-			glDeleteBuffers(1, &m_gl.name);
-			WebGLPipeline::get()->invalidateBufferBinding(m_gl.name);
-			m_gl.name = 0;
+			GXPipeline::get()->releaseBuffer(m_gl);
 		}
 	}
 
@@ -934,9 +921,7 @@ public:
 	~WebGLIndexBuffer()
 	{
 		if (m_gl.name) {
-			glDeleteBuffers(1, &m_gl.name);
-			WebGLPipeline::get()->invalidateBufferBinding(m_gl.name);
-			m_gl.name = 0;
+			GXPipeline::get()->releaseBuffer(m_gl);
 		}
 	}
 
@@ -1136,7 +1121,7 @@ public:
 		// show for it. Revisit only with a measurement that says a path relies
 		// on the default.
 		// Phase 2: bring up the WebGL2 pipeline on the canvas.
-		WebGLPipeline::get()->initContext((int)m_pp.BackBufferWidth, (int)m_pp.BackBufferHeight,
+		GXPipeline::get()->initContext((int)m_pp.BackBufferWidth, (int)m_pp.BackBufferHeight,
 			(SDL_Window *)focusWindow);
 	}
 
@@ -1205,14 +1190,14 @@ public:
 		if (m_pp.BackBufferFormat == D3DFMT_UNKNOWN) m_pp.BackBufferFormat = D3DFMT_X8R8G8B8;
 		releaseBackBuffers();
 		createBackBuffers();
-		WebGLPipeline::get()->resize((int)m_pp.BackBufferWidth, (int)m_pp.BackBufferHeight);
+		GXPipeline::get()->resize((int)m_pp.BackBufferWidth, (int)m_pp.BackBufferHeight);
 		D3D8GLES_TRACE_CALL("Device::Reset %ux%u", m_pp.BackBufferWidth, m_pp.BackBufferHeight);
 		return D3D_OK;
 	}
 
 	HRESULT Present(const RECT *, const RECT *, HWND, const RGNDATA *) override
 	{
-		WebGLPipeline::get()->present();
+		GXPipeline::get()->present();
 		return D3D_OK;
 	}
 
@@ -1344,7 +1329,7 @@ public:
 		// setRenderTarget, so an ordinary texture never takes this path.
 		if (src->m_ownerTex != nullptr && src->m_ownerTex->m_gl.fbo != 0 &&
 		    !src->m_ownerTex->m_levels.empty() && src->m_ownerTex->m_levels[0] == src) {
-			WebGLPipeline::get()->readbackRenderTarget(src->m_ownerTex);
+			GXPipeline::get()->readbackRenderTarget(src->m_ownerTex);
 		}
 
 		if (rect_count == 0 || src_rects == nullptr) {
@@ -1413,7 +1398,7 @@ public:
 			if (m_currentRT && m_currentRT != pRenderTarget &&
 			    static_cast<WebGLSurface *>(pRenderTarget) == m_backBuffer &&
 			    m_currentRT->m_ownerTex != nullptr && m_currentRT->m_ownerTex->m_gl.fbo != 0) {
-				WebGLPipeline::get()->debugSampleRenderTarget(m_currentRT->m_ownerTex,
+				GXPipeline::get()->debugSampleRenderTarget(m_currentRT->m_ownerTex,
 					"endRenderToTexture");
 			}
 
@@ -1422,9 +1407,9 @@ public:
 			m_currentRT = static_cast<WebGLSurface *>(pRenderTarget);
 
 			if (m_currentRT == m_backBuffer) {
-				WebGLPipeline::get()->setRenderTarget(this, nullptr);
+				GXPipeline::get()->setRenderTarget(this, nullptr);
 			} else if (m_currentRT->m_ownerTex) {
-				WebGLPipeline::get()->setRenderTarget(this, m_currentRT->m_ownerTex);
+				GXPipeline::get()->setRenderTarget(this, m_currentRT->m_ownerTex);
 			} else {
 				static bool s_rtWarn = false;
 				if (!s_rtWarn) {
@@ -1432,7 +1417,7 @@ public:
 					fprintf(stderr, "[d3d8gles] WARN: SetRenderTarget to standalone surface (%ux%u) unsupported\n",
 						m_currentRT->m_width, m_currentRT->m_height);
 				}
-				WebGLPipeline::get()->setRenderTarget(this, nullptr);
+				GXPipeline::get()->setRenderTarget(this, nullptr);
 			}
 		}
 		if (pNewZStencil) {
@@ -1470,7 +1455,7 @@ public:
 	HRESULT EndScene() override { return D3D_OK; }
 	HRESULT Clear(DWORD, const D3DRECT *, DWORD flags, D3DCOLOR color, float z, DWORD stencil) override
 	{
-		WebGLPipeline::get()->clear(this, flags, color, z, stencil);
+		GXPipeline::get()->clear(this, flags, color, z, stencil);
 		return D3D_OK;
 	}
 
@@ -1637,25 +1622,25 @@ public:
 
 	HRESULT DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startVertex, UINT primCount) override
 	{
-		WebGLPipeline::get()->draw(this, pt, startVertex, primCount);
+		GXPipeline::get()->draw(this, pt, startVertex, primCount);
 		return D3D_OK;
 	}
 	HRESULT DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, UINT minIndex, UINT numVertices,
 	                             UINT startIndex, UINT primCount) override
 	{
-		WebGLPipeline::get()->drawIndexed(this, pt, minIndex, numVertices, startIndex, primCount);
+		GXPipeline::get()->drawIndexed(this, pt, minIndex, numVertices, startIndex, primCount);
 		return D3D_OK;
 	}
 	HRESULT DrawPrimitiveUP(D3DPRIMITIVETYPE pt, UINT primCount, const void *data, UINT stride) override
 	{
-		WebGLPipeline::get()->drawUP(this, pt, primCount, data, stride);
+		GXPipeline::get()->drawUP(this, pt, primCount, data, stride);
 		return D3D_OK;
 	}
 	HRESULT DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minVertexIdx, UINT numVertices,
 	                               UINT primCount, const void *indexData, D3DFORMAT indexFormat,
 	                               const void *data, UINT stride) override
 	{
-		WebGLPipeline::get()->drawIndexedUP(this, pt, minVertexIdx, numVertices, primCount,
+		GXPipeline::get()->drawIndexedUP(this, pt, minVertexIdx, numVertices, primCount,
 		                                    indexData, indexFormat, data, stride);
 		return D3D_OK;
 	}
@@ -2190,7 +2175,7 @@ extern "C" void d3d8gles_set_native_mode(int w, int h)
 extern "C" void d3d8gles_resize(int w, int h)
 {
 	if (w > 0 && h > 0) {
-		WebGLPipeline::get()->resize(w, h);
+		GXPipeline::get()->resize(w, h);
 	}
 }
 
@@ -2211,34 +2196,34 @@ extern "C" const D3D8GLES_XRConfig *d3d8gles_GetXRConfig()
 
 extern "C" unsigned int d3d8gles_GetGameTexture()
 {
-	return WebGLPipeline::get()->offscreenTexture();
+	return (unsigned int)GXPipeline::get()->imageHandle(GXImage::Composed);
 }
 
 extern "C" void d3d8gles_InvalidateCachedState()
 {
-	WebGLPipeline::get()->invalidateCachedGLState();
+	GXPipeline::get()->invalidateCachedGLState();
 }
-extern "C" void d3d8gles_BeginXRFrame(bool split,bool elideOrdinaryWorld) { WebGLPipeline::get()->beginXRFrame(split,elideOrdinaryWorld); }
-extern "C" void d3d8gles_RequireXRFullWorld() {WebGLPipeline::get()->requireXRFullWorld();}
+extern "C" void d3d8gles_BeginXRFrame(bool split,bool elideOrdinaryWorld) { GXPipeline::get()->beginXRFrame(split,elideOrdinaryWorld); }
+extern "C" void d3d8gles_RequireXRFullWorld() {GXPipeline::get()->requireXRFullWorld();}
 extern "C" void d3d8gles_SetShroudTexture(IDirect3DBaseTexture8 *texture,const float *worldToUV) {
 	WebGLTexture *tex = texture && texture->GetType()==D3DRTYPE_TEXTURE ? static_cast<WebGLTexture *>(texture):nullptr;
-	WebGLPipeline::get()->setShroudTexture(tex,worldToUV);
+	GXPipeline::get()->setShroudTexture(tex,worldToUV);
 }
-extern "C" int d3d8gles_ShroudFoldAvailable() {return WebGLPipeline::get()->shroudFoldAvailable() ? 1:0;}
-extern "C" void d3d8gles_SetShroudFold(int active) {WebGLPipeline::get()->setShroudFold(active!=0);}
-extern "C" unsigned d3d8gles_XROrdinarySkipped() {return WebGLPipeline::get()->xrOrdinarySkipped();}
-extern "C" bool d3d8gles_BeginXRUI(bool elideWorldCopy) { return WebGLPipeline::get()->beginXRUI(elideWorldCopy); }
-extern "C" bool d3d8gles_XRSplitReady() { return WebGLPipeline::get()->xrSplitReady(); }
-extern "C" unsigned int d3d8gles_GetXRWorldTexture() { return WebGLPipeline::get()->xrWorldTexture(); }
-extern "C" bool d3d8gles_BeginXRStereo(int w,int h,const float *l,const float *r,const float *b,float a,const float *c,bool atlas,bool multiview) { return WebGLPipeline::get()->beginXRStereo(w,h,l,r,b,a,c,atlas,multiview); }
-extern "C" void d3d8gles_ConfigureXRMultiview(void *(*resolver)(const char *)) {WebGLPipeline::get()->configureXRMultiview(resolver);}
-extern "C" bool d3d8gles_XRStereoMultiview() {return WebGLPipeline::get()->xrStereoMultiview();}
-extern "C" bool d3d8gles_XRStereoAtlas() { return WebGLPipeline::get()->xrStereoAtlas(); }
-extern "C" void d3d8gles_EndXRStereo() { WebGLPipeline::get()->endXRStereo(); }
-extern "C" void d3d8gles_DrawXRDecorations(const float *vertices,int count) {WebGLPipeline::get()->drawXRDecorations(vertices,count);}
-extern "C" void d3d8gles_DrawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength) {WebGLPipeline::get()->drawXRHandShadow(xyz,count,capA,capB,capCount,metre,strength);}
-extern "C" unsigned int d3d8gles_XRStereoTexture(int eye) { return WebGLPipeline::get()->xrStereoTexture(eye); }
-extern "C" unsigned int d3d8gles_GetXRUITexture() { return WebGLPipeline::get()->xrUITexture(); }
+extern "C" int d3d8gles_ShroudFoldAvailable() {return GXPipeline::get()->shroudFoldAvailable() ? 1:0;}
+extern "C" void d3d8gles_SetShroudFold(int active) {GXPipeline::get()->setShroudFold(active!=0);}
+extern "C" unsigned d3d8gles_XROrdinarySkipped() {return GXPipeline::get()->xrOrdinarySkipped();}
+extern "C" bool d3d8gles_BeginXRUI(bool elideWorldCopy) { return GXPipeline::get()->beginXRUI(elideWorldCopy); }
+extern "C" bool d3d8gles_XRSplitReady() { return GXPipeline::get()->xrSplitReady(); }
+extern "C" unsigned int d3d8gles_GetXRWorldTexture() { return (unsigned int)GXPipeline::get()->imageHandle(GXImage::World); }
+extern "C" bool d3d8gles_BeginXRStereo(int w,int h,const float *l,const float *r,const float *b,float a,const float *c,bool atlas,bool multiview) { return GXPipeline::get()->beginXRStereo(w,h,l,r,b,a,c,atlas,multiview); }
+extern "C" void d3d8gles_ConfigureXRMultiview(void *(*resolver)(const char *)) {GXPipeline::get()->configureXRMultiview(resolver);}
+extern "C" bool d3d8gles_XRStereoMultiview() {return GXPipeline::get()->xrStereoMultiview();}
+extern "C" bool d3d8gles_XRStereoAtlas() { return GXPipeline::get()->xrStereoAtlas(); }
+extern "C" void d3d8gles_EndXRStereo() { GXPipeline::get()->endXRStereo(); }
+extern "C" void d3d8gles_DrawXRDecorations(const float *vertices,int count) {GXPipeline::get()->drawXRDecorations(vertices,count);}
+extern "C" void d3d8gles_DrawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength) {GXPipeline::get()->drawXRHandShadow(xyz,count,capA,capB,capCount,metre,strength);}
+extern "C" unsigned int d3d8gles_XRStereoTexture(int eye) { return (unsigned int)GXPipeline::get()->imageHandle(GXImage::Stereo,eye); }
+extern "C" unsigned int d3d8gles_GetXRUITexture() { return (unsigned int)GXPipeline::get()->imageHandle(GXImage::UI); }
 
 // ---------------------------------------------------------------------------
 // Entry point. Named distinctly from the real Direct3DCreate8 (unlike the

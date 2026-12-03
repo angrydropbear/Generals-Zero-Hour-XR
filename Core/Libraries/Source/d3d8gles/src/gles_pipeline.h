@@ -29,6 +29,7 @@
 */
 
 #pragma once
+#include "gx_pipeline.h"
 #include "XRMultiview.h"
 #include "XRWorldElision.h"
 
@@ -96,9 +97,26 @@ struct GLBufferState {
 	}
 };
 
-class WebGLPipeline {
+// GeneralsX @feature Vulkan 03/12/2026 The GLES implementation of GXPipeline
+// (gx_pipeline.h). The methods below that share a signature with the
+// interface override it; d3d8gles.cpp reaches them through GXPipeline::get().
+class WebGLPipeline final : public GXPipeline {
 public:
 	static WebGLPipeline *get(); // created on first use (game pthread)
+
+	// GXPipeline: images as GL texture names, and resource release.
+	GXImageHandle imageHandle(GXImage image, int eye = 0) const
+	{
+		switch (image) {
+		case GXImage::Composed: return offscreenTexture();
+		case GXImage::World: return xrWorldTexture();
+		case GXImage::UI: return xrUITexture();
+		case GXImage::Stereo: return xrStereoTexture(eye);
+		}
+		return 0;
+	}
+	void releaseTexture(GLTextureState &state);
+	void releaseBuffer(GLBufferState &state);
 
 	// Context management. Returns false if GLES3 is unavailable.
 	bool initContext(int backbufferWidth, int backbufferHeight, SDL_Window *window);
