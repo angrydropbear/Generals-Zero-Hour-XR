@@ -285,9 +285,20 @@ public:
 	bool beginXRUI(bool) override { return false; }
 	bool xrSplitReady() const override { return false; }
 	GXImageHandle imageHandle(GXImage, int) const override { return 0; }
-	void setShroudTexture(WebGLTexture *, const float *) override {}
-	void setShroudFold(bool) override {}
-	bool shroudFoldAvailable() override { return false; }
+	// The shroud folded into the base draw: the engine names the texture and
+	// its world-to-UV mapping once per scene, then marks the draws to fold.
+	void setShroudTexture(WebGLTexture *tex, const float *worldToUV) override
+	{
+		pollShroudMarker();
+		if (tex != m_shroudTexture) {
+			if (tex) tex->AddRef();
+			if (m_shroudTexture) m_shroudTexture->Release();
+			m_shroudTexture = tex;
+		}
+		if (worldToUV) memcpy(m_shroudST, worldToUV, sizeof(m_shroudST));
+	}
+	void setShroudFold(bool active) override { m_shroudFold = active; }
+	bool shroudFoldAvailable() override { return !m_shroudFoldDisabled; }
 	void configureXRMultiview(void *(*)(const char *)) override {}
 	bool beginXRStereo(int, int, const float *, const float *, const float *, float, const float *, bool, bool) override
 	{
@@ -368,6 +379,26 @@ private:
 	{
 		if (m_notYetCalls++ < 16) gxvkLog("not implemented yet: %s", what);
 	}
+
+	// Same switch as the GLES backend, for comparing the two shroud paths: a
+	// file named gx_shroud_twopass.txt in the game's working directory turns
+	// the fold off. Looked for once every 60 scenes.
+	void pollShroudMarker()
+	{
+		if ((m_shroudMarkerPoll++ % 60) != 0) return;
+		FILE *marker = fopen("gx_shroud_twopass.txt", "r");
+		const bool disabled = marker != nullptr;
+		if (marker) fclose(marker);
+		if (disabled != m_shroudFoldDisabled || m_shroudMarkerPoll == 1)
+			gxvkLog("shroud %s", disabled ? "two-pass (marker)" : "single-pass fold");
+		m_shroudFoldDisabled = disabled;
+	}
+
+	WebGLTexture *m_shroudTexture = nullptr; // holds a reference
+	float m_shroudST[4] = {0, 0, 0, 0};      // scale xy, offset zw
+	bool m_shroudFold = false, m_shroudFoldDisabled = false;
+	unsigned m_shroudMarkerPoll = 0;
+	VkSampler m_shroudSampler = VK_NULL_HANDLE;
 
 	bool m_ready = false;
 	unsigned m_notYetCalls = 0;
@@ -1875,15 +1906,33 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
                               VkDeviceSize indexOffset, unsigned indexFormat, unsigned first, int baseVertex)
 {
 	gxff::ProgramDesc desc;
-	if (!gxff::describeProgram(dev, fvf, false, &desc)) {
+	if (!gxff::describeProgram(dev, fvf, m_shroudFold && m_shroudTexture, &desc)) {
 		static bool s_warned = false;
 		if (!s_warned) gxvkLog("unsupported FVF 0x%x", fvf);
 		s_warned = true;
 		return;
 	}
 	if (stride == 0) stride = (unsigned)desc.layout.stride;
-	GXVkTexture *textures[2] = {nullptr, nullptr};
-	VkSampler samplers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	GXVkTexture *textures[3] = {nullptr, nullptr, nullptr};
+	VkSampler samplers[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+	if (desc.shroud) {
+		// Its own sampler, so a stage's filter settings never change the shroud.
+		if (!m_shroudSampler) {
+			VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+			info.minFilter = info.magFilter = VK_FILTER_LINEAR;
+			info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+			info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+			info.maxLod = 0.25f; // base level only
+			gxvkOk(vkCreateSampler(m_device, &info, nullptr, &m_shroudSampler), "vkCreateSampler(shroud)");
+		}
+		textures[gxff::kBindShroud] = ensureTexture(m_shroudTexture);
+		samplers[gxff::kBindShroud] = m_shroudSampler;
+		if (!textures[gxff::kBindShroud] || !m_shroudSampler || textures[gxff::kBindShroud] == m_target) {
+			// No usable shroud image: the draw goes ahead unshrouded.
+			textures[gxff::kBindShroud] = nullptr;
+			gxff::describeProgram(dev, fvf, false, &desc);
+		}
+	}
 	for (int s = 0; s < 2; s++) {
 		if (!desc.stageReadsTexture[s]) continue;
 		WebGLTexture *texture = dev->getTexture2D(s);
@@ -1913,7 +1962,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	applyDynamicState(dev, primType);
 	applyBlocks(dev, desc);
 	applyVertexInput(desc.layout, fvf, stride);
-	for (int s = 0; s < 2; s++) {
+	for (int s = 0; s < 3; s++) {
 		if (!textures[s]) continue;
 		const VkImageView view = textures[s]->image.view;
 		if (m_bound.textureView[s] == view && m_bound.textureSampler[s] == samplers[s]) continue;
@@ -1931,6 +1980,10 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	// The world matrix changes on nearly every draw: a push constant.
 	if (!desc.layout.xyzrhw) {
 		vkCmdPushConstants(m_cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
+	}
+	if (desc.shroud) {
+		vkCmdPushConstants(m_cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST),
+		                   sizeof(m_shroudST), m_shroudST);
 	}
 
 	if (m_bound.vertexBuffer != vertexBuffer || m_bound.vertexOffset != vertexOffset) {

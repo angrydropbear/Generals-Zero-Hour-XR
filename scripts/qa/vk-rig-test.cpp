@@ -793,6 +793,68 @@ static void caseRenderTargets(IDirect3DDevice8 *dev)
 	expectPixel(after, "render-target-after", 100, 100, 0x303030FF);
 }
 
+// The shroud folded into a world draw: the texture is looked up by world
+// position, multiplies the colour and leaves alpha alone, and a draw that is
+// not marked for folding is untouched.
+static void caseShroud(IDirect3DDevice8 *dev)
+{
+	const char *n = "shroud";
+	check(d3d8gles_ShroudFoldAvailable() != 0, "%s: fold available", n);
+	// 2x2, D3DCOLOR texels: v = 0 row is half grey, white; v = 1 row is black, quarter grey.
+	const uint32_t texels[4] = {0xFF808080, 0xFFFFFFFF, 0xFF000000, 0xFF404040};
+	IDirect3DTexture8 *shroud = makeTexture(dev, 2, 2, 1, D3DFMT_A8R8G8B8, texels, sizeof(texels));
+
+	struct WorldVertex {
+		float x, y, z;
+		D3DCOLOR color;
+	};
+	const D3DCOLOR tint = 0x8040C0FF; // alpha 0x80
+	const WorldVertex quad[4] = {{-1, 1, 0, tint}, {1, 1, 0, tint}, {-1, 0, 0, tint}, {1, 0, 0, tint}};
+
+	beginFrame(dev, 0xFF000000);
+	D3DMATRIX view = identity(), proj = identity(), world = identity();
+	proj._11 = 2.0f / 4.0f; // orthographic, 4 units wide and high, 0..10 deep
+	proj._22 = 2.0f / 4.0f;
+	proj._33 = 1.0f / 10.0f;
+	world._43 = 5.0f;
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+
+	// World x -1..1 to u 0..1, world y 0..1 to v 0..1.
+	const float worldToUV[4] = {0.5f, 1.0f, 1.0f, 0.0f};
+	d3d8gles_SetShroudTexture(shroud, worldToUV);
+	d3d8gles_SetShroudFold(1);
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(WorldVertex));
+	d3d8gles_SetShroudFold(0);
+	world._42 = -1.5f; // the same quad lower down, not folded
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(WorldVertex));
+
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	const Frame frame = endFrame(dev, n);
+	d3d8gles_SetShroudTexture(nullptr, nullptr);
+	if (shroud) shroud->Release();
+
+	// x -1..1 is columns 160..480; y 0..1 is rows 180..90 (+Y is up).
+	expectPixelNear(frame, n, 240, 157, 0x20608080, 1); // u .25, v .25: half grey
+	expectPixelNear(frame, n, 400, 157, 0x40C0FF80, 1); // u .75, v .25: white, colour unchanged
+	expectPixelNear(frame, n, 240, 112, 0x00000080, 1); // u .25, v .75: black, alpha still the vertex's
+	expectPixelNear(frame, n, 400, 112, 0x10304080, 1); // u .75, v .75: quarter grey
+	expectPixelNear(frame, n, 240, 270, 0x40C0FF80, 1); // not folded
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -823,6 +885,7 @@ int main(int argc, char **argv)
 	caseFogStencil(dev);
 	caseTextures(dev);
 	caseRenderTargets(dev);
+	caseShroud(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());
