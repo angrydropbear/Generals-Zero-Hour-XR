@@ -19,17 +19,25 @@
 
 // Which side-by-side build this is, from its package id. The Ghost build is
 // the same native library as the Hands build; only its defaults differ.
-enum class XrBuildVariant {Standard,Hands,Ghost};
+// GeneralsX @feature Vulkan 03/12/2026 The Vulkan build (vulkan branch) is the
+// Ghost build with the Vulkan renderer: it takes every Ghost default.
+enum class XrBuildVariant {Standard,Hands,Ghost,Vulkan};
 inline XrBuildVariant xrBuildVariant(const char *package) {
 	const std::string id=package ? package:"";
 	const auto ends=[&](const char *suffix) {
 		const size_t n=strlen(suffix);
 		return id.size()>=n && id.compare(id.size()-n,n,suffix)==0;
 	};
-	return ends(".ghost") ? XrBuildVariant::Ghost:ends(".hands") ? XrBuildVariant::Hands:XrBuildVariant::Standard;
+	return ends(".vulkan") ? XrBuildVariant::Vulkan:ends(".ghost") ? XrBuildVariant::Ghost:
+		ends(".hands") ? XrBuildVariant::Hands:XrBuildVariant::Standard;
 }
 inline const char *xrBuildVariantTitle(XrBuildVariant variant) {
-	return variant==XrBuildVariant::Ghost ? "ZH XR GHOST":variant==XrBuildVariant::Hands ? "ZH XR HANDS":"ZH XR";
+	return variant==XrBuildVariant::Vulkan ? "ZH XR VULKAN":variant==XrBuildVariant::Ghost ? "ZH XR GHOST":
+		variant==XrBuildVariant::Hands ? "ZH XR HANDS":"ZH XR";
+}
+// Ghost hands and the diagnostics readout start switched on.
+inline bool xrBuildVariantGhostDefaults(XrBuildVariant variant) {
+	return variant==XrBuildVariant::Ghost || variant==XrBuildVariant::Vulkan;
 }
 
 // Classic 5x7 column font, ASCII 0x20..0x7E. Bit 0 is the top row.

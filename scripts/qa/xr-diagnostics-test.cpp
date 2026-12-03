@@ -36,6 +36,9 @@ int main(int argc,char **argv) {
 	check(xrBuildVariant("com.generalsx.zerohour.xr.ghost")==XrBuildVariant::Ghost,"ghost id");
 	check(xrBuildVariant(nullptr)==XrBuildVariant::Standard && xrBuildVariant("")==XrBuildVariant::Standard,"no id");
 	check(xrBuildVariant("ghost")==XrBuildVariant::Standard,"suffix needs its dot");
+	check(xrBuildVariant("com.generalsx.zerohour.xr.vulkan")==XrBuildVariant::Vulkan,"vulkan id");
+	check(xrBuildVariantGhostDefaults(XrBuildVariant::Vulkan) && xrBuildVariantGhostDefaults(XrBuildVariant::Ghost),"ghost defaults on");
+	check(!xrBuildVariantGhostDefaults(XrBuildVariant::Hands) && !xrBuildVariantGhostDefaults(XrBuildVariant::Standard),"ghost defaults off");
 
 	// ---- The readout switch lives in the hand settings side file (v2). ----
 	{

@@ -2032,7 +2032,7 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		// diagnostics readout on. Either can still be changed in the menu.
 		const std::string package=xrPackageName(env,activityRef);
 		x.diag.variant=xrBuildVariant(package.c_str());
-		if(x.diag.variant==XrBuildVariant::Ghost) {x.layout.handVisual=1;x.layout.diagnostics=1;}
+		if(xrBuildVariantGhostDefaults(x.diag.variant)) {x.layout.handVisual=1;x.layout.diagnostics=1;}
 		const bool handSettings=x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
 		XR_LOG("D0 build %s (%s, CI run %d): hands=%d visual=%d diagnostics=%d (%s)",xrBuildVariantTitle(x.diag.variant),
 			package.c_str(),XrGameBoot_BuildNumber(),x.layout.handInput,x.layout.handVisual,x.layout.diagnostics,
