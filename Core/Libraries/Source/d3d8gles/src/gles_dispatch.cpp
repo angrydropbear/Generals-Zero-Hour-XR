@@ -4,6 +4,7 @@
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
 #include <cstdio>
+#include "XRDeferredTarget.h"
 
 namespace {
 
@@ -197,7 +198,26 @@ PFN_glViewport d3d8gles_pfn_glViewport = nullptr;
 
 } // namespace
 
+// GeneralsX @performance Hands 03/12/2026 The flat framebuffer bind owed after
+// a stereo world draw (XRDeferredTarget.h). Every call below that reads or
+// writes the bound framebuffer settles it first; nothing is ever owed unless
+// the pipeline asked for it (d3d8gles_DeferFramebuffer), so with the switch
+// off these wrappers behave exactly as before.
+static GXDeferredTarget s_deferred;
+static inline void gxNeedFramebuffer()
+{
+	if (s_deferred.armed) s_deferred.need([](unsigned target, unsigned framebuffer) { d3d8gles_pfn_glBindFramebuffer(target, framebuffer); });
+}
+
 extern "C" {
+
+void d3d8gles_DeferFramebuffer(unsigned flat, unsigned stereo) { s_deferred.defer(flat, stereo); }
+void d3d8gles_SettleFramebuffer() { gxNeedFramebuffer(); }
+void d3d8gles_DeferredFramebufferCounts(unsigned *avoided, unsigned *issued)
+{
+	if (avoided) *avoided = s_deferred.avoided;
+	if (issued) *issued = s_deferred.issued;
+}
 
 GL_APICALL void GL_APIENTRY glActiveTexture(GLenum texture)
 {
@@ -221,6 +241,10 @@ GL_APICALL void GL_APIENTRY glBindBufferBase(GLenum target, GLuint index, GLuint
 
 GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer)
 {
+	if (s_deferred.armed) {
+		s_deferred.bind(target, framebuffer, [](unsigned t, unsigned f) { d3d8gles_pfn_glBindFramebuffer(t, f); });
+		return;
+	}
 	d3d8gles_pfn_glBindFramebuffer(target, framebuffer);
 }
 
@@ -244,14 +268,14 @@ GL_APICALL void GL_APIENTRY glBlendFunc(GLenum sfactor, GLenum dfactor)
 	d3d8gles_pfn_glBlendFunc(sfactor, dfactor);
 }
 GL_APICALL void GL_APIENTRY glBlendFuncSeparate(GLenum s, GLenum d, GLenum sa, GLenum da) { d3d8gles_pfn_glBlendFuncSeparate(s,d,sa,da); }
-GL_APICALL void GL_APIENTRY glDrawBuffers(GLsizei n, const GLenum *b) { d3d8gles_pfn_glDrawBuffers(n,b); }
-GL_APICALL void GL_APIENTRY glClearBufferfv(GLenum b, GLint d, const GLfloat *v) { d3d8gles_pfn_glClearBufferfv(b,d,v); }
+GL_APICALL void GL_APIENTRY glDrawBuffers(GLsizei n, const GLenum *b) { gxNeedFramebuffer(); d3d8gles_pfn_glDrawBuffers(n,b); }
+GL_APICALL void GL_APIENTRY glClearBufferfv(GLenum b, GLint d, const GLfloat *v) { gxNeedFramebuffer(); d3d8gles_pfn_glClearBufferfv(b,d,v); }
 
 GL_APICALL void GL_APIENTRY glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                                               GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                                               GLbitfield mask, GLenum filter)
 {
-	d3d8gles_pfn_glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+	gxNeedFramebuffer(); d3d8gles_pfn_glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 
 GL_APICALL void GL_APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
@@ -276,12 +300,12 @@ GL_APICALL GLboolean GL_APIENTRY glUnmapBuffer(GLenum target)
 
 GL_APICALL GLenum GL_APIENTRY glCheckFramebufferStatus(GLenum target)
 {
-	return d3d8gles_pfn_glCheckFramebufferStatus(target);
+	gxNeedFramebuffer(); return d3d8gles_pfn_glCheckFramebufferStatus(target);
 }
 
 GL_APICALL void GL_APIENTRY glClear(GLbitfield mask)
 {
-	d3d8gles_pfn_glClear(mask);
+	gxNeedFramebuffer(); d3d8gles_pfn_glClear(mask);
 }
 
 GL_APICALL void GL_APIENTRY glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
@@ -336,7 +360,7 @@ GL_APICALL void GL_APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
 
 GL_APICALL void GL_APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers)
 {
-	d3d8gles_pfn_glDeleteFramebuffers(n, framebuffers);
+	gxNeedFramebuffer(); d3d8gles_pfn_glDeleteFramebuffers(n, framebuffers);
 }
 
 GL_APICALL void GL_APIENTRY glDeleteProgram(GLuint program)
@@ -391,12 +415,12 @@ GL_APICALL void GL_APIENTRY glDisableVertexAttribArray(GLuint index)
 
 GL_APICALL void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
-	d3d8gles_pfn_glDrawArrays(mode, first, count);
+	gxNeedFramebuffer(); d3d8gles_pfn_glDrawArrays(mode, first, count);
 }
 
 GL_APICALL void GL_APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-	d3d8gles_pfn_glDrawElements(mode, count, type, indices);
+	gxNeedFramebuffer(); d3d8gles_pfn_glDrawElements(mode, count, type, indices);
 }
 
 GL_APICALL void GL_APIENTRY glEnable(GLenum cap)
@@ -411,17 +435,17 @@ GL_APICALL void GL_APIENTRY glEnableVertexAttribArray(GLuint index)
 
 GL_APICALL void GL_APIENTRY glFinish(void)
 {
-	d3d8gles_pfn_glFinish();
+	gxNeedFramebuffer(); d3d8gles_pfn_glFinish();
 }
 
 GL_APICALL void GL_APIENTRY glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)
 {
-	d3d8gles_pfn_glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
+	gxNeedFramebuffer(); d3d8gles_pfn_glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
 }
 
 GL_APICALL void GL_APIENTRY glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
 {
-	d3d8gles_pfn_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+	gxNeedFramebuffer(); d3d8gles_pfn_glFramebufferTexture2D(target, attachment, textarget, texture, level);
 }
 
 GL_APICALL void GL_APIENTRY glGenBuffers(GLsizei n, GLuint *buffers)
@@ -461,7 +485,7 @@ GL_APICALL GLenum GL_APIENTRY glGetError(void)
 
 GL_APICALL void GL_APIENTRY glGetBooleanv(GLenum pname, GLboolean *data)
 {
-	d3d8gles_pfn_glGetBooleanv(pname, data);
+	gxNeedFramebuffer(); d3d8gles_pfn_glGetBooleanv(pname, data);
 }
 
 GL_APICALL void GL_APIENTRY glGenQueries(GLsizei n, GLuint *ids)
@@ -486,7 +510,7 @@ GL_APICALL void GL_APIENTRY glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint 
 
 GL_APICALL void GL_APIENTRY glGetIntegerv(GLenum pname, GLint *data)
 {
-	d3d8gles_pfn_glGetIntegerv(pname, data);
+	gxNeedFramebuffer(); d3d8gles_pfn_glGetIntegerv(pname, data);
 }
 
 GL_APICALL void GL_APIENTRY glGetProgramInfoLog(GLuint program, GLsizei bufSize, GLsizei *length, GLchar *infoLog)
@@ -532,7 +556,7 @@ GL_APICALL void GL_APIENTRY glLinkProgram(GLuint program)
 GL_APICALL void GL_APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                                          GLenum format, GLenum type, void *pixels)
 {
-	d3d8gles_pfn_glReadPixels(x, y, width, height, format, type, pixels);
+	gxNeedFramebuffer(); d3d8gles_pfn_glReadPixels(x, y, width, height, format, type, pixels);
 }
 
 GL_APICALL void GL_APIENTRY glPixelStorei(GLenum pname, GLint param)

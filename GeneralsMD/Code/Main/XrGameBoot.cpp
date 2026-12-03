@@ -128,6 +128,8 @@ static D3D8GLES_XRConfig s_xrConfig;
 static bool s_booted = false;
 static std::string s_layoutPath;
 static std::string s_externalPath;
+static XrPerfSwitches s_perf;
+void XrGameBoot_SetPerf(const XrPerfSwitches &perf) { s_perf=perf; }
 static std::string s_textLanguagePath;
 static const char *s_languageNotice="XR sofort; Spieltexte nach Neustart (Sprachdateien nötig)";
 static const char *s_groupNotice="";
@@ -415,6 +417,16 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 	// the 2D loop): the XR compositor paces via xrWaitFrame, and a sleep
 	// inside executeSingleFrame would stall the XR frame loop.
 	TheFramePacer = new FramePacer();
+	// GeneralsX @performance Hands 03/12/2026 The simulation keeps its own 30
+	// ticks per second whatever the display rate. It used to tick once per
+	// rendered frame, so the match ran about 1.5 times too fast at 45 fps and
+	// paid for a simulation step in every frame. Only the logic time scale is
+	// switched on; the pacer's frame limit stays off (see the note above).
+	if(s_perf.logic30) {
+		TheFramePacer->setLogicTimeScaleFps(LOGICFRAMES_PER_SECOND);
+		TheFramePacer->enableLogicTimeScale(TRUE);
+	}
+	d3d8gles_SetXRPerf(s_perf.lazyFbo ? D3D8GLES_XRPERF_LAZY_FBO:0);
 	TheGameEngine = CreateGameEngine();
 	GXLOG("engine init starting (this takes ~a minute)...");
 	try {
@@ -455,6 +467,7 @@ static char s_benchScene[200]="";
 static bool s_benchHeld=false;
 unsigned XrGameBoot_LogicFrame() { return s_booted && TheGameLogic ? TheGameLogic->getFrame() : 0; }
 unsigned long long XrGameBoot_DrawTotal() { return d3d8gles_DrawTotal(); }
+void XrGameBoot_DeferredBinds(unsigned *avoided,unsigned *issued) { d3d8gles_DeferredFramebufferCounts(avoided,issued); }
 void XrGameBoot_BenchConfigure(const XrBenchConfig &config) {
 	s_benchConfig=config;s_bench=XrBenchState{};s_benchScene[0]=0;s_benchHeld=false;
 }

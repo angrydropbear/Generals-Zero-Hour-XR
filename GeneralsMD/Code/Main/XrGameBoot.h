@@ -19,6 +19,7 @@
 #include "XrLayers.h"
 #include "XrWorld.h"
 #include "XrBench.h"
+#include "XrPerfSwitches.h"
 #include <cstdint>
 #include <string>
 std::string XrGameBoot_HoverInfo(float x,float y);
@@ -164,6 +165,11 @@ void XrGameBoot_RoutePointer(int target); // 0 composed, 1 world, 2 windows
 // readout: the simulation's frame number and the draw calls issued so far.
 unsigned XrGameBoot_LogicFrame();
 unsigned long long XrGameBoot_DrawTotal();
+// Flat-framebuffer return trips the world pass saved / made (running totals).
+void XrGameBoot_DeferredBinds(unsigned *avoided,unsigned *issued);
+// GeneralsX @performance Hands 03/12/2026 Run-time switches (XrPerfSwitches.h).
+// Call before XrGameBoot_Init: the engine reads them while it starts.
+void XrGameBoot_SetPerf(const XrPerfSwitches &perf);
 // Unattended benchmark (XrBench.h). Configure once after boot; the engine
 // side then starts the replay, fast-forwards and reports its phase.
 void XrGameBoot_BenchConfigure(const XrBenchConfig &config);

@@ -2455,7 +2455,13 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 		if(m_xrStereoAtlas) glDisable(GL_SCISSOR_TEST);
 		glUniform1i(prog->uXrActive,0);
 		if(prog!=ordinary) {applyUniforms(dev,ordinary,fvf);bindTextures(dev,ordinary);}
-		glBindFramebuffer(GL_FRAMEBUFFER,m_offFBO);
+		// GeneralsX @performance Hands 03/12/2026 Stage 1 of the stereo-first
+		// world pass: after a multiview draw the return to the flat target is
+		// only owed. The GL call layer makes it before anything that touches
+		// the bound framebuffer, and drops it if the next thing is another
+		// multiview draw (the usual case while the flat world copy is omitted).
+		if(multiview && (m_xrPerf&D3D8GLES_XRPERF_LAZY_FBO)) d3d8gles_DeferFramebuffer(m_offFBO,m_xrMultiviewFBO);
+		else glBindFramebuffer(GL_FRAMEBUFFER,m_offFBO);
 		// Restore the exact pre-eye state without reissuing untouched depth,
 		// cull, bias and stencil parameters. The full cache remains valid.
 		m_xrRestoreCalls+=gxXrRestoreDrawState(m_lastFixedStateKey,m_curRTHeight,shadow,m_xrUI && m_curFBO==0,d3dBlendToGL);
@@ -2983,6 +2989,8 @@ void WebGLPipeline::endXRStereo()
 {
 	if(!m_xrStereoActive) return;
 	m_xrStereoActive=false;
+	// The world pass is over: whatever follows gets the flat target for real.
+	d3d8gles_SettleFramebuffer();
 	// GeneralsX @bugfix Codex 13/09/2026 Submitted draws can all be invisible.
 	// Validate actual alpha in BOTH eyes once per activation/allocation before
 	// hiding the planar board. Failed probes retry every 120 frames; successful

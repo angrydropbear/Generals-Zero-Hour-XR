@@ -117,7 +117,7 @@ run_one() {
 	adb shell 'am broadcast -a com.oculus.vrpowermanager.prox_close' >/dev/null
 	sleep 3
 	adb logcat -c
-	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I >"$log" 2>&1 &
+	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I VrApi:I >"$log" 2>&1 &
 	LOGCAT_PID=$!
 	adb shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1
 	say "$name run $run started:$settings (battery $before C)"
@@ -169,8 +169,8 @@ run_one() {
 # ---- Tables from the logs on disk. ----------------------------------------
 report() {
 	local csv="$OUT/results.csv" md="$OUT/results.md" log meta
-	local keys="frames secs fps frame p50 p95 p99 max stale game eyes wait gpu cpu gpuPct cpuPct tick draws flat"
-	echo "scene,run,window,$(echo $keys | tr ' ' ','),dropped,eye,tier,zoom,coverage,stereo,multiview,tempBefore,tempAfter,switches,build,settings" >"$csv"
+	local keys="frames secs fps frame p50 p95 p99 max stale game eyes wait gpu cpu gpuPct cpuPct tick draws flat saved made"
+	echo "scene,run,window,$(echo $keys | tr ' ' ','),dropped,cpuLevel,gpuLevel,eye,tier,zoom,coverage,stereo,multiview,tempBefore,tempAfter,switches,build,settings" >"$csv"
 	for log in "$OUT"/*-r[0-9]*.log; do
 		[ -f "$log" ] || continue
 		meta="${log%.log}.meta"
@@ -181,13 +181,15 @@ report() {
 			/ B1 scene / { text=$0; sub(/.* B1 scene /,"",text); fields(text,s) }
 			/ B1 phase=measure / { measuring=1 }
 			/ D1 / && measuring && !done { text=$0; sub(/.* D1 /,"",text); split("",d); fields(text,d); split(d["drop"],dr,"/"); dropped+=dr[1] }
+			# The compositor log line: "...,CPU4/GPU=3/2,..." = the levels granted.
+			/VrApi/ && measuring && !done && match($0,/CPU[0-9]*\/GPU=[0-9]+\/[0-9]+/) { text=substr($0,RSTART,RLENGTH); sub(/.*=/,"",text); split(text,lv,"/"); if(lv[1]+0>cpuLevel) cpuLevel=lv[1]+0; if(lv[2]+0>gpuLevel) gpuLevel=lv[2]+0 }
 			/ B1 done / { text=$0; sub(/.* B1 done /,"",text); fields(text,b); done=1 }
 			END {
 				if(!done) exit
 				n=split(keys,k," "); row=m["scene"] "," m["run"] "," b["lf"]
 				for(i=1;i<=n;++i) row=row "," b[k[i]]
 				gsub(/,/,";",m["settings"])
-				print row "," dropped+0 "," s["eye"] "," s["tier"] "," s["zoom"] "," s["coverage"] "," s["stereo"] "," s["multiview"] "," m["tempBefore"] "," m["tempAfter"] "," sw "," build "," m["settings"]
+				print row "," dropped+0 "," cpuLevel+0 "," gpuLevel+0 "," s["eye"] "," s["tier"] "," s["zoom"] "," s["coverage"] "," s["stereo"] "," s["multiview"] "," m["tempBefore"] "," m["tempAfter"] "," sw "," build "," m["settings"]
 			}' "$log" >>"$csv"
 	done
 	awk -F, -v series="$SERIES" -v label="$LABEL" '
@@ -196,7 +198,7 @@ report() {
 			name=$col["scene"]; if(!(name in runs)) order[++count]=name
 			++runs[name]; info[name]=$col["eye"] " zoom " $col["zoom"] " cover " $col["coverage"]
 			build=$col["build"]; if($col["switches"]!="") switches=$col["switches"]
-			n=split("frame fps p95 p99 max game eyes gpu cpu tick draws stale dropped flat gpuPct cpuPct tempAfter",want," ")
+			n=split("frame fps p95 p99 max game eyes gpu cpu tick draws stale dropped flat gpuPct cpuPct tempAfter cpuLevel gpuLevel",want," ")
 			for(i=1;i<=n;++i) { v=$col[want[i]]+0; key=name SUBSEP want[i]; sum[key]+=v
 				if(runs[name]==1 || v<lo[key]) lo[key]=v; if(runs[name]==1 || v>hi[key]) hi[key]=v }
 		}
@@ -207,12 +209,12 @@ report() {
 			print "# Frame-time benchmark: " series; print ""
 			if(label!="") print label "\n"
 			print "Build: " build (switches!="" ? "; switches " switches:"") ". Mean over the runs of each scene, lowest–highest run in brackets. Times in ms.\n"
-			print "| Scene | View | Runs | Frame | fps | 95 % | 99 % | Worst | Game | Eyes | GPU | CPU | Ticks/s | Draws | Late frames | Dropped | GPU % | CPU % | Battery °C |"
-			print "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+			print "| Scene | View | Runs | Frame | fps | 95 % | 99 % | Worst | Game | Eyes | GPU | CPU | Ticks/s | Draws | Late frames | Dropped | GPU % | CPU % | CPU/GPU level | Battery °C |"
+			print "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 			for(i=1;i<=count;++i) { n=order[i]
-				printf "| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %.0f | %.0f | %.0f | %.0f | %.1f |\n",n,info[n],runs[n],
+				printf "| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %.0f | %.0f | %.0f | %.0f | %.0f/%.0f | %.1f |\n",n,info[n],runs[n],
 					spread(n,"frame",2),spread(n,"fps",1),spread(n,"p95",1),spread(n,"p99",1),spread(n,"max",0),spread(n,"game",2),spread(n,"eyes",2),
-					spread(n,"gpu",2),spread(n,"cpu",2),spread(n,"tick",1),spread(n,"draws",0),mean(n,"stale"),mean(n,"dropped"),mean(n,"gpuPct"),mean(n,"cpuPct"),mean(n,"tempAfter")
+					spread(n,"gpu",2),spread(n,"cpu",2),spread(n,"tick",1),spread(n,"draws",0),mean(n,"stale"),mean(n,"dropped"),mean(n,"gpuPct"),mean(n,"cpuPct"),hi[n,"cpuLevel"],hi[n,"gpuLevel"],mean(n,"tempAfter")
 			}
 			if(!count) print "| (no valid runs) |"
 		}' "$csv" >"$md"
