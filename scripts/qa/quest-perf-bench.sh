@@ -38,6 +38,7 @@ TIMEOUT="${GX_PERF_TIMEOUT:-1500}"      # seconds for one run
 IDLE_WAIT="${GX_PERF_IDLE_WAIT:-1800}"  # how long to wait for a free headset
 DARK_WAIT="${GX_PERF_DARK_WAIT:-43200}" # how long to wait for a room light enough to track in
 DARK_RETRY="${GX_PERF_DARK_RETRY:-900}" # seconds between tries while it is too dark
+ATTEMPTS="${GX_PERF_ATTEMPTS:-3}"    # tries per run before giving up on it
 export MSYS_NO_PATHCONV=1
 
 [ $# -ge 1 ] || { sed -n '2,24p' "$0"; exit 2; }
@@ -264,7 +265,7 @@ failures=0
 for run in $(seq 1 "$RUNS"); do
 	for i in "${!NAMES[@]}"; do
 		done_ok=0; attempt=0; dark_waited=0
-		while [ "$attempt" -lt 3 ]; do
+		while [ "$attempt" -lt "$ATTEMPTS" ]; do
 			[ -f "$OUT/${NAMES[$i]}-r$run.log" ] && { done_ok=1; break; }   # resumed series
 			# shellcheck disable=SC2086
 			run_one "${NAMES[$i]}" "$run" ${LINES[$i]}; rc=$?
