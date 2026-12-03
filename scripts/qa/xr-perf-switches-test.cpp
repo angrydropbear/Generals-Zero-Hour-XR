@@ -23,19 +23,23 @@ int main() {
 	};
 	auto s=xrPerfRead(get);
 	check(s.logic30==1 && s.thread==1 && s.cpuLevel==3 && s.gpuLevel==3 && s.refresh==72 && s.lazyFbo==1,"everything is on by default");
-	char text[96];xrPerfDescribe(s,text,sizeof(text));
-	check(!strcmp(text,"logic30:1/thread:1/cpu:3/gpu:3/hz:72/lazy_fbo:1"),"description of the defaults");
+	check(s.lazyProgram==1 && s.frameConstants==1 && s.multiviewClear==1 && s.hygiene==1 && xrPerfRendererBits(s)==31,"including the later renderer switches");
+	char text[192];xrPerfDescribe(s,text,sizeof(text));
+	check(!strcmp(text,"logic30:1/thread:1/cpu:3/gpu:3/hz:72/lazy_fbo:1/lazy_program:1/xr_const:1/mv_clear:1/hygiene:1"),"description of the defaults");
 	check(!strchr(text,' ') && !strchr(text,','),"the description is one word for the log and the results table");
-	for(const char *name:{"logic30","thread","cpu_level","gpu_level","refresh","lazy_fbo"}) props[std::string("debug.gxperf.")+name]="0";
+	for(const char *name:{"logic30","thread","cpu_level","gpu_level","refresh","lazy_fbo","lazy_program","xr_const","mv_clear","hygiene"}) props[std::string("debug.gxperf.")+name]="0";
 	s=xrPerfRead(get);
 	check(!s.logic30 && !s.thread && !s.cpuLevel && !s.gpuLevel && !s.refresh && !s.lazyFbo,"every switch can be turned off");
+	check(!s.lazyProgram && !s.frameConstants && !s.multiviewClear && !s.hygiene && xrPerfRendererBits(s)==0,"and then the renderer is told nothing");
 	xrPerfDescribe(s,text,sizeof(text));
-	check(!strcmp(text,"logic30:0/thread:0/cpu:0/gpu:0/hz:0/lazy_fbo:0"),"description with everything off");
+	check(!strcmp(text,"logic30:0/thread:0/cpu:0/gpu:0/hz:0/lazy_fbo:0/lazy_program:0/xr_const:0/mv_clear:0/hygiene:0"),"description with everything off");
 	props["debug.gxperf.logic30"]="yes";props["debug.gxperf.cpu_level"]="9";props["debug.gxperf.refresh"]="-5";props["debug.gxperf.lazy_fbo"]="";
 	s=xrPerfRead(get);
 	check(s.logic30==1,"text that is not a number keeps the default");
 	check(s.cpuLevel==4 && s.refresh==0,"numbers are held to their range");
 	check(s.lazyFbo==1,"an empty property is an unset one");
+	props["debug.gxperf.lazy_program"]="1";props["debug.gxperf.mv_clear"]="1";
+	check(xrPerfRendererBits(xrPerfRead(get))==(1u|2u|8u),"each renderer switch has its own bit");
 	props["debug.gxperf.refresh"]="90";
 	check(xrPerfRead(get).refresh==90,"another display rate can be asked for");
 

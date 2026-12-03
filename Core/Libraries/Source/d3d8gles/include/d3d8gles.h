@@ -134,6 +134,10 @@ extern "C" bool d3d8gles_DumpXRStereo(const char *prefix);
 // is the behaviour before 03/12/2026.
 enum : unsigned {
 	D3D8GLES_XRPERF_LAZY_FBO=1, // leave the stereo framebuffer bound between world draws
+	D3D8GLES_XRPERF_LAZY_PROGRAM=2, // no flat program for a world draw whose flat copy is omitted
+	D3D8GLES_XRPERF_FRAME_CONSTANTS=4, // camera/board/eye uniforms once per program per pass
+	D3D8GLES_XRPERF_MV_CLEAR=8, // clear both eye layers through the multiview framebuffer
+	D3D8GLES_XRPERF_HYGIENE=16, // poll glGetError every 30th frame
 };
 extern "C" void d3d8gles_SetXRPerf(unsigned switches);
 // The owed flat-framebuffer bind (XRDeferredTarget.h), kept by the GL call layer.

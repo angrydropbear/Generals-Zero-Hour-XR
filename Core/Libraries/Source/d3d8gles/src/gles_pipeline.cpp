@@ -250,6 +250,7 @@ static bool parseFVF(unsigned fvf, FVFLayout *out)
 struct WebGLPipeline::ProgramInfo {
 	GLuint prog = 0;
 	XRUniformCache xrUniforms;
+	uint64_t xrConstStamp=0; // world pass whose camera/board/eye constants this program holds
 	// uniforms
 	GLint uWorld = -1;
 	GLint uXrActive=-1,uXrEyeClip=-1,uXrBoard=-1,uXrAspect=-1,uXrOpaque=-1;
@@ -2362,8 +2363,36 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 	if (!prog || !prog->prog) return;
 
 	applyFixedState(dev);
-	applyUniforms(dev, prog, fvf);
-	bindTextures(dev, prog);
+	// What kind of draw this is. Read from the device state only, so it can be
+	// decided before any program is made current.
+	const bool shadow=s_gxDrawCategory==GX_DRAWCAT_SHADOWS;
+	const bool effect=s_gxDrawCategory==GX_DRAWCAT_SORTED || s_gxDrawCategory==GX_DRAWCAT_OTHER;
+	const bool category=shadow || effect || s_gxDrawCategory==GX_DRAWCAT_MODELS || s_gxDrawCategory==GX_DRAWCAT_TERRAIN || s_gxDrawCategory==GX_DRAWCAT_SKIN;
+	const DWORD xrColorWrite=dev->getRenderState(D3DRS_COLORWRITEENABLE);
+	const bool xrColorPass=gxXrWorldColorPass(xrColorWrite,dev->getRenderState(D3DRS_STENCILENABLE)!=0,
+		dev->getRenderState(D3DRS_STENCILFUNC)==D3DCMP_ALWAYS);
+	const bool perspective=fabsf(((const float *)&dev->getTransform(D3DTS_PROJECTION))[15])<.001f;
+	const bool worldDraw=!l.xyzrhw && perspective && dev->getRenderState(D3DRS_ZENABLE);
+	const bool shadowFill=shadow && l.xyzrhw && dev->getRenderState(D3DRS_STENCILENABLE);
+	const bool stereoDraw=m_xrStereoActive && m_curFBO==0 && category && (worldDraw || shadowFill) && (xrColorPass || shadow);
+	// GeneralsX @performance Codex 14/09/2026 Omit only an immediate, eligible
+	// world draw with current targets, certified coverage and existing UI MRT.
+	// First allocation/probe, ordinary UI, RTT and non-XR retain their full draw.
+	const bool omit=m_xrElision.canOmit(stereoDraw && !m_xrUI && !m_xrCaptureEnabled,m_xrStereoCoverage,
+		m_xrWorldFBO!=0 && m_xrUITex!=0,m_xrStereoMultiview && !m_xrMultiviewFailed);
+	// GeneralsX @performance Hands 03/12/2026 Stage 2 of the stereo-first world
+	// pass: when the flat copy of this draw is omitted, the flat program is not
+	// needed at all. Its uniforms and textures used to be applied, replaced by
+	// the multiview program's, and applied again after the draw; now only the
+	// multiview program is made current. The uniform caches are kept per
+	// program, so the next flat draw finds its own state as it left it.
+	ProgramInfo *lazyStereo=nullptr;
+	if(omit && (m_xrPerf&D3D8GLES_XRPERF_LAZY_PROGRAM)) {
+		lazyStereo=getProgram(dev,fvf,true);
+		if(lazyStereo && !lazyStereo->prog) lazyStereo=nullptr; // the ordinary path reports and falls back
+	}
+	if(lazyStereo) {applyUniforms(dev,lazyStereo,fvf);bindTextures(dev,lazyStereo);}
+	else {applyUniforms(dev, prog, fvf);bindTextures(dev, prog);}
 
 	bindVertexLayout(l, vbo, ibo, fvf, stride, baseVertexBytes);
 
@@ -2383,21 +2412,6 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 	// before dynamic buffers/textures can change. Engine callbacks run once.
 	// P8 includes depth-tested world effects and the complete stencil-shadow
 	// sequence. Ordinary screen-space UI remains on the detached panel.
-	const bool shadow=s_gxDrawCategory==GX_DRAWCAT_SHADOWS;
-	const bool effect=s_gxDrawCategory==GX_DRAWCAT_SORTED || s_gxDrawCategory==GX_DRAWCAT_OTHER;
-	const bool category=shadow || effect || s_gxDrawCategory==GX_DRAWCAT_MODELS || s_gxDrawCategory==GX_DRAWCAT_TERRAIN || s_gxDrawCategory==GX_DRAWCAT_SKIN;
-	const DWORD xrColorWrite=dev->getRenderState(D3DRS_COLORWRITEENABLE);
-	const bool xrColorPass=gxXrWorldColorPass(xrColorWrite,dev->getRenderState(D3DRS_STENCILENABLE)!=0,
-		dev->getRenderState(D3DRS_STENCILFUNC)==D3DCMP_ALWAYS);
-	const bool perspective=fabsf(((const float *)&dev->getTransform(D3DTS_PROJECTION))[15])<.001f;
-	const bool worldDraw=!l.xyzrhw && perspective && dev->getRenderState(D3DRS_ZENABLE);
-	const bool shadowFill=shadow && l.xyzrhw && dev->getRenderState(D3DRS_STENCILENABLE);
-	const bool stereoDraw=m_xrStereoActive && m_curFBO==0 && category && (worldDraw || shadowFill) && (xrColorPass || shadow);
-	// GeneralsX @performance Codex 14/09/2026 Omit only an immediate, eligible
-	// world draw with current targets, certified coverage and existing UI MRT.
-	// First allocation/probe, ordinary UI, RTT and non-XR retain their full draw.
-	const bool omit=m_xrElision.canOmit(stereoDraw && !m_xrUI && !m_xrCaptureEnabled,m_xrStereoCoverage,
-		m_xrWorldFBO!=0 && m_xrUITex!=0,m_xrStereoMultiview && !m_xrMultiviewFailed);
 	if(omit)m_xrElision.omit();else submit();
 	if(stereoDraw) {
 		// GeneralsX @performance Codex 14/09/2026 Submit both array layers now.
@@ -2406,8 +2420,8 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 		ProgramInfo *ordinary=prog;
 		bool multiview=m_xrStereoMultiview && !m_xrMultiviewFailed;
 		if(multiview) {
-			auto *stereo=getProgram(dev,fvf,true);
-			if(stereo && stereo->prog) {prog=stereo;applyUniforms(dev,prog,fvf);bindTextures(dev,prog);}
+			auto *stereo=lazyStereo ? lazyStereo:getProgram(dev,fvf,true);
+			if(stereo && stereo->prog) {prog=stereo;if(!lazyStereo) {applyUniforms(dev,prog,fvf);bindTextures(dev,prog);}}
 			else {multiview=false;m_xrMultiviewFailed=true;fprintf(stderr,"[d3d8gles] P15 multiview shader failed; reference fallback\n");}
 		}
 		// P8 stencil volume geometry must NOT be clipped to board height:
@@ -2429,12 +2443,16 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 		const float *view=(const float *)&dev->getTransform(D3DTS_VIEW);
 		bool identity=true;for(int i=0;i<16;++i) identity=identity && fabsf(view[i]-(i%5==0 ? 1.0f:0.0f))<.00001f;
 		glUniform1i(prog->uXrViewSpace,effect && identity);
-		glUniformMatrix4fv(prog->uXrCamera,1,GL_FALSE,m_xrCamera);
+		// GeneralsX @performance Hands 03/12/2026 Stage 3: camera, board, aspect
+		// and the eye matrices are the same for every draw of a world pass, so
+		// each program gets them once per pass instead of once per draw.
+		const bool constants=!(m_xrPerf&D3D8GLES_XRPERF_FRAME_CONSTANTS) || prog->xrConstStamp!=m_xrConstStamp;
+		if(constants) glUniformMatrix4fv(prog->uXrCamera,1,GL_FALSE,m_xrCamera);
 		if(m_xrStereoDraws==0 && !m_xrStereoCoverage && m_xrStereoProbeWait==0)
 			fprintf(stderr,"[d3d8gles] P7.1 first draw category=%d colorMask=%u blend=%u cull=%u depth=%u\n",
 				s_gxDrawCategory,xrColorWrite,dev->getRenderState(D3DRS_ALPHABLENDENABLE),
 				dev->getRenderState(D3DRS_CULLMODE),dev->getRenderState(D3DRS_ZFUNC));
-		glUniformMatrix4fv(prog->uXrBoard,1,GL_FALSE,m_xrBoard);glUniform1f(prog->uXrAspect,m_xrStereoAspect);
+		if(constants) {glUniformMatrix4fv(prog->uXrBoard,1,GL_FALSE,m_xrBoard);glUniform1f(prog->uXrAspect,m_xrStereoAspect);}
 		// RGB retains the engine blend equation; alpha records coverage for MR.
 		if(dev->getRenderState(D3DRS_ALPHABLENDENABLE)) glBlendFuncSeparate(
 			d3dBlendToGL(dev->getRenderState(D3DRS_SRCBLEND)),d3dBlendToGL(dev->getRenderState(D3DRS_DESTBLEND)),GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
@@ -2445,7 +2463,8 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 		else glViewport(0,0,m_xrStereoW,m_xrStereoH);
 		if(multiview) {
 			glBindFramebuffer(GL_FRAMEBUFFER,m_xrMultiviewFBO);
-			glUniformMatrix4fv(prog->uXrEyeClip,2,GL_FALSE,m_xrEyeClip[0]);submit();
+			if(constants) glUniformMatrix4fv(prog->uXrEyeClip,2,GL_FALSE,m_xrEyeClip[0]);
+			submit();
 		} else for(int eye=0;eye<2;++eye) {
 			if(!m_xrStereoAtlas) glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[eye]);
 			const int eyeX=m_xrStereoAtlas ? eye*m_xrStereoW:0;
@@ -2454,7 +2473,8 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 		}
 		if(m_xrStereoAtlas) glDisable(GL_SCISSOR_TEST);
 		glUniform1i(prog->uXrActive,0);
-		if(prog!=ordinary) {applyUniforms(dev,ordinary,fvf);bindTextures(dev,ordinary);}
+		prog->xrConstStamp=m_xrConstStamp;
+		if(prog!=ordinary && !lazyStereo) {applyUniforms(dev,ordinary,fvf);bindTextures(dev,ordinary);}
 		// GeneralsX @performance Hands 03/12/2026 Stage 1 of the stereo-first
 		// world pass: after a multiview draw the return to the flat target is
 		// only owed. The GL call layer makes it before anything that touches
@@ -2826,6 +2846,7 @@ void WebGLPipeline::invalidateCachedGLState()
 	if (!m_ctxReady) return;
 	m_lastProgram = 0;
 	if(m_xrMode)++m_xrUniformEpoch; // External GL users may have changed uniforms.
+	++m_xrConstStamp;
 	m_haveLastVAOKey = false;
 	m_haveFixedStateKey = false;
 	m_lastArrayBuffer = ~0u;
@@ -2897,6 +2918,7 @@ void WebGLPipeline::destroyXRStereo()
 	if(m_xrDecorVAO) glDeleteVertexArrays(1,&m_xrDecorVAO);
 	if(m_xrDecorVBO) glDeleteBuffers(1,&m_xrDecorVBO);
 	m_xrDecorProgram=m_xrDecorVAO=m_xrDecorVBO=0;
+	m_xrDecorEyeLoc=m_xrDecorBoardLoc=m_xrDecorAspectLoc=-1;
 	if(m_xrHandShadowProgram) glDeleteProgram(m_xrHandShadowProgram);
 	if(m_xrHandShadowVAO) glDeleteVertexArrays(1,&m_xrHandShadowVAO);
 	if(m_xrHandShadowVBO) glDeleteBuffers(1,&m_xrHandShadowVBO);
@@ -2977,13 +2999,28 @@ bool WebGLPipeline::beginXRStereo(int width,int height,const float *left,const f
 		m_xrAtlasRequested=atlas;m_xrMultiviewRequested=multiview;
 		fprintf(stderr,"[d3d8gles] P15 geometry targets %dx%d per eye, %s; unchanged total pixels\n",width,height,m_xrStereoMultiview ? "multiview":m_xrStereoAtlas ? "atlas":"separate");
 	}
+	memcpy(m_xrEyeClip[0],left,sizeof(m_xrEyeClip[0]));memcpy(m_xrEyeClip[1],right,sizeof(m_xrEyeClip[1]));
+	memcpy(m_xrBoard,board,sizeof(m_xrBoard));m_xrStereoAspect=aspect;
+	++m_xrConstStamp;
+	// GeneralsX @performance Hands 03/12/2026 One clear of both layers through
+	// the multiview framebuffer the world draws use, instead of one per layer
+	// through two other framebuffers: the tile pass can then begin with the
+	// clear rather than with a load of both layers. With the lazy framebuffer
+	// switch on, that framebuffer simply stays bound for the first world draw.
+	const bool multiviewClear=(m_xrPerf&D3D8GLES_XRPERF_MV_CLEAR) && m_xrStereoMultiview && !m_xrMultiviewFailed && m_xrMultiviewFBO;
+	if(multiviewClear) invalidateCachedGLState(); // first: it binds the flat target
 	glDisable(GL_SCISSOR_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glDepthMask(GL_TRUE);glClearDepthf(1);
 	glClearColor(0,0,0,0);
 	glStencilMask(0xff);glClearStencil(0);
-	for(int eye=0;eye<(m_xrStereoAtlas ? 1:2);++eye) {glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[eye]);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);}
-	memcpy(m_xrEyeClip[0],left,sizeof(m_xrEyeClip[0]));memcpy(m_xrEyeClip[1],right,sizeof(m_xrEyeClip[1]));
-	memcpy(m_xrBoard,board,sizeof(m_xrBoard));m_xrStereoAspect=aspect;
-	invalidateCachedGLState();m_xrStereoActive=true;m_xrStereoSeen=true;return true;
+	if(multiviewClear) {
+		glBindFramebuffer(GL_FRAMEBUFFER,m_xrMultiviewFBO);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+		if((m_xrPerf&D3D8GLES_XRPERF_LAZY_FBO) && m_curFBO==0 && m_offFBO) d3d8gles_DeferFramebuffer(m_offFBO,m_xrMultiviewFBO);
+		else invalidateCachedGLState();
+	} else {
+		for(int eye=0;eye<(m_xrStereoAtlas ? 1:2);++eye) {glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[eye]);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);}
+		invalidateCachedGLState();
+	}
+	m_xrStereoActive=true;m_xrStereoSeen=true;return true;
 }
 void WebGLPipeline::endXRStereo()
 {
@@ -3087,9 +3124,16 @@ void WebGLPipeline::drawXRDecorations(const float *vertices,int count) {
 	glEnableVertexAttribArray(1);glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,7*sizeof(float),(void*)(3*sizeof(float)));
 	glDisable(GL_BLEND);glDisable(GL_STENCIL_TEST);glDisable(GL_SCISSOR_TEST);glDisable(GL_CULL_FACE);glDisable(GL_POLYGON_OFFSET_FILL);
 	glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_TRUE);glDepthRangef(0,1);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-	const GLint eyeUniform=glGetUniformLocation(m_xrDecorProgram,"eye");
-	glUniformMatrix4fv(glGetUniformLocation(m_xrDecorProgram,"board"),1,GL_FALSE,m_xrBoard);
-	glUniform1f(glGetUniformLocation(m_xrDecorProgram,"aspect"),m_xrStereoAspect);
+	// GeneralsX @perf XR 19/09/2026 (upstream a3fce66) Locations are looked up
+	// once per program instead of three string lookups per frame.
+	if(m_xrDecorEyeLoc<0) {
+		m_xrDecorEyeLoc=glGetUniformLocation(m_xrDecorProgram,"eye");
+		m_xrDecorBoardLoc=glGetUniformLocation(m_xrDecorProgram,"board");
+		m_xrDecorAspectLoc=glGetUniformLocation(m_xrDecorProgram,"aspect");
+	}
+	const GLint eyeUniform=m_xrDecorEyeLoc;
+	glUniformMatrix4fv(m_xrDecorBoardLoc,1,GL_FALSE,m_xrBoard);
+	glUniform1f(m_xrDecorAspectLoc,m_xrStereoAspect);
 	if(m_xrStereoAtlas) {glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[0]);glEnable(GL_SCISSOR_TEST);}
 	for(int eye=0;eye<2;++eye) {
 		if(!m_xrStereoAtlas)glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[eye]);
@@ -3470,7 +3514,12 @@ void WebGLPipeline::present()
 		setOffscreenCapture(mk != nullptr);
 	}
 
-	GLenum err = glGetError();
+	// GeneralsX @perf XR 19/09/2026 (upstream a3fce66, here behind the hygiene
+	// switch) Poll the sticky GL error flag every 30th frame instead of every
+	// frame: on a tile-based GPU each glGetError drains the queued commands.
+	// The flag stays set until read, so an error is only reported later.
+	GLenum err = GL_NO_ERROR;
+	if (!(m_xrPerf&D3D8GLES_XRPERF_HYGIENE) || (m_frame % 30) == 1) err = glGetError();
 	if(m_xrMode && err!=GL_NO_ERROR && m_xrElision.pendingMissing) {
 		m_xrStereoReady=false;m_xrElision.requireFullWorld();
 	}

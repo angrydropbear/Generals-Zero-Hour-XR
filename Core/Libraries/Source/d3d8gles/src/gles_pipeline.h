@@ -551,6 +551,7 @@ private:
 	bool m_xrWorldSnapshotValid=false;
 	GXWorldElision m_xrElision;
 	unsigned m_xrPerf=0; // D3D8GLES_XRPERF_* switches
+	uint64_t m_xrConstStamp=1; // advances with every world pass and every cache reset
 	GLuint m_xrWorldFBO=0, m_xrWorldTex=0, m_xrUITex=0;
 	bool m_xrStereoActive=false,m_xrStereoReady=false;
 	bool m_xrStereoSeen=false,m_xrStereoCoverage=false;
@@ -561,6 +562,7 @@ private:
 	unsigned m_xrStereoProbeWait=0;
 	GLuint m_xrStereoFBO[2]={},m_xrStereoTex[2]={},m_xrStereoDepth[2]={};
 	GLuint m_xrDecorProgram=0,m_xrDecorVAO=0,m_xrDecorVBO=0;
+	GLint m_xrDecorEyeLoc=-1,m_xrDecorBoardLoc=-1,m_xrDecorAspectLoc=-1;
 	GLuint m_xrHandShadowProgram=0,m_xrHandShadowVAO=0,m_xrHandShadowVBO=0;
 	int m_xrStereoW=0,m_xrStereoH=0;
 	unsigned m_xrStereoDraws=0;

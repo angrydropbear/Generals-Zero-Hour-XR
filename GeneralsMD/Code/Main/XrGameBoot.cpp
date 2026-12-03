@@ -426,7 +426,7 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 		TheFramePacer->setLogicTimeScaleFps(LOGICFRAMES_PER_SECOND);
 		TheFramePacer->enableLogicTimeScale(TRUE);
 	}
-	d3d8gles_SetXRPerf(s_perf.lazyFbo ? D3D8GLES_XRPERF_LAZY_FBO:0);
+	d3d8gles_SetXRPerf(xrPerfRendererBits(s_perf));
 	TheGameEngine = CreateGameEngine();
 	GXLOG("engine init starting (this takes ~a minute)...");
 	try {

@@ -484,6 +484,7 @@ struct XrHello {
 	unsigned benchBinds[2]={};
 	// GeneralsX @performance Hands 03/12/2026 debug.gxperf.* switches, read once at start.
 	XrPerfSwitches perf;
+	GLuint eyeValidatedTex[2]={0,0}; // swapchain image last checked complete, per eye
 	XrFovf benchFov[2]={};bool benchFovKnown=false;
 	double benchLastFrame=0;unsigned benchFlat=0;int benchDumpIn=-1;
 	bool pointerVisible = false, pointerPressed = false;
@@ -1200,10 +1201,15 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	xr_glBindFramebuffer(GL_FRAMEBUFFER, x.fbo);
 	xr_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	xr_glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,x.panelDepth);
-	if (xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+	// GeneralsX @perf XR 19/09/2026 (upstream a3fce66, here behind the hygiene
+	// switch) Each swapchain image is validated once, not in every eye of every
+	// frame. A failed image is not remembered, so it is tried again next frame.
+	if ((!x.perf.hygiene || tex != x.eyeValidatedTex[eye]) &&
+		xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
 		XR_LOGE("eye %d FBO incomplete (glerr 0x%x)", eye, xr_glGetError());
 		return false;
 	}
+	x.eyeValidatedTex[eye] = tex;
 	xr_glViewport(0, 0, (GLsizei)x.viewWidth, (GLsizei)x.viewHeight);
 	// Clear must ignore the game's scissor and color-write mask too.
 	xr_glDisable(GL_SCISSOR_TEST);
@@ -2207,7 +2213,7 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		x.diag.variant=xrBuildVariant(package.c_str());
 		if(x.diag.variant==XrBuildVariant::Ghost) {x.layout.handVisual=1;x.layout.diagnostics=1;}
 		const bool handSettings=x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
-		char perfText[96];xrPerfDescribe(x.perf,perfText,sizeof(perfText));
+		char perfText[192];xrPerfDescribe(x.perf,perfText,sizeof(perfText));
 		XR_LOG("D0 build %s (%s, CI run %d): hands=%d visual=%d diagnostics=%d (%s) perf=%s",xrBuildVariantTitle(x.diag.variant),
 			package.c_str(),XrGameBoot_BuildNumber(),x.layout.handInput,x.layout.handVisual,x.layout.diagnostics,
 			handSettings ? "saved":"defaults",perfText);
