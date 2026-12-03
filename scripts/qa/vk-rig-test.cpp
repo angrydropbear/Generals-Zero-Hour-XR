@@ -20,6 +20,7 @@
 #include "d3d8gles.h"
 
 extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int *width, int *height);
+extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height);
 extern "C" int gxvk_ValidationErrors();
 extern "C" unsigned gxvk_NotYetCalls();
 
@@ -128,6 +129,7 @@ struct Frame {
 };
 
 static std::string g_outDir = ".";
+static const int kMaxFramePixels = 1024 * 1024;
 
 static Frame capture(const char *name)
 {
@@ -142,6 +144,27 @@ static Frame capture(const char *name)
 		frame.width = frame.height = 1;
 		return frame;
 	}
+	frame.width = w;
+	frame.height = h;
+	const std::string path = g_outDir + "/" + name + ".png";
+	check(writePng(path, frame.rgba, w, h), "%s: write %s", name, path.c_str());
+	return frame;
+}
+
+// One of the images the XR host is given: 0 composed, 1 world, 2 UI alone.
+static Frame captureXR(int which, const char *name)
+{
+	Frame frame;
+	int w = 0, h = 0;
+	frame.rgba.resize((size_t)kMaxFramePixels * 4);
+	const bool ok = gxvk_ReadXRImage(which, frame.rgba.data(), (int)frame.rgba.size(), &w, &h) && w > 0 && h > 0;
+	check(ok, "%s: XR image %d readback", name, which);
+	if (!ok) {
+		frame.rgba.assign(4, 0);
+		frame.width = frame.height = 1;
+		return frame;
+	}
+	frame.rgba.resize((size_t)w * h * 4);
 	frame.width = w;
 	frame.height = h;
 	const std::string path = g_outDir + "/" + name + ".png";
@@ -855,6 +878,69 @@ static void caseShroud(IDirect3DDevice8 *dev)
 	expectPixelNear(frame, n, 240, 270, 0x40C0FF80, 1); // not folded
 }
 
+// The XR frame split: the world as it was before the UI, the UI alone on a
+// transparent background (premultiplied where it blends), and the composed
+// frame unchanged by any of it.
+static void caseXRSplit(IDirect3DDevice8 *dev)
+{
+	const char *n = "xr-split";
+	auto quad = [&](float x0, float y0, float x1, float y1, D3DCOLOR color) {
+		const ScreenVertex v[4] = {{x0, y0, 0.5f, 1, color}, {x1, y0, 0.5f, 1, color}, {x0, y1, 0.5f, 1, color}, {x1, y1, 0.5f, 1, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ScreenVertex));
+	};
+
+	d3d8gles_BeginXRFrame(true, false);
+	beginFrame(dev, 0xFF102040);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	quad(100, 100, 300, 200, 0xFF00FF00); // the world: green
+
+	check(d3d8gles_BeginXRUI(false), "%s: BeginXRUI", n);
+	check(!d3d8gles_BeginXRUI(false), "%s: a second BeginXRUI in one frame is refused", n);
+	quad(350, 100, 450, 200, 0xFFFF0000); // opaque UI: red
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	quad(200, 150, 260, 250, 0x80FFFFFF); // half-transparent UI: white, over the green and the background
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	const Frame composed = endFrame(dev, n);
+	check(d3d8gles_XRSplitReady(), "%s: split ready after Present", n);
+	const Frame world = captureXR(1, "xr-split-world");
+	const Frame ui = captureXR(2, "xr-split-ui");
+
+	expectPixel(composed, n, 150, 120, 0x00FF00FF);
+	expectPixel(composed, n, 400, 150, 0xFF0000FF);
+	expectPixelNear(composed, n, 230, 170, 0x80FF80FF, 1); // white over green
+	expectPixelNear(composed, n, 230, 230, 0x88909FFF, 1); // white over the background
+	expectPixel(world, "xr-split-world", 150, 120, 0x00FF00FF);
+	expectPixel(world, "xr-split-world", 400, 150, 0x102040FF); // no UI in the world
+	expectPixel(world, "xr-split-world", 230, 170, 0x00FF00FF);
+	expectPixel(ui, "xr-split-ui", 150, 120, 0x00000000);       // no world in the UI
+	expectPixel(ui, "xr-split-ui", 400, 150, 0xFF0000FF);
+	expectPixelNear(ui, "xr-split-ui", 230, 170, 0x80808080, 1); // premultiplied, alpha is coverage
+	expectPixelNear(ui, "xr-split-ui", 230, 230, 0x80808080, 1);
+
+	// The next frame asks for the composed image alone again.
+	d3d8gles_BeginXRFrame(false, false);
+	check(!d3d8gles_XRSplitReady(), "%s: split withdrawn", n);
+	beginFrame(dev, 0xFF303030);
+	quad(100, 100, 300, 200, 0xFF00FF00);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	const Frame after = endFrame(dev, "xr-split-after");
+	expectPixel(after, "xr-split-after", 150, 120, 0x00FF00FF);
+	expectPixel(after, "xr-split-after", 400, 150, 0x303030FF);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -886,6 +972,7 @@ int main(int argc, char **argv)
 	caseTextures(dev);
 	caseRenderTargets(dev);
 	caseShroud(dev);
+	caseXRSplit(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

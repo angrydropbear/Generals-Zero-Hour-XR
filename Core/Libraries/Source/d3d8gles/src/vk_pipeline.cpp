@@ -45,6 +45,7 @@
 #endif
 
 #include "gx_fixedfunction.h"
+#include "XRWorldElision.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -319,11 +320,15 @@ public:
 		state.name = 0;
 	}
 
-	void beginXRFrame(bool, bool) override { notYet("beginXRFrame"); }
-	void requireXRFullWorld() override {}
-	unsigned xrOrdinarySkipped() const override { return 0; }
-	bool beginXRUI(bool) override { return false; }
-	bool xrSplitReady() const override { return false; }
+	void beginXRFrame(bool split, bool elideOrdinaryWorld) override;
+	void requireXRFullWorld() override { m_xrElision.requireFullWorld(); }
+	unsigned xrOrdinarySkipped() const override { return m_xrElision.publishedSkipped; }
+	bool beginXRUI(bool elideWorldCopy) override;
+	bool xrSplitReady() const override { return m_xrSplitReady; }
+	// Nothing can show a Vulkan image yet: the XR host is an OpenGL ES session
+	// and reads these as GL texture names. They stay 0 ("not available") until
+	// the host has a Vulkan session; the rig reads the images through
+	// readXRImage instead.
 	GXImageHandle imageHandle(GXImage, int) const override { return 0; }
 	// The shroud folded into the base draw: the engine names the texture and
 	// its world-to-UV mapping once per scene, then marks the draws to fold.
@@ -358,6 +363,9 @@ public:
 	bool readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &height);
 	// The finished backbuffer as gxvk_capture.ppm in the app's own files folder.
 	void writeCapture();
+	// One of the images the XR host is given, as RGBA8, top row first. False
+	// if that image is not available now (the same rule the host will see).
+	bool readXRImage(GXImage which, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
 	unsigned programCount() const { return (unsigned)m_programs.size(); }
 	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
@@ -516,6 +524,15 @@ private:
 
 	GXVkImage m_backColor;
 	GXVkImage m_backDepth;
+
+	// XR split: after beginXRUI every draw to the backbuffer also goes to
+	// m_xrUILayer (second colour attachment), and m_xrWorld holds the frame as
+	// it was just before the UI.
+	bool uiPass() const { return m_xrUI && !m_target; }
+	bool m_xrSplitRequested = false, m_xrUI = false, m_xrSplitReady = false, m_xrWorldValid = false;
+	bool m_xrStereoReady = false; // the stereo world pass, when it exists
+	GXWorldElision m_xrElision;
+	GXVkImage m_xrWorld, m_xrUILayer;
 
 	// The texture draws go to; null for the backbuffer.
 	GXVkTexture *m_target = nullptr;
@@ -824,6 +841,10 @@ void GXVkPipeline::destroyBackbuffer()
 {
 	destroyImage(m_backColor);
 	destroyImage(m_backDepth);
+	// The XR layers are the backbuffer's size: made again when next needed.
+	destroyImage(m_xrWorld);
+	destroyImage(m_xrUILayer);
+	m_xrUI = m_xrSplitReady = m_xrWorldValid = false;
 }
 
 bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Window *)
@@ -968,12 +989,17 @@ void GXVkPipeline::beginPass()
 	VkRenderingAttachmentInfo depth = color;
 	depth.imageView = depthImage->view;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	VkRenderingAttachmentInfo colors[2] = {color, color};
+	if (uiPass()) {
+		transition(m_xrUILayer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		colors[1].imageView = m_xrUILayer.view;
+	}
 
 	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
 	info.renderArea = {{0, 0}, {colorImage.width, colorImage.height}};
 	info.layerCount = 1;
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
+	info.colorAttachmentCount = uiPass() ? 2 : 1;
+	info.pColorAttachments = colors;
 	info.pDepthAttachment = &depth;
 	info.pStencilAttachment = &depth;
 	vkCmdBeginRendering(m_cmd, &info);
@@ -1054,6 +1080,96 @@ void GXVkPipeline::readbackRenderTarget(WebGLTexture *texture)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// XR frame: the composed image, the world before the UI, and the UI alone
+// ---------------------------------------------------------------------------
+
+void GXVkPipeline::beginXRFrame(bool split, bool elideOrdinaryWorld)
+{
+	if (!m_ready) return;
+	m_xrElision.configure(split && elideOrdinaryWorld);
+	m_xrSplitRequested = split;
+	if (m_xrUI) endPass(); // a frame that never reached Present: back to one output
+	m_xrUI = false;
+	m_xrStereoReady = false;
+	// A skipped render keeps the last published pair; only asking for the
+	// composed image alone withdraws it.
+	if (!split) m_xrSplitReady = false;
+}
+
+// From here to Present, what is drawn to the backbuffer is the UI. Keeps the
+// frame as it stands (the world) unless told the stereo pass makes it
+// unnecessary, and starts the UI layer transparent.
+bool GXVkPipeline::beginXRUI(bool elideWorldCopy)
+{
+	if (!m_ready || !m_xrSplitRequested || m_xrUI || m_target) return false;
+	if (!m_xrUILayer.image) {
+		const uint32_t width = m_backColor.width, height = m_backColor.height;
+		const bool ok =
+			createImage(m_xrWorld, width, height, m_backColor.format,
+			            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+			            VK_IMAGE_ASPECT_COLOR_BIT) &&
+			createImage(m_xrUILayer, width, height, m_backColor.format,
+			            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+			            VK_IMAGE_ASPECT_COLOR_BIT);
+		if (!ok) {
+			destroyImage(m_xrWorld);
+			destroyImage(m_xrUILayer);
+			gxvkLog("XR layer images could not be made: the composed image stays the only one");
+			return false;
+		}
+		gxvkLog("XR world and UI layers %ux%u", width, height);
+	}
+	endPass();
+	if (!beginCommands()) return false;
+
+	// Never keep a world that has draws left out of it.
+	m_xrWorldValid = m_xrElision.pendingComplete() && !(elideWorldCopy && m_xrStereoReady);
+	if (m_xrWorldValid) {
+		transition(m_backColor, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		transition(m_xrWorld, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkImageCopy region{};
+		region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		region.extent = {m_backColor.width, m_backColor.height, 1};
+		vkCmdCopyImage(m_cmd, m_backColor.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_xrWorld.image,
+		               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		transition(m_xrWorld, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
+
+	m_xrUI = true;
+	beginPass();
+	if (!m_inPass) {
+		m_xrUI = false;
+		return false;
+	}
+	VkClearAttachment transparent{};
+	transparent.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	transparent.colorAttachment = 1;
+	VkClearRect all{};
+	all.rect = {{0, 0}, {m_xrUILayer.width, m_xrUILayer.height}};
+	all.layerCount = 1;
+	vkCmdClearAttachments(m_cmd, 1, &transparent, 1, &all);
+	return true;
+}
+
+bool GXVkPipeline::readXRImage(GXImage which, std::vector<uint8_t> &rgba, int &width, int &height)
+{
+	if (!m_ready) return false;
+	GXVkImage *image = nullptr;
+	switch (which) {
+	case GXImage::Composed: image = m_xrElision.composedComplete ? &m_backColor : nullptr; break;
+	case GXImage::World:
+		image = m_xrWorldValid && !m_xrElision.pendingMissing && m_xrElision.composedComplete ? &m_xrWorld : nullptr;
+		break;
+	case GXImage::UI: image = &m_xrUILayer; break;
+	default: break;
+	}
+	if (!image || !image->image) return false;
+	width = (int)image->width;
+	height = (int)image->height;
+	return readImage(*image, rgba);
+}
+
 // Blocks until the GPU has finished everything recorded so far.
 bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes)
 {
@@ -1093,7 +1209,7 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 	const int64_t y1 = y0 + vp.Height < targetHeight ? y0 + vp.Height : targetHeight;
 	if (x1 <= x0 || y1 <= y0) return;
 
-	VkClearAttachment attachments[2]{};
+	VkClearAttachment attachments[3]{};
 	uint32_t count = 0;
 	if (flags & D3DCLEAR_TARGET) {
 		VkClearAttachment &color = attachments[count++];
@@ -1106,6 +1222,14 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 		// passed: callers reuse unrelated values there (see the long note in
 		// WebGLPipeline::clear). Texture render targets keep the real alpha.
 		color.clearValue.color.float32[3] = m_target ? (float)(argb >> 24) / 255.0f : 1.0f;
+		// As glClear does with two draw buffers: the UI layer is cleared too.
+		if (uiPass()) {
+			attachments[count] = color;
+			attachments[count++].colorAttachment = 1;
+		}
+		// Only a full clear of the backbuffer replaces world pixels that were left out.
+		if (!m_target && x0 == 0 && y0 == 0 && vp.Width == m_backColor.width && vp.Height == m_backColor.height)
+			m_xrElision.fullClear();
 	}
 	if (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) {
 		VkClearAttachment &depth = attachments[count++];
@@ -1128,6 +1252,10 @@ void GXVkPipeline::present()
 	if (!m_ready) return;
 	submitAndWait();
 	m_frame++;
+	// What this frame produced is what the host may show until the next one.
+	m_xrElision.publish(m_xrStereoReady, m_xrUI);
+	m_xrSplitReady = m_xrUI;
+	m_xrUI = false;
 
 	// What the backend is doing, for the log: early on, then every 600 frames.
 	if (m_frame == 1 || m_frame == 60 || m_frame % 600 == 0) {
@@ -1362,9 +1490,10 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	// a texture target's (1; they are all B8G8R8A8).
 	const VkFormat colorFormat = targetColor().format;
 	const unsigned formatSlot = colorFormat == m_backColor.format ? 0 : 1;
-	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)formatSlot << 20) |
-	                     ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) | ((uint64_t)(src & 0x1F) << 8) |
-	                     (uint64_t)(dst & 0x1F);
+	const bool ui = uiPass();
+	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)(ui ? 1 : 0) << 21) |
+	                     ((uint64_t)formatSlot << 20) | ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) |
+	                     ((uint64_t)(src & 0x1F) << 8) | (uint64_t)(dst & 0x1F);
 	const auto found = m_pipelines.find(key);
 	if (found != m_pipelines.end()) return found->second;
 
@@ -1404,9 +1533,18 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	attachment.dstColorBlendFactor = attachment.dstAlphaBlendFactor = gxvkBlendFactor(dst);
 	attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_ADD;
 	attachment.colorWriteMask = mask; // D3DCOLORWRITEENABLE_* and VK_COLOR_COMPONENT_* are the same bits
+	if (ui) {
+		// Colour blends as Direct3D asked, on both outputs. Alpha records
+		// coverage instead, so the UI layer comes out premultiplied over its
+		// transparent clear (the GLES backend's glBlendFuncSeparate).
+		attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	}
+	const VkPipelineColorBlendAttachmentState attachments[2] = {attachment, attachment};
+	const VkFormat colorFormats[2] = {colorFormat, m_xrUILayer.format};
 	VkPipelineColorBlendStateCreateInfo colorBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-	colorBlend.attachmentCount = 1;
-	colorBlend.pAttachments = &attachment;
+	colorBlend.attachmentCount = ui ? 2 : 1;
+	colorBlend.pAttachments = attachments;
 
 	const VkDynamicState dynamicStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
@@ -1420,8 +1558,8 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	dynamic.pDynamicStates = dynamicStates;
 
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachmentFormats = &colorFormat;
+	rendering.colorAttachmentCount = ui ? 2 : 1;
+	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_backDepth.format;
 
 	VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -1974,7 +2112,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
                               VkDeviceSize indexOffset, unsigned indexFormat, unsigned first, int baseVertex)
 {
 	gxff::ProgramDesc desc;
-	if (!gxff::describeProgram(dev, fvf, m_shroudFold && m_shroudTexture, &desc)) {
+	if (!gxff::describeProgram(dev, fvf, m_shroudFold && m_shroudTexture, &desc, uiPass())) {
 		static bool s_warned = false;
 		if (!s_warned) gxvkLog("unsupported FVF 0x%x", fvf);
 		s_warned = true;
@@ -1998,7 +2136,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		if (!textures[gxff::kBindShroud] || !m_shroudSampler || textures[gxff::kBindShroud] == m_target) {
 			// No usable shroud image: the draw goes ahead unshrouded.
 			textures[gxff::kBindShroud] = nullptr;
-			gxff::describeProgram(dev, fvf, false, &desc);
+			gxff::describeProgram(dev, fvf, false, &desc, uiPass());
 		}
 	}
 	for (int s = 0; s < 2; s++) {
@@ -2190,6 +2328,19 @@ extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int 
 	std::vector<uint8_t> pixels;
 	int w = 0, h = 0;
 	if (!GXVkPipeline::get()->readBackbuffer(pixels, w, h)) return false;
+	if (width) *width = w;
+	if (height) *height = h;
+	if (!rgba || capacityBytes < (int)pixels.size()) return false;
+	memcpy(rgba, pixels.data(), pixels.size());
+	return true;
+}
+// which: 0 composed, 1 world before the UI, 2 the UI alone.
+extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height)
+{
+	std::vector<uint8_t> pixels;
+	int w = 0, h = 0;
+	const GXImage image = which == 1 ? GXImage::World : which == 2 ? GXImage::UI : GXImage::Composed;
+	if (!GXVkPipeline::get()->readXRImage(image, pixels, w, h)) return false;
 	if (width) *width = w;
 	if (height) *height = h;
 	if (!rgba || capacityBytes < (int)pixels.size()) return false;

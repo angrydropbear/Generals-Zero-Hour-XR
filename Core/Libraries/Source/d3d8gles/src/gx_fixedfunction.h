@@ -265,6 +265,7 @@ struct ProgramDesc {
 	bool diffFromVertex = false, ambFromVertex = false, emisFromVertex = false;
 	bool fog = false;
 	bool shroud = false;       // shroud folded into this draw
+	bool uiLayer = false;      // a second colour output: the UI alone (XR split)
 	bool alphaTest = false;
 	unsigned alphaFunc = D3DCMP_ALWAYS;
 	StageKey stage[2];
@@ -274,7 +275,7 @@ struct ProgramDesc {
 	uint64_t key = 0;
 };
 
-inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, ProgramDesc *out)
+inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, ProgramDesc *out, bool uiLayer = false)
 {
 	ProgramDesc d;
 	if (!parseFVF(fvf, &d.layout)) return false;
@@ -288,6 +289,7 @@ inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, Pro
 	d.emisFromVertex = cv && dev->getRenderState(D3DRS_EMISSIVEMATERIALSOURCE) == 1;
 	d.fog = dev->getRenderState(D3DRS_FOGENABLE) != 0 && !l.xyzrhw;
 	d.shroud = shroudFold && !l.xyzrhw;
+	d.uiLayer = uiLayer;
 	d.alphaTest = dev->getRenderState(D3DRS_ALPHATESTENABLE) != 0;
 	const unsigned func = dev->getRenderState(D3DRS_ALPHAFUNC);
 	d.alphaFunc = d.alphaTest ? (func ? func : (unsigned)D3DCMP_ALWAYS) : (unsigned)D3DCMP_ALWAYS;
@@ -325,6 +327,7 @@ inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, Pro
 	put(d.emisFromVertex);
 	put(d.fog);
 	put(d.shroud);
+	put(d.uiLayer);
 	put(d.alphaTest);
 	put(d.alphaFunc);
 	put((uint64_t)d.stagesUsed);
@@ -623,6 +626,7 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 	}
 	fs += varyings("in");
 	fs += "layout(location=0) out vec4 fragColor;\n";
+	if (d.uiLayer) fs += "layout(location=1) out vec4 xrUI;\n";
 	fs += "void main() {\n";
 	fs += "  vec4 cur = vCol;\n";
 	for (int s = 0; s < d.stagesUsed; s++) {
@@ -665,6 +669,7 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 	// The original second pass multiplied the finished pixel by the shroud texel.
 	if (d.shroud) fs += "  cur.rgb *= texture(uShroudTex, vShroudUV).rgb;\n";
 	fs += "  fragColor = cur;\n";
+	if (d.uiLayer) fs += "  xrUI = cur;\n"; // the same pixel, on a transparent background
 	fs += "}\n";
 
 	*vertex = vs;

@@ -77,6 +77,7 @@
 	X(vkCmdBindVertexBuffers) \
 	X(vkCmdBlitImage) \
 	X(vkCmdClearAttachments) \
+	X(vkCmdCopyImage) \
 	X(vkCmdCopyBufferToImage) \
 	X(vkCmdCopyImageToBuffer) \
 	X(vkCmdDraw) \
