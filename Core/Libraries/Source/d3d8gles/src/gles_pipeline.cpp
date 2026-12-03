@@ -30,6 +30,7 @@
 #include "gles_dispatch.h"
 #include "XRStereoShader.h"
 #include "XRDecorationShader.h"
+#include "XRHandShadowShader.h"
 #include "XRStereoPolicy.h"
 #include "XRStereoRestore.h"
 #include <chrono>
@@ -2885,6 +2886,10 @@ void WebGLPipeline::destroyXRStereo()
 	if(m_xrDecorVAO) glDeleteVertexArrays(1,&m_xrDecorVAO);
 	if(m_xrDecorVBO) glDeleteBuffers(1,&m_xrDecorVBO);
 	m_xrDecorProgram=m_xrDecorVAO=m_xrDecorVBO=0;
+	if(m_xrHandShadowProgram) glDeleteProgram(m_xrHandShadowProgram);
+	if(m_xrHandShadowVAO) glDeleteVertexArrays(1,&m_xrHandShadowVAO);
+	if(m_xrHandShadowVBO) glDeleteBuffers(1,&m_xrHandShadowVBO);
+	m_xrHandShadowProgram=m_xrHandShadowVAO=m_xrHandShadowVBO=0;
 	if(m_xrMultiviewFBO)glDeleteFramebuffers(1,&m_xrMultiviewFBO);
 	if(m_xrMultiviewDepth)glDeleteTextures(1,&m_xrMultiviewDepth);
 	m_xrMultiviewFBO=m_xrMultiviewDepth=0;
@@ -3046,6 +3051,50 @@ void WebGLPipeline::drawXRDecorations(const float *vertices,int count) {
 		glUniformMatrix4fv(eyeUniform,1,GL_FALSE,m_xrEyeClip[eye]);glDrawArrays(GL_TRIANGLES,0,count);
 	}
 	if(m_xrStereoAtlas)glDisable(GL_SCISSOR_TEST);
+	invalidateCachedGLState();
+}
+// GeneralsX @feature Hands 03/12/2026 Hand shadow: multiply the already
+// rendered world by (1-shade). Destination alpha is left untouched, so the
+// compositor's passthrough coverage is exactly what the world wrote. Depth
+// is tested but never written: the patch is draped on terrain and must not
+// occlude later feedback (landing dot, rings).
+void WebGLPipeline::drawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength) {
+	if(!m_xrStereoReady || !xyz || !capA || !capB || count<=0 || count>60000 || count%3 ||
+		capCount<=0 || capCount>GX_XR_HAND_SHADOW_CAPSULES || !(metre>0) || !(strength>0)) return;
+	if(!m_xrHandShadowProgram) {
+		GLuint vs=compileShader(GL_VERTEX_SHADER,kXrHandShadowVertex);
+		GLuint fs=compileShader(GL_FRAGMENT_SHADER,kXrHandShadowFragment);
+		if(!vs || !fs) {if(vs)glDeleteShader(vs);if(fs)glDeleteShader(fs);return;}
+		m_xrHandShadowProgram=glCreateProgram();glAttachShader(m_xrHandShadowProgram,vs);glAttachShader(m_xrHandShadowProgram,fs);glLinkProgram(m_xrHandShadowProgram);
+		glDeleteShader(vs);glDeleteShader(fs);GLint linked=0;glGetProgramiv(m_xrHandShadowProgram,GL_LINK_STATUS,&linked);
+		if(!linked) {fprintf(stderr,"[d3d8gles] hand shadow program link failed\n");glDeleteProgram(m_xrHandShadowProgram);m_xrHandShadowProgram=0;return;}
+		glGenVertexArrays(1,&m_xrHandShadowVAO);glGenBuffers(1,&m_xrHandShadowVBO);
+	}
+	const GLuint program=m_xrHandShadowProgram;
+	glUseProgram(program);glBindVertexArray(m_xrHandShadowVAO);glBindBuffer(GL_ARRAY_BUFFER,m_xrHandShadowVBO);
+	glBufferData(GL_ARRAY_BUFFER,count*3*sizeof(float),xyz,GL_STREAM_DRAW);
+	glEnableVertexAttribArray(0);glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,3*sizeof(float),nullptr);
+	glDisable(GL_STENCIL_TEST);glDisable(GL_SCISSOR_TEST);glDisable(GL_CULL_FACE);
+	glEnable(GL_BLEND);glBlendEquation(GL_FUNC_ADD);glBlendFuncSeparate(GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
+	glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_FALSE);glDepthRangef(0,1);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+	glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-2.0f,-2.0f);
+	const GLint eyeUniform=glGetUniformLocation(program,"eye");
+	glUniformMatrix4fv(glGetUniformLocation(program,"board"),1,GL_FALSE,m_xrBoard);
+	glUniform1f(glGetUniformLocation(program,"aspect"),m_xrStereoAspect);
+	glUniform1f(glGetUniformLocation(program,"metre"),metre);
+	glUniform1f(glGetUniformLocation(program,"strength"),strength>1 ? 1.0f:strength);
+	glUniform1i(glGetUniformLocation(program,"capCount"),capCount);
+	glUniform4fv(glGetUniformLocation(program,"capA"),capCount,capA);
+	glUniform4fv(glGetUniformLocation(program,"capB"),capCount,capB);
+	if(m_xrStereoAtlas) {glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[0]);glEnable(GL_SCISSOR_TEST);}
+	for(int eye=0;eye<2;++eye) {
+		if(!m_xrStereoAtlas)glBindFramebuffer(GL_FRAMEBUFFER,m_xrStereoFBO[eye]);
+		const int eyeX=m_xrStereoAtlas ? eye*m_xrStereoW:0;glViewport(eyeX,0,m_xrStereoW,m_xrStereoH);
+		if(m_xrStereoAtlas)glScissor(eyeX,0,m_xrStereoW,m_xrStereoH);
+		glUniformMatrix4fv(eyeUniform,1,GL_FALSE,m_xrEyeClip[eye]);glDrawArrays(GL_TRIANGLES,0,count);
+	}
+	if(m_xrStereoAtlas)glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_POLYGON_OFFSET_FILL);glDisable(GL_BLEND);glDepthMask(GL_TRUE);
 	invalidateCachedGLState();
 }
 void WebGLPipeline::beginXRFrame(bool split,bool elideOrdinaryWorld)

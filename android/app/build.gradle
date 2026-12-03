@@ -106,6 +106,12 @@ android {
         xr {
             dimension "app"
             applicationId "com.generalsx.zerohour.xr"
+            // GeneralsX @build Hands 03/12/2026 Opt-in side-by-side personal build:
+            // -PgxXrIdSuffix=.hands -PgxXrLabel="Zero Hour XR Hands" (or the matching
+            // ORG_GRADLE_PROJECT_* environment variables). Without them the package
+            // id and label are exactly the published ones.
+            if (project.hasProperty('gxXrIdSuffix')) applicationIdSuffix project.gxXrIdSuffix
+            manifestPlaceholders = [gxXrLabel: (project.hasProperty('gxXrLabel') ? project.gxXrLabel : '@string/app_name')]
         }
     }
 

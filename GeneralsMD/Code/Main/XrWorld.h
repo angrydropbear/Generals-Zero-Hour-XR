@@ -1,6 +1,7 @@
 // GeneralsX @feature Codex 13/09/2026 P7 render-only world-to-table contract.
 #pragma once
 #include "XrPlacement.h"
+#include "XrHandGeometry.h"
 #include "XRBoardBounds.h"
 
 struct XrWorldFrame {
@@ -20,6 +21,12 @@ struct XrWorldFrame {
 	XrVector3f observerGround={};
 	XrVector3f observerHead={}; // Room-space midpoint at entry, not updated by simulation.
 	XrVector3f observerForward={0,0,-1}; // Horizontal room heading at entry.
+	// GeneralsX @feature Hands 03/12/2026 Room-space hand silhouettes for the
+	// board shadow (0 = off, else darkness scale) and index-tip landing dots.
+	float handShadow=0;
+	XrHandCapsules hands[2];
+	XrVector3f handTip[2]={};
+	bool handTipValid[2]={},handTouch[2]={};
 };
 constexpr float kXrObserverUnitsPerMetre=10.0f;
 constexpr float kXrObserverEyeHeightMetres=1.65f;

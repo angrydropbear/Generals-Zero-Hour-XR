@@ -2236,6 +2236,7 @@ extern "C" bool d3d8gles_XRStereoMultiview() {return WebGLPipeline::get()->xrSte
 extern "C" bool d3d8gles_XRStereoAtlas() { return WebGLPipeline::get()->xrStereoAtlas(); }
 extern "C" void d3d8gles_EndXRStereo() { WebGLPipeline::get()->endXRStereo(); }
 extern "C" void d3d8gles_DrawXRDecorations(const float *vertices,int count) {WebGLPipeline::get()->drawXRDecorations(vertices,count);}
+extern "C" void d3d8gles_DrawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength) {WebGLPipeline::get()->drawXRHandShadow(xyz,count,capA,capB,capCount,metre,strength);}
 extern "C" unsigned int d3d8gles_XRStereoTexture(int eye) { return WebGLPipeline::get()->xrStereoTexture(eye); }
 extern "C" unsigned int d3d8gles_GetXRUITexture() { return WebGLPipeline::get()->xrUITexture(); }
 

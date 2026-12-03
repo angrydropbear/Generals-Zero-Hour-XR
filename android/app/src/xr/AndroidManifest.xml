@@ -24,7 +24,28 @@
     <!-- The native spatial-entity extensions additionally require this API capability. -->
     <uses-permission android:name="com.oculus.permission.USE_ANCHOR_API" />
 
-    <application>
+    <!-- GeneralsX @feature Hands 03/12/2026 Bare-hand input is optional:
+         required=false keeps Touch controllers a complete way to play. HIGH
+         frequency lowers fingertip latency for touching the board. -->
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+    <uses-feature
+        android:name="oculus.software.handtracking"
+        android:required="false" />
+
+    <application
+        android:label="${gxXrLabel}"
+        tools:replace="android:label">
+        <meta-data
+            android:name="com.oculus.handtracking.frequency"
+            android:value="HIGH" />
+        <meta-data
+            android:name="com.oculus.handtracking.version"
+            android:value="V2.0" />
+        <!-- Same launcher label as the application (side-by-side builds rename both). -->
+        <activity
+            android:name="com.generalsx.zerohour.XrHelloActivity"
+            android:label="${gxXrLabel}"
+            tools:replace="android:label" />
         <!-- Show the user's room instead of a black system background while
              the native engine is booting. Horizon OS still respects the
              user's home-environment preference. -->

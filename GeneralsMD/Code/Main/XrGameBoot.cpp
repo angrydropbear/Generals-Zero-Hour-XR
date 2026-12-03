@@ -1205,6 +1205,67 @@ std::string XrGameBoot_WorldHoverInfo() {
 	auto *o=d->getObject();return xrText(o->getTemplate()->getDisplayName())+"\n"+XrGameBoot_TacticalStatus();
 }
 
+// GeneralsX @feature Hands 03/12/2026 A patch draped on the live terrain
+// under each tracked hand carries the straight-down silhouette; the shader
+// evaluates the capsules per fragment, so hills receive a tighter shadow
+// than the valley beside them. The landing dot marks where the index tip
+// meets the ground and is appended to the ordinary (opaque) feedback mesh.
+static void drawXrHandShadows(XrBoardMesh &mesh) {
+	if(!(s_worldFrame.handShadow>0)) return;
+	const auto &board=s_worldFrame.board;if(!std::isfinite(board.width) || board.width<.01f) return;
+	const float metre=1/board.width;                    // board-local units per metre
+	const float unitsPerMetre=s_worldSpan/board.width;  // game units per room metre
+	const float ceiling=gxXrBoardCeiling(s_worldMapping),halfDepth=s_worldAspect*.5f;
+	static std::vector<float> patch;static std::vector<XrVector3f> grid;
+	constexpr int cells=20;
+	for(int hand=0;hand<2;++hand) {
+		const auto &capsules=s_worldFrame.hands[hand];
+		XrVector3f lo,hi;if(!xrHandBoardBounds(board,capsules,lo,hi)) continue;
+		// Nothing to cast from far above, from below, or from beside the board.
+		if(lo.z>ceiling+.5f*metre || hi.z<-.02f) continue;
+		const float margin=.07f*metre;
+		const float x0=std::max(lo.x-margin,-.5f),x1=std::min(hi.x+margin,.5f);
+		const float y0=std::max(lo.y-margin,-halfDepth),y1=std::min(hi.y+margin,halfDepth);
+		if(x1-x0<1e-4f || y1-y0<1e-4f) continue;
+		grid.resize(size_t(cells+1)*(cells+1));
+		for(int j=0;j<=cells;++j) for(int i=0;i<=cells;++i) {
+			auto p=xrInversePoint(s_worldMapping,{x0+(x1-x0)*i/cells,y0+(y1-y0)*j/cells,0});
+			p.z=TheTerrainLogic->getGroundHeight(p.x,p.y)+.4f;
+			grid[size_t(j)*(cells+1)+i]=p;
+		}
+		patch.clear();patch.reserve(size_t(cells)*cells*18);
+		const auto push=[&](const XrVector3f &p) {patch.push_back(p.x);patch.push_back(p.y);patch.push_back(p.z);};
+		for(int j=0;j<cells;++j) for(int i=0;i<cells;++i) {
+			const auto &a=grid[size_t(j)*(cells+1)+i],&b=grid[size_t(j)*(cells+1)+i+1];
+			const auto &c=grid[size_t(j+1)*(cells+1)+i+1],&d=grid[size_t(j+1)*(cells+1)+i];
+			push(a);push(b);push(c);push(a);push(c);push(d);
+		}
+		float capA[kXrHandMaxCapsules*4],capB[kXrHandMaxCapsules*4];
+		for(int i=0;i<capsules.count;++i) {
+			const auto a=xrRoomToBoard(board,capsules.capsule[i].a),b=xrRoomToBoard(board,capsules.capsule[i].b);
+			capA[i*4]=a.x;capA[i*4+1]=a.y;capA[i*4+2]=a.z;capA[i*4+3]=capsules.capsule[i].radius*metre;
+			capB[i*4]=b.x;capB[i*4+1]=b.y;capB[i*4+2]=b.z;capB[i*4+3]=0;
+		}
+		d3d8gles_DrawXRHandShadow(patch.data(),int(patch.size()/3),capA,capB,capsules.count,metre,s_worldFrame.handShadow);
+	}
+	for(int hand=0;hand<2;++hand) {
+		if(!s_worldFrame.handTipValid[hand]) continue;
+		const auto local=xrRoomToBoard(board,s_worldFrame.handTip[hand]);
+		if(fabsf(local.x)>.49f || fabsf(local.y)>halfDepth-.01f) continue;
+		auto at=xrInversePoint(s_worldMapping,{local.x,local.y,0});
+		at.z=TheTerrainLogic->getGroundHeight(at.x,at.y);
+		const float height=(local.z-xrTransformPoint(s_worldMapping,at).z)*board.width; // metres above ground
+		if(height>.22f || height<-.05f) continue;
+		const bool touch=s_worldFrame.handTouch[hand];
+		const float radius=.0035f*unitsPerMetre;
+		const auto first=mesh.vertices.size();
+		mesh.ring(at,0,radius,touch ? XrVector3f{1,.62f,.12f}:XrVector3f{.2f,.95f,1});
+		mesh.ring(at,radius,radius*.45f,{.03f,.05f,.06f});
+		for(size_t i=first;i<mesh.vertices.size();++i) {
+			auto &v=mesh.vertices[i].position;v.z=TheTerrainLogic->getGroundHeight(v.x,v.y)+1.0f;
+		}
+	}
+}
 // GeneralsX @feature Codex 13/09/2026 Decoration uses the same eye depth as
 // the live game. Terrain samples close its cut faces; no replacement map.
 static void drawXrWorldDecorations() {
@@ -1280,6 +1341,9 @@ static void drawXrWorldDecorations() {
 			}
 		}
 	}
+	// Shadows darken the world first; the dot and all other feedback then
+	// draw over them at full brightness.
+	drawXrHandShadows(mesh);
 	// Board vertices were marked alpha 0 at rebuild time; all feedback above
 	// was appended via quad()/ring() with alpha 1, so the uploaded stream
 	// matches the old per-frame alpha loop exactly without rewalking it.

@@ -136,6 +136,10 @@ extern "C" bool d3d8gles_XRStereoAtlas();
 extern "C" void d3d8gles_EndXRStereo();
 // P9 vertices: XYZ + RGBA float, world coordinates; depth-tested in both eyes.
 extern "C" void d3d8gles_DrawXRDecorations(const float *vertices,int count);
+// GeneralsX @feature Hands 03/12/2026 Blended hand shadow on the draped XYZ
+// patch. capA/capB: capCount vec4 (board-local xyz; capA.w = radius).
+// metre = board-local units per metre; strength scales the darkness 0..1.
+extern "C" void d3d8gles_DrawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength);
 extern "C" unsigned int d3d8gles_XRStereoTexture(int eye);
 // Drop all CPU-side GL caches after external (XR quad) rendering on the
 // shared context -- see WebGLPipeline::invalidateCachedGLState().

@@ -204,6 +204,7 @@ static bool loadGlProcs()
 // ---------------------------------------------------------------------------
 #include "XrMath.h"
 #include "XrControls.h"
+#include "XrHandTracking.h"
 #include "XrLayout.h"
 #include "XrWorkspacePlacement.h"
 #include "XrTracking.h"
@@ -463,6 +464,8 @@ struct XrHello {
 	GLsizei dioramaVertices=0;
 	int arrangeSlot=1;
 	XrControls controls;
+	// GeneralsX @feature Hands 03/12/2026 Optional bare-hand tracking.
+	XrHands hands;
 	bool pointerVisible = false, pointerPressed = false;
 	float pointerU = 0.5f, pointerV = 0.5f;
 	bool keyHeld[5] = {};
@@ -610,6 +613,24 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	if(wantScene)for(const char *name:sceneExts)allExts.push_back(name);
 	const bool wantCapture=wantScene && hasExtension(XR_FB_SCENE_CAPTURE_EXTENSION_NAME);
 	if(wantCapture)allExts.push_back(XR_FB_SCENE_CAPTURE_EXTENSION_NAME);
+	// GeneralsX @feature Hands 03/12/2026 Hand tracking is optional; the aim
+	// and data-source extensions only refine it.
+	const bool wantHands=hasExtension(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+	bool wantHandAim=false,wantHandSource=false;
+#ifdef XR_FB_hand_tracking_aim
+	wantHandAim=wantHands && hasExtension(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+#endif
+#ifdef XR_EXT_hand_tracking_data_source
+	wantHandSource=wantHands && hasExtension(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+#endif
+	if(wantHands)allExts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+#ifdef XR_FB_hand_tracking_aim
+	if(wantHandAim)allExts.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+#endif
+#ifdef XR_EXT_hand_tracking_data_source
+	if(wantHandSource)allExts.push_back(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+#endif
+	XR_LOG("H1 hand extensions: tracking=%d aim=%d dataSource=%d",int(wantHands),int(wantHandAim),int(wantHandSource));
 	XR_LOG("passthrough extension: %s", wantPassthrough ? "present" : "MISSING (opaque fallback)");
 	XR_LOG("Meta native keyboard extensions: %s",wantKeyboard ? "present":"MISSING");
 
@@ -705,6 +726,7 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	XR_CHECK(xrCreateReferenceSpace(x.session, &rsci, &x.localSpace), "xrCreateReferenceSpace(LOCAL)");
 	if (!initControls(x.controls, x.instance, x.session)) return false;
 	x.keyboard.init(x.instance,x.session,systemId,x.localSpace,wantKeyboard);
+	x.hands.init(x.instance,x.session,systemId,wantHands,wantHandAim,wantHandSource);
 
 	// Phase 1.1a passthrough: full-room reconstruction layer, submitted
 	// below the projection layer. Any failure here is NON-fatal (opaque
@@ -1460,6 +1482,8 @@ static void runLoop(XrHello &x)
 		const XrControllerState controls = pollControls(x.controls,x.session,x.localSpace,
 			frameState.predictedDisplayTime,x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender,x.layout.leftHanded);
 		x.lastFrameTime=frameState.predictedDisplayTime;
+		x.hands.locate(x.localSpace,frameState.predictedDisplayTime,
+			x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender);
 		if(x.gameBooted) {
 			if(x.keyboard.token && XrGameBoot_FocusedTextField()!=x.keyboard.token)x.keyboard.hide();
 			if(x.keyboard.visible && controls.back)x.keyboard.hide();
@@ -1568,6 +1592,14 @@ static void runLoop(XrHello &x)
 						world.observerForward=x.observer.forward;
 					}
 					for(int eye=0;eye<2;++eye) {world.eyes[eye]=views[eye].pose;world.fov[eye]=views[eye].fov;}
+					// GeneralsX @feature Hands 03/12/2026 Shadows only over the live tabletop.
+					world.handShadow=x.stereoWorld && !world.observer && x.hands.anyActive() ? 1.0f:0.0f;
+					for(int hand=0;hand<2 && world.handShadow>0;++hand) {
+						const auto &joints=x.hands.joints[hand];
+						world.hands[hand]=xrHandCapsules(joints);
+						world.handTipValid[hand]=joints.active && joints.valid[kXrJointIndexTip];
+						world.handTip[hand]=joints.position[kXrJointIndexTip];
+					}
 					XrGameBoot_SetWorldFrame(world);XrGameBoot_SetSplitEnabled(!x.uprightGame);
 					// A one-frame quick end can exit during executeSingleFrame;
 					// capture its still-interactive end state before that update.
@@ -1774,6 +1806,7 @@ static void shutdownXr(XrHello &x)
 	// Keyboard GL resources, keyboard space and handle all belong to this
 	// still-current EGL/OpenXR session and must be released before either dies.
 	x.keyboard.shutdown();
+	x.hands.shutdown(); // Trackers belong to the session destroyed below.
 	if (x.sessionRunning) {
 		xrEndSession(x.session);
 		x.sessionRunning = false;

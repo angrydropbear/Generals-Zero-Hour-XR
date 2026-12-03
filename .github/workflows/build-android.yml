@@ -467,6 +467,11 @@ jobs:
           GX_ANDROID_STAGING: ${{ github.workspace }}/android-staging
           GX_ANDROID_VERSION_CODE: ${{ steps.artifact.outputs.version_code }}
           GX_ANDROID_VERSION_NAME: ${{ steps.artifact.outputs.version_name }}
+          # GeneralsX @build Hands 03/12/2026 Personal hand-tracking branch: XR
+          # flavor only, installed side by side with the published app.
+          GX_FLAVORS: xr
+          ORG_GRADLE_PROJECT_gxXrIdSuffix: .hands
+          ORG_GRADLE_PROJECT_gxXrLabel: Zero Hour XR Hands
         run: |
           ./scripts/build/android/package-android-zh.sh
 
