@@ -6,9 +6,16 @@
 // Each case renders a frame, reads it back, checks pixels and saves a PNG for
 // review. Built and run by vk-rig-test.sh; no headset and no Android toolchain
 // needed. Exit code 0 only if every check passed with no validation errors.
+//
+// Every frame the cases draw is also written to a frame file
+// (gx_frame_record.cpp) and at the end drawn again from it: the pictures must
+// come out the same. With `--replay <file.gxf>...` after the output directory
+// it draws frame files instead of the cases, such as frames recorded by the
+// game on the headset, and saves the pictures.
 
 #include <d3d8.h>
 
+#include <direct.h>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -139,7 +146,21 @@ struct Frame {
 };
 
 static std::string g_outDir = ".";
-static const int kMaxFramePixels = 1024 * 1024;
+static int kMaxFramePixels = 1024 * 1024; // more when frame files from the headset are drawn
+
+// The pictures of the frames being recorded, to hold against the same frames
+// drawn again from their files. `which`: -1 the backbuffer, else an XR image.
+struct Shot {
+	int frame, which;
+	std::string name;
+	Frame image;
+};
+static std::vector<Shot> g_shots;
+static bool g_recording = false;
+static void keepShot(int which, const char *name, const Frame &frame)
+{
+	if (g_recording) g_shots.push_back({d3d8gles_FramesRecorded() - 1, which, name, frame});
+}
 
 static Frame capture(const char *name)
 {
@@ -158,6 +179,7 @@ static Frame capture(const char *name)
 	frame.height = h;
 	const std::string path = g_outDir + "/" + name + ".png";
 	check(writePng(path, frame.rgba, w, h), "%s: write %s", name, path.c_str());
+	keepShot(-1, name, frame);
 	return frame;
 }
 
@@ -180,7 +202,28 @@ static Frame captureXR(int which, const char *name)
 	frame.height = h;
 	const std::string path = g_outDir + "/" + name + ".png";
 	check(writePng(path, frame.rgba, w, h), "%s: write %s", name, path.c_str());
+	keepShot(which, name, frame);
 	return frame;
+}
+
+// The same two readbacks with nothing checked and nothing saved.
+static bool readImage(int which, Frame &frame)
+{
+	int w = 0, h = 0;
+	bool ok;
+	if (which < 0) {
+		gxvk_ReadBackbuffer(nullptr, 0, &w, &h);
+		frame.rgba.resize((size_t)(w > 0 ? w : 0) * (h > 0 ? h : 0) * 4);
+		ok = w > 0 && h > 0 && gxvk_ReadBackbuffer(frame.rgba.data(), (int)frame.rgba.size(), &w, &h);
+	} else {
+		frame.rgba.resize((size_t)kMaxFramePixels * 4);
+		ok = gxvk_ReadXRImage(which, frame.rgba.data(), (int)frame.rgba.size(), &w, &h) && w > 0 && h > 0;
+	}
+	if (!ok) return false;
+	frame.rgba.resize((size_t)w * h * 4);
+	frame.width = w;
+	frame.height = h;
+	return true;
 }
 
 static void expectPixel(const Frame &frame, const char *name, int x, int y, uint32_t rgba)
@@ -1662,12 +1705,190 @@ static void caseShaderCache()
 	check(compiledNow == compiled && fileSize() == size, "%s: the damaged end was dropped and nothing compiled again", n);
 }
 
+// What a frame file has to get right that the cases above do not happen to
+// draw: a render target drawn in an earlier frame and only sampled in this
+// one (its picture is on the GPU alone), and a draw that uses a small part of
+// large buffers, with 32-bit indices and a base vertex.
+static void caseFramePaths(IDirect3DDevice8 *dev)
+{
+	const char *n = "frame-paths";
+	const int kVertices = 4096, kIndices = 6000, kFirstVertex = 3000, kFirstIndex = 5000, kBase = 2990;
+	IDirect3DTexture8 *target = nullptr;
+	IDirect3DSurface8 *back = nullptr, *depth = nullptr, *surface = nullptr;
+	IDirect3DVertexBuffer8 *vb = nullptr;
+	IDirect3DIndexBuffer8 *ib = nullptr;
+	dev->CreateTexture(32, 32, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &target);
+	dev->GetRenderTarget(&back);
+	dev->GetDepthStencilSurface(&depth);
+	if (target) target->GetSurfaceLevel(0, &surface);
+	dev->CreateVertexBuffer(kVertices * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &vb);
+	dev->CreateIndexBuffer(kIndices * sizeof(DWORD), D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, D3DPOOL_MANAGED, &ib);
+	check(target && back && surface && vb && ib, "%s: texture, surfaces and buffers", n);
+	if (!(target && back && surface && vb && ib)) return;
+
+	// One quad far into buffers that are otherwise zeroes.
+	const ScreenVertex corners[4] = {{400, 200, 0.5f, 1, 0xFFFFCC00}, {500, 200, 0.5f, 1, 0xFFFFCC00},
+	                                 {400, 300, 0.5f, 1, 0xFFFFCC00}, {500, 300, 0.5f, 1, 0xFFFFCC00}};
+	const DWORD indices[6] = {10, 11, 12, 12, 11, 13}; // from the base vertex
+	BYTE *bytes = nullptr;
+	vb->Lock(0, 0, &bytes, 0);
+	memset(bytes, 0, kVertices * sizeof(ScreenVertex));
+	memcpy(bytes + kFirstVertex * sizeof(ScreenVertex), corners, sizeof(corners));
+	vb->Unlock();
+	ib->Lock(0, 0, &bytes, 0);
+	memset(bytes, 0, kIndices * sizeof(DWORD));
+	memcpy(bytes + kFirstIndex * sizeof(DWORD), indices, sizeof(indices));
+	ib->Unlock();
+
+	auto untextured = [&]() {
+		dev->SetTexture(0, nullptr);
+		dev->SetVertexShader(kScreenFVF);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	};
+
+	// First frame: the target gets its picture, magenta on the left and green on the right.
+	beginFrame(dev, 0xFF202020);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	dev->SetRenderTarget(surface, depth);
+	setViewport(dev, 0, 0, 32, 32);
+	dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF00FF00, 1.0f, 0);
+	untextured();
+	const ScreenVertex half[4] = {{0, 0, 0.5f, 1, 0xFFFF00FF}, {16, 0, 0.5f, 1, 0xFFFF00FF},
+	                              {0, 32, 0.5f, 1, 0xFFFF00FF}, {16, 32, 0.5f, 1, 0xFFFF00FF}};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, half, sizeof(ScreenVertex));
+	dev->SetRenderTarget(back, depth);
+	setViewport(dev, 0, 0, kWidth, kHeight);
+	endFrame(dev, "frame-paths-1");
+
+	// Second frame: the target is only looked at, and the quad comes out of the buffers.
+	beginFrame(dev, 0xFF202020);
+	dev->SetTexture(0, target);
+	dev->SetVertexShader(kTexturedFVF);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	texturedQuad(dev, 40, 40, 240, 240);
+	untextured();
+	dev->SetStreamSource(0, vb, sizeof(ScreenVertex));
+	dev->SetIndices(ib, kBase);
+	dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 10, 4, kFirstIndex, 2);
+	dev->SetStreamSource(0, nullptr, 0);
+	dev->SetIndices(nullptr, 0);
+	const Frame frame = endFrame(dev, "frame-paths-2");
+	expectPixel(frame, n, 90, 140, 0xFF00FFFF);  // the target's left half
+	expectPixel(frame, n, 190, 140, 0x00FF00FF); // and its right half
+	expectPixel(frame, n, 450, 250, 0xFFCC00FF); // the quad from the buffers
+	expectPixel(frame, n, 350, 250, 0x202020FF); // nothing else drawn from them
+	expectPixel(frame, n, 10, 10, 0x202020FF);
+
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	surface->Release();
+	back->Release();
+	if (depth) depth->Release();
+	target->Release();
+	vb->Release();
+	ib->Release();
+}
+
+// The frames the cases drew, drawn again from their files: every picture kept
+// from the first time must come out the same, pixel for pixel.
+static void caseReplay(IDirect3DDevice8 *dev, const std::string &prefix, int frames, const char *n)
+{
+	int draws = 0, compared = 0, different = 0, unread = 0;
+	for (int i = 0; i < frames; i++) {
+		const std::string path = prefix + std::to_string(i) + ".gxf";
+		const int drawn = d3d8gles_ReplayFrame(dev, path.c_str());
+		if (drawn < 0) {
+			unread++;
+			continue;
+		}
+		draws += drawn;
+		for (const Shot &shot : g_shots) {
+			if (shot.frame != i) continue;
+			compared++;
+			Frame now;
+			size_t pixels = 0;
+			const bool read = readImage(shot.which, now) && now.width == shot.image.width && now.height == shot.image.height;
+			if (read) {
+				for (size_t p = 0; p < now.rgba.size(); p += 4) {
+					if (memcmp(&now.rgba[p], &shot.image.rgba[p], 4) != 0) pixels++;
+				}
+			}
+			if (read && !pixels) continue;
+			different++;
+			if (different > 8) continue; // enough said
+			if (read) writePng(g_outDir + "/" + shot.name + "-" + n + ".png", now.rgba, now.width, now.height);
+			check(false, "%s: frame %d, %s: %s", n, i, shot.name.c_str(),
+			      read ? (std::to_string(pixels) + " pixels differ (saved beside the first)").c_str() : "no such picture this time");
+		}
+	}
+	check(unread == 0, "%s: all %d frame files read back (%d could not be)", n, frames, unread);
+	check(compared >= 20 && different == 0, "%s: %d frames drawn again from their files, %d draws: %d of %d pictures identical", n,
+	      frames, draws, compared - different, compared);
+}
+
+// Frame files drawn instead of the cases: what the game drew on the headset,
+// through this backend. The pictures go beside the others, named after the file.
+static int replayFiles(IDirect3DDevice8 *dev, int count, char **paths)
+{
+	static const char *const kNames[] = {"backbuffer", "composed", "world", "ui", "left", "right"};
+	int failed = 0;
+	for (int i = 0; i < count; i++) {
+		std::string stem = paths[i];
+		const size_t slash = stem.find_last_of("/\\");
+		if (slash != std::string::npos) stem = stem.substr(slash + 1);
+		const size_t dot = stem.rfind('.');
+		if (dot != std::string::npos) stem.resize(dot);
+		const int draws = d3d8gles_ReplayFrame(dev, paths[i]);
+		if (draws < 0) {
+			printf("%s: not a whole frame file\n", paths[i]);
+			failed++;
+			continue;
+		}
+		std::string saved;
+		for (int which = -1; which <= 4; which++) {
+			Frame frame;
+			if (!readImage(which, frame)) continue;
+			const std::string path = g_outDir + "/" + stem + "-" + kNames[which + 1] + ".png";
+			if (writePng(path, frame.rgba, frame.width, frame.height)) {
+				saved += std::string(saved.empty() ? "" : ", ") + kNames[which + 1] + " " + std::to_string(frame.width) + "x" +
+				         std::to_string(frame.height);
+			}
+		}
+		printf("%s: %d draws; saved %s\n", paths[i], draws, saved.empty() ? "nothing" : saved.c_str());
+	}
+	printf("vk-rig-test: %d frame files drawn, %d could not be; %d Vulkan validation errors; %u calls into parts not implemented\n",
+	       count - failed, failed, gxvk_ValidationErrors(), gxvk_NotYetCalls());
+	return failed || gxvk_ValidationErrors() ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
 	// Compiled shaders go beside the images, starting from none.
 	_putenv_s("GXVK_CACHE_DIR", g_outDir.c_str());
 	remove((std::string(g_outDir) + "/gxvk-shaders.bin").c_str());
+	// The frame recorder is installed, and writes when asked to.
+	_putenv_s("GXVK_RECORD", "0");
+	const bool replay = argc > 3 && strcmp(argv[2], "--replay") == 0;
+	int width = kWidth, height = kHeight;
+	if (replay) {
+		if (!d3d8gles_FrameFileInfo(argv[3], &width, &height, nullptr) || width <= 0 || height <= 0) {
+			fprintf(stderr, "%s is not a frame file\n", argv[3]);
+			return 2;
+		}
+		kMaxFramePixels = 4096 * 4096;
+	}
 
 	// The device first, handed over the way an OpenXR runtime would make it;
 	// Direct3D then finds it there.
@@ -1686,8 +1907,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	D3DPRESENT_PARAMETERS pp{};
-	pp.BackBufferWidth = kWidth;
-	pp.BackBufferHeight = kHeight;
+	pp.BackBufferWidth = width;
+	pp.BackBufferHeight = height;
 	pp.BackBufferFormat = D3DFMT_A8R8G8B8;
 	pp.BackBufferCount = 1;
 	pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -1701,7 +1922,17 @@ int main(int argc, char **argv)
 	}
 
 	check(hooked.instances == 1 && hooked.devices == 1, "device: Direct3D adopted it instead of making another");
+	if (replay) return replayFiles(dev, argc - 3, argv + 3);
 	hostSetup();
+
+	const std::string frames = g_outDir + "/frames";
+	_mkdir(frames.c_str());
+	for (int i = 0; i < 64; i++) { // none left from a run before
+		remove((frames + "/drawn-" + std::to_string(i) + ".gxf").c_str());
+		remove((frames + "/again-" + std::to_string(i) + ".gxf").c_str());
+	}
+	check(d3d8gles_RecordFrames((frames + "/drawn-").c_str()), "frames: every frame from here on is written to a file");
+	g_recording = true;
 
 	caseClear(dev);
 	caseScreenSpace(dev);
@@ -1714,7 +1945,19 @@ int main(int argc, char **argv)
 	caseMemory();
 	caseXRSplit(dev);
 	caseXRStereo(dev);
+	caseFramePaths(dev);
 	caseShaderCache();
+
+	// All of it once more from the files; and, recorded while that is drawn,
+	// a third time from the files of the second.
+	g_recording = false;
+	const int recorded = d3d8gles_FramesRecorded();
+	d3d8gles_RecordFrames((frames + "/again-").c_str());
+	caseReplay(dev, frames + "/drawn-", recorded, "replay");
+	d3d8gles_RecordFrames(nullptr);
+	check(d3d8gles_FramesRecorded() == 2 * recorded, "replay: drawing %d frames from files wrote %d more files", recorded,
+	      d3d8gles_FramesRecorded() - recorded);
+	caseReplay(dev, frames + "/again-", recorded, "replay-of-replay");
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

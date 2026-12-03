@@ -2280,21 +2280,29 @@ extern "C" IDirect3D8 *WINAPI Direct3DCreate8_GLES(UINT sdkVersion)
 #if defined(GX_VULKAN)
 #include "vk_pipeline.cpp"
 #endif
+// GeneralsX @feature Vulkan 04/12/2026 Frames written to a file and drawn
+// again from it, on either backend.
+#include "gx_frame_record.cpp"
 
 // GeneralsX @feature Vulkan 03/12/2026 Backend choice for the whole process,
 // made once on first use. GLES unless the build has the Vulkan backend and it
-// was asked for (d3d8gles_UseNativeVulkan, d3d8gles.h).
-GXPipeline *GXPipeline::get()
+// was asked for (d3d8gles_UseNativeVulkan, d3d8gles.h). The backend stands
+// behind a frame recorder if one was asked for (gx_frame_record.cpp).
+static GXPipeline *gxChoosePipeline()
 {
 #if defined(GX_VULKAN)
 #if defined(GX_NO_GLES)
-	return GXVkPipeline::get();
+	return gxframe::wrap(GXVkPipeline::get(), true);
 #else
-	static const bool s_vulkan = d3d8gles_UseNativeVulkan();
-	if (s_vulkan) return GXVkPipeline::get();
+	if (d3d8gles_UseNativeVulkan()) return gxframe::wrap(GXVkPipeline::get(), true);
 #endif
 #endif
 #if !defined(GX_NO_GLES)
-	return WebGLPipeline::get();
+	return gxframe::wrap(WebGLPipeline::get(), false);
 #endif
+}
+GXPipeline *GXPipeline::get()
+{
+	static GXPipeline *const s_pipeline = gxChoosePipeline();
+	return s_pipeline;
 }

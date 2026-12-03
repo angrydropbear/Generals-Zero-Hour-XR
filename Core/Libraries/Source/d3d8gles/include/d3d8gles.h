@@ -153,3 +153,22 @@ extern "C" unsigned int d3d8gles_XRStereoTexture(int eye);
 // Drop all CPU-side GL caches after external (XR quad) rendering on the
 // shared context -- see WebGLPipeline::invalidateCachedGLState().
 extern "C" void d3d8gles_InvalidateCachedState();
+
+// GeneralsX @feature Vulkan 04/12/2026 One frame of the game written to a
+// file and drawn again from it (gx_frame_record.cpp): how the desktop rig
+// draws what the game really draws. A frame file holds the textures and
+// meshes seen in that frame.
+// Recording is off unless asked for when the process starts: the Android
+// property debug.gxvk.record (N: every Nth frame goes to gxvk_frame.gxf in
+// the app's own folder; 0: only when asked for below), GXVK_RECORD in the
+// environment elsewhere.
+// RecordFrames: every frame from now on goes to <prefix><n>.gxf, n from 0;
+// null stops. Call it between frames. False if recording was not asked for.
+extern "C" bool d3d8gles_RecordFrames(const char *prefix);
+extern "C" int d3d8gles_FramesRecorded();
+// The size of the picture a frame file was drawn at and which backend drew it.
+extern "C" bool d3d8gles_FrameFileInfo(const char *path,int *width,int *height,int *vulkan);
+// Draws the frame in a file on this device, up to and including its Present.
+// Returns the number of draws made, or -1 if the file is not a whole frame.
+// The device's own state is put back afterwards.
+extern "C" int d3d8gles_ReplayFrame(IDirect3DDevice8 *device,const char *path);

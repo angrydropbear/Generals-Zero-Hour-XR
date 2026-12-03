@@ -5,6 +5,10 @@
 # validation layer.
 #
 #   scripts/qa/vk-rig-test.sh [output-dir]
+#   scripts/qa/vk-rig-test.sh output-dir --replay frame.gxf...
+#
+# The second form draws frame files (gx_frame_record.cpp), such as ones the
+# game recorded on the headset, instead of the test cases.
 #
 # VULKAN_SDK   SDK root (default E:/VulkanSDK/1.4.363.0)
 # CXX          compiler (default g++)
@@ -39,4 +43,4 @@ export PATH="$(cygpath -u "$sdk/Bin"):$PATH" # glslang.dll, the GLSL compiler
 export GXVK_VALIDATION=1
 export VK_ADD_LAYER_PATH="$sdk/Bin"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
-"$out/vk-rig-test.exe" "$out"
+"$out/vk-rig-test.exe" "$out" "${@:2}"
