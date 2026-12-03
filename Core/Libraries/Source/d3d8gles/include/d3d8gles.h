@@ -124,6 +124,11 @@ extern "C" void d3d8gles_SetShroudTexture(IDirect3DBaseTexture8 *texture,const f
 extern "C" int d3d8gles_ShroudFoldAvailable();
 extern "C" void d3d8gles_SetShroudFold(int active);
 extern "C" unsigned d3d8gles_XROrdinarySkipped();
+// GeneralsX @feature Hands 03/12/2026 Draw calls issued since start (running total).
+extern "C" unsigned long long d3d8gles_DrawTotal();
+// Benchmark picture check: writes <prefix>0.ppm and <prefix>1.ppm from the
+// stereo world target. Slow; call it outside any measured stretch.
+extern "C" bool d3d8gles_DumpXRStereo(const char *prefix);
 extern "C" bool d3d8gles_BeginXRUI(bool elideWorldCopy=false);
 extern "C" bool d3d8gles_XRSplitReady();
 extern "C" unsigned int d3d8gles_GetXRWorldTexture();

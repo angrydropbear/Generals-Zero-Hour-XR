@@ -153,6 +153,7 @@ public:
 	GLuint xrUITexture() const { return m_xrUITex; }
 	bool beginXRStereo(int width,int height,const float *left,const float *right,const float *board,float aspect,const float *camera,bool atlas,bool multiview=false);
 	void endXRStereo();
+	bool dumpXRStereo(const char *prefix);
 	void drawXRDecorations(const float *vertices,int count);
 	void drawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength);
 	GLuint xrStereoTexture(int eye) const { return eye>=0 && eye<2 && m_xrStereoReady ? m_xrStereoTex[(m_xrStereoAtlas || m_xrStereoMultiview) ? 0:eye]:0; }

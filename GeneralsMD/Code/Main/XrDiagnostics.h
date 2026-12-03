@@ -152,9 +152,32 @@ struct XrDiagPerf {
 	}
 	// back = 0 is the newest interval.
 	float at(int back) const {return back>=0 && back<count ? history[(head-back+kHistory)%kHistory]:-1.0f;}
+	// GeneralsX @feature Hands 03/12/2026 Simulation rate and draw load, from two
+	// running totals fed in once per rendered frame: the logic frame number and
+	// the draw calls issued so far. Published about once a second; -1 = not yet.
+	float tick=-1,draws=-1; // logic ticks per second; draw calls per rendered frame
+	void counters(double nowMs,unsigned logicFrame,unsigned long long drawTotal) {
+		// A new match, a new process or a pause starts a fresh window.
+		const bool restart=rateStart<=0 || logicFrame<rateFrame || drawTotal<rateDraws || nowMs-rateLast>=1000;
+		rateLast=nowMs;
+		if(restart) {rateStart=nowMs;rateFrame=logicFrame;rateDraws=drawTotal;rateFrames=0;return;}
+		++rateFrames;
+		if(nowMs-rateStart<1000) return;
+		tick=float((logicFrame-rateFrame)*1000.0/(nowMs-rateStart));
+		draws=float(double(drawTotal-rateDraws)/rateFrames);
+		rateStart=nowMs;rateFrame=logicFrame;rateDraws=drawTotal;rateFrames=0;
+	}
 private:
 	Window acc;unsigned works=0;double last=0,started=0;
+	double rateStart=0,rateLast=0;unsigned rateFrame=0,rateFrames=0;unsigned long long rateDraws=0;
 };
+
+// A running total turned into "since the last call"; -1 while not reported.
+inline float xrDiagSince(float total,float &previous) {
+	if(total<0) return -1;
+	const float delta=previous>=0 && total>=previous ? total-previous:0;
+	previous=total;return delta;
+}
 
 // What the headset itself reports (XR_META_performance_metrics); -1 = not
 // reported. Times in ms, loads in percent.
@@ -316,6 +339,13 @@ inline void xrDiagCompose(XrDiagCanvas &c,const XrDiagInfo &info,const XrDiagPer
 		if(perf.periodMs>0) c.rect(left,base-int(perf.periodMs/full*height+.5f),graphWidth,1,kDiagText);
 		c.rect(left,base,graphWidth,1,kDiagLine);
 		c.text(0,4,kDiagDim,"FRAME MS");
+		// Simulation ticks per second (30 is the game's own speed) and draw
+		// calls per frame, between the label and the eye size.
+		if(perf.tick>=0) {
+			const auto rate=perf.tick>28.5f && perf.tick<31.5f ? kDiagGood:kDiagWarn;
+			const int next=c.print(9,4,rate,"TICK %.0f",perf.tick);
+			if(perf.draws>=0) c.print(next+1,4,kDiagText,"DRAW %.0f",perf.draws);
+		}
 		char eye[40];snprintf(eye,sizeof(eye),"%dX%d %s %s",info.eyeWidth,info.eyeHeight,info.quality,info.stereo);
 		c.text(XrDiagCanvas::kCols-int(strlen(eye)),4,kDiagDim,eye);
 	}

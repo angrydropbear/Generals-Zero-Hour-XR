@@ -33,6 +33,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -477,6 +478,11 @@ struct XrHello {
 	XrDuration handVideoLag=40000000;
 	// GeneralsX @feature Hands 03/12/2026 On-screen touch and performance readout.
 	XrDiagHud diag;
+	// GeneralsX @feature Hands 03/12/2026 Unattended benchmark (XrBench.h); off
+	// unless debug.gxbench.replay is set.
+	XrBenchConfig bench;XrBenchStats benchStats;XrBenchPhase benchPhase=XrBenchPhase::Off;
+	XrFovf benchFov[2]={};bool benchFovKnown=false;
+	double benchLastFrame=0;unsigned benchFlat=0;int benchDumpIn=-1;
 	bool pointerVisible = false, pointerPressed = false;
 	float pointerU = 0.5f, pointerV = 0.5f;
 	bool keyHeld[5] = {};
@@ -1467,6 +1473,76 @@ struct XrLoadingPresenter {
 	}
 };
 
+// GeneralsX @feature Hands 03/12/2026 Benchmark seat: replace the tracked
+// views with a seated player looking at the board, so a run does not depend
+// on how the idle headset happens to lie or on the room's lighting. The
+// headset's own field of view is kept.
+static void xrBenchViews(XrHello &x,XrView *views,XrViewState &viewState,uint32_t &viewCount) {
+	for(int eye=0;eye<2;++eye) {
+		const auto &f=views[eye].fov;
+		const bool sane=viewCount==2 && std::isfinite(f.angleLeft+f.angleRight+f.angleUp+f.angleDown) &&
+			f.angleRight-f.angleLeft>.5f && f.angleUp-f.angleDown>.5f;
+		if(sane) x.benchFov[eye]=f;
+		// Typical Quest 3 values, until the runtime reports its own.
+		else if(!x.benchFovKnown) x.benchFov[eye]=eye==0 ? XrFovf{-.94f,.70f,.77f,-.94f}:XrFovf{-.70f,.94f,.77f,-.94f};
+	}
+	x.benchFovKnown=true;
+	// The workspace is laid out from the first (level) pose; from then on the
+	// seat looks at the middle of the board.
+	XrPosef eyes[2];
+	const XrVector3f target=x.surfaces[1].pose.position;
+	xrBenchSeat(kXrBenchHead,x.anchorKnown ? &target:nullptr,eyes);
+	for(int eye=0;eye<2;++eye) {
+		views[eye].type=XR_TYPE_VIEW;views[eye].next=nullptr;
+		views[eye].pose=eyes[eye];views[eye].fov=x.benchFov[eye];
+	}
+	viewCount=2;x.lastLocateResult=XR_SUCCESS;
+	viewState.viewStateFlags=XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT |
+		XR_VIEW_STATE_POSITION_TRACKED_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
+}
+// Once per rendered frame: samples the measured window and reports each
+// change of phase as a "B1" line for the script on the PC.
+static void xrBenchFrame(XrHello &x,double nowMs,double waitMs,double engineMs,double eyesMs,double periodMs) {
+	const double interval=x.benchLastFrame>0 ? nowMs-x.benchLastFrame:-1;
+	x.benchLastFrame=nowMs;
+	const XrBenchPhase phase=XrGameBoot_BenchPhase();
+	const unsigned logicFrame=XrGameBoot_LogicFrame();
+	const unsigned long long draws=XrGameBoot_DrawTotal();
+	auto &stats=x.benchStats;
+	if(phase==XrBenchPhase::Measure) {
+		if(!stats.open) {stats.begin(nowMs,logicFrame,draws);x.benchFlat=0;}
+		else {
+			const auto &r=x.diag.runtime;
+			stats.add(nowMs,interval,periodMs,engineMs,eyesMs,waitMs,r.appGpuMs,r.appCpuMs,r.gpuPercent,r.cpuPercent,logicFrame,draws);
+			if(!x.stereoVisible) ++x.benchFlat;
+		}
+	}
+	// A few frames after the window, with the match held: the picture check.
+	if(x.benchDumpIn>0 && --x.benchDumpIn==0) {
+		const bool ok=x.stereoVisible && XrGameBoot_BenchDump();
+		XR_LOG("B1 picture %s lf=%u",ok ? "written":"UNAVAILABLE",logicFrame);
+	}
+	if(phase==x.benchPhase) return;
+	const XrBenchPhase before=x.benchPhase;
+	x.benchPhase=phase;
+	XR_LOG("B1 phase=%s lf=%u %s",xrBenchPhaseName(phase),logicFrame,XrGameBoot_BenchScene());
+	if(phase==XrBenchPhase::Measure) {
+		int width=0,height=0;xrStereoExtent(x.viewWidth,x.viewHeight,width,height,x.layout.resolutionTier);
+		XR_LOG("B1 scene eye=%dx%d tier=%d zoom=%.2f coverage=%.3f board=%.2fm stereo=%d multiview=%d pose=%d",width,height,
+			x.layout.resolutionTier,x.worldZoom,xrMapCoverage(x.worldZoom,x.surfaces[1].width),x.surfaces[1].width,
+			int(x.stereoVisible),int(XrGameBoot_StereoMultiview()),x.bench.pose);
+	}
+	if(phase==XrBenchPhase::Failed) XR_LOG("B1 failed lf=%u reason=%s",logicFrame,XrGameBoot_BenchError());
+	if(phase!=XrBenchPhase::Done) return;
+	x.benchDumpIn=4;
+	if(before!=XrBenchPhase::Measure || !stats.open) {XR_LOG("B1 done lf=%u frames=0 (no window measured)",logicFrame);return;}
+	stats.open=false;
+	const auto s=stats.summary();
+	XR_LOG("B1 done lf=%u..%u frames=%u secs=%.2f fps=%.2f frame=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.1f stale=%u game=%.2f eyes=%.2f wait=%.2f gpu=%.2f cpu=%.2f gpuPct=%.0f cpuPct=%.0f tick=%.2f draws=%.1f flat=%u",
+		stats.startFrame,stats.endFrame,s.frames,s.seconds,s.fps,s.mean,s.p50,s.p95,s.p99,s.worst,s.stale,s.engine,s.eyes,s.wait,
+		s.gpu,s.cpu,s.gpuLoad,s.cpuLoad,s.tick,s.draws,x.benchFlat);
+}
+
 static void runLoop(XrHello &x)
 {
 	XR_LOG("P12 GPU timer: %s (optional, measurements off initially)",xrInitGpuTimer(x.gpuTimer) ? "EXT_disjoint_timer_query":"unavailable");
@@ -1566,6 +1642,7 @@ static void runLoop(XrHello &x)
 			uint32_t viewCount = 0;
 			x.lastLocateResult = xrLocateViews(x.session, &locateInfo, &viewState,
 				2, &viewCount, views);
+			if(x.bench.active() && x.bench.pose) xrBenchViews(x,views,viewState,viewCount);
 			x.lastViewCount = viewCount;
 				if (XR_SUCCEEDED(x.lastLocateResult) && viewCount == 2 &&
 				    xrTrackedViews(viewState.viewStateFlags)) {
@@ -1644,6 +1721,7 @@ static void runLoop(XrHello &x)
 					if(controls.rayHidden) x.rayVisible=false;
 					// GeneralsX @feature Codex 13/09/2026 Locate before rendering:
 					// captured geometry and compositor submission use the SAME eye poses.
+					if(x.bench.zoom>0) x.worldZoom=x.bench.zoom; // The benchmark holds its zoom.
 					XrWorldFrame world;world.enabled=x.stereoWorld;world.board=x.surfaces[1];
 					xrStereoExtent(x.viewWidth,x.viewHeight,world.width,world.height,x.layout.resolutionTier);
 					world.coverage=xrMapCoverage(x.worldZoom,x.surfaces[1].width);
@@ -1789,6 +1867,11 @@ static void runLoop(XrHello &x)
 				perfEyes=xrPerfNow()-perfEyeStart;
 				if(!ok)perfMeasured=false;
 				x.diag.perf.work(perfEngine,perfEyes,x.diag.handsMs,x.diag.hudMs);
+				if(x.gameBooted) {
+					x.diag.perf.counters(perfFrameStart+perfWait,XrGameBoot_LogicFrame(),XrGameBoot_DrawTotal());
+					if(x.bench.active()) xrBenchFrame(x,perfFrameStart+perfWait,perfWait,perfEngine,perfEyes,
+						double(frameState.predictedDisplayPeriod)*1e-6);
+				}
 				// The quad rebound program/VAO/FBO behind the pipeline's
 				// back -- drop its GL caches before the next game frame.
 				if (x.gameBooted && ok)
@@ -2047,6 +2130,20 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		x.layoutDirty=upgraded || !restored;
 		g_xrLanguage=x.layout.language;
 		x.worldZoom=x.layout.worldZoom;
+		// GeneralsX @feature Hands 03/12/2026 Benchmark settings come from system
+		// properties and apply to this run only (saveLayout skips bench runs).
+		if(x.gameBooted) x.bench=xrBenchRead([](const char *name,char *value,size_t size) {
+			char text[PROP_VALUE_MAX]={};
+			if(__system_property_get(name,text)<=0) return false;
+			snprintf(value,size,"%s",text);return true;
+		});
+		if(x.bench.active()) {
+			if(x.bench.tier>=0) x.layout.resolutionTier=x.bench.tier;
+			if(x.bench.zoom>0) x.worldZoom=x.bench.zoom;
+			XrGameBoot_BenchConfigure(x.bench);
+			XR_LOG("B0 bench replay=%s pose=%d zoom=%.2f tier=%d from=%d frames=%d look=%d",x.bench.replay,x.bench.pose,
+				x.bench.zoom,x.bench.tier,x.bench.from,x.bench.frames,x.bench.look);
+		}
 		XR_LOG("P20 display: free-standing session geometry; preferences=%s",restored ? "restored/migrated":"defaults");
 		if (x.gameBooted && !buildQuadResources(x)) {
 			XR_LOGE("quad build failed, shutting engine down for triangle fallback");

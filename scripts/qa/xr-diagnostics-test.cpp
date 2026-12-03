@@ -97,6 +97,32 @@ int main(int argc,char **argv) {
 	for(int i=0;i<400;++i) {now+=13.9;perf.frame(now,5,13.889);}
 	check(perf.count==XrDiagPerf::kHistory,"history is bounded");
 
+	// ---- Simulation rate and draw load from two running totals. ----
+	{
+		XrDiagPerf rate;double at=100;unsigned logic=500;unsigned long long drawn=0;
+		check(rate.tick<0 && rate.draws<0,"no rate before any sample");
+		// 72 rendered frames a second, one logic tick on 30 of them, 326 draws each.
+		for(int i=0;i<200;++i) {
+			at+=1000.0/72;if((i*30)/72!=((i+1)*30)/72) ++logic;drawn+=326;
+			rate.counters(at,logic,drawn);
+		}
+		check(fabsf(rate.tick-30)<1.0f && fabsf(rate.draws-326)<.5f,"30 ticks a second at 72 fps");
+		// Logic on every rendered frame at 46 fps: the game runs fast.
+		for(int i=0;i<120;++i) {at+=1000.0/46;++logic;drawn+=500;rate.counters(at,logic,drawn);}
+		check(fabsf(rate.tick-46)<1.5f && fabsf(rate.draws-500)<.5f,"one tick per frame shows as the frame rate");
+		// A new match restarts the window instead of reporting nonsense.
+		const float before=rate.tick;
+		rate.counters(at+10,3,drawn);
+		check(rate.tick==before,"frame counter going back restarts quietly");
+		at+=5000;rate.counters(at,4,drawn);
+		for(int i=0;i<80;++i) {at+=1000.0/72;rate.counters(at,4,drawn+=100);}
+		check(rate.tick==0 && fabsf(rate.draws-100)<.5f,"paused simulation reads zero");
+		float previous=-1;
+		check(xrDiagSince(-1,previous)==-1 && previous==-1,"unreported total stays unreported");
+		check(xrDiagSince(40,previous)==0 && xrDiagSince(47,previous)==7 && xrDiagSince(47,previous)==0,"change since the last call");
+		check(xrDiagSince(3,previous)==0 && previous==3,"a counter that restarts does not go negative");
+	}
+
 	// ---- Touch recorder: a tap, a drag, a refused press, tracking loss. ----
 	XrHandGestures gestures;XrHandDiag touch;double t=0;
 	const auto step=[&](const XrHandFrame &right) {
@@ -141,6 +167,24 @@ int main(int argc,char **argv) {
 	XrDiagRuntime runtime;runtime.available=true;runtime.appGpuMs=7.4f;runtime.gpuPercent=63;runtime.appCpuMs=9.1f;
 	runtime.cpuPercent=41;runtime.dropped=0;
 	perf.publish(now+1000);
+	// The tick and draw fields sit between the label and the eye size on row 4.
+	{
+		XrDiagCanvas without,with;XrDiagPerf plain=perf,counted=perf;
+		double at=100;unsigned logic=0;unsigned long long drawn=0;
+		for(int i=0;i<200;++i) {at+=1000.0/72;if((i*30)/72!=((i+1)*30)/72) ++logic;counted.counters(at,logic,drawn+=1234);}
+		xrDiagCompose(without,info,plain,runtime,gestures,touch,XrHandTuning{});
+		xrDiagCompose(with,info,counted,runtime,gestures,touch,XrHandTuning{});
+		const auto rowPixels=[&](const XrDiagCanvas &c,int fromCol,int toCol) {
+			int count=0;
+			for(int y=XrDiagCanvas::cellY(4);y<XrDiagCanvas::cellY(4)+16;++y)
+				for(int x=XrDiagCanvas::cellX(fromCol);x<XrDiagCanvas::cellX(toCol);++x) count+=lit(c,x,y);
+			return count;
+		};
+		check(rowPixels(with,9,26)>rowPixels(without,9,26)+100,"tick and draw fields drawn");
+		// "2064X2208 HIGH MULTIVIEW" is 24 characters, right-aligned from column 28.
+		check(rowPixels(with,28,52)==rowPixels(without,28,52) && rowPixels(with,0,8)==rowPixels(without,0,8),"neighbours untouched");
+		perf=counted;
+	}
 	XrDiagCanvas full;
 	xrDiagCompose(full,info,perf,runtime,gestures,touch,XrHandTuning{});
 	int litPixels=0;

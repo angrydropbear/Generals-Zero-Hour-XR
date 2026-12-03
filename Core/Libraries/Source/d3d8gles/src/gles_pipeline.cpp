@@ -2322,6 +2322,10 @@ enum GeneralsXDrawCategory {
 };
 static int s_gxDrawCategory = GX_DRAWCAT_OTHER;
 static unsigned s_gxDrawsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+// GeneralsX @feature Hands 03/12/2026 Draw calls since start, never reset: a
+// reader takes the difference over its own window (diagnostics, benchmark).
+static unsigned long long s_gxDrawTotal = 0;
+extern "C" unsigned long long d3d8gles_DrawTotal() { return s_gxDrawTotal; }
 
 // GeneralsX @perf Android port 09/05/2026 UI cost buckets, filled by engine
 // code that times itself (see d3d8gles_AddUiTiming's callers). Reported next to
@@ -2469,6 +2473,7 @@ void WebGLPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned pri
 	// per window, so it costs nothing.
 	m_perfDrawsThisFrame++;
 	s_gxDrawsByCategory[s_gxDrawCategory]++;
+	s_gxDrawTotal++;
 }
 
 // Buffer objects (device-side shadow -> GL) helpers.
@@ -3008,6 +3013,40 @@ void WebGLPipeline::endXRStereo()
 	static unsigned frames=0;
 	if((frames++%180)==0) fprintf(stderr,"[d3d8gles] P16 published %u source draws (%s): terrain=%u models=%u shadows=%u effects=%u; one traversal\n",
 		m_xrStereoDraws,m_xrStereoMultiview && !m_xrMultiviewFailed ? "multiview":"two eye draws",m_xrTerrainDraws,m_xrModelDraws,m_xrShadowDraws,m_xrEffectDraws);
+}
+// GeneralsX @feature Hands 03/12/2026 Benchmark picture check: write what each
+// eye of the world target holds to <prefix>0.ppm and <prefix>1.ppm. Explicit,
+// one-off and slow (a full read-back); never part of a measured frame.
+bool WebGLPipeline::dumpXRStereo(const char *prefix)
+{
+	if(!prefix || !m_xrStereoReady || !m_xrStereoFBO[0] || m_xrStereoW<=0 || m_xrStereoH<=0) return false;
+	GLint readFBO=0,packBuffer=0;glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&readFBO);
+	glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packBuffer);glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+	const GLenum packNames[]={GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS};
+	GLint packValues[4];for(int i=0;i<4;++i) {glGetIntegerv(packNames[i],&packValues[i]);glPixelStorei(packNames[i],i==0 ? 4:0);}
+	std::vector<unsigned char> pixels(size_t(m_xrStereoW)*m_xrStereoH*4),row(size_t(m_xrStereoW)*3);
+	bool ok=true;
+	for(int eye=0;eye<2;++eye) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER,m_xrStereoFBO[m_xrStereoAtlas ? 0:eye]);glReadBuffer(GL_COLOR_ATTACHMENT0);
+		std::fill(pixels.begin(),pixels.end(),0);
+		glReadPixels(m_xrStereoAtlas ? eye*m_xrStereoW:0,0,m_xrStereoW,m_xrStereoH,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+		const GLenum error=glGetError();
+		char path[512];snprintf(path,sizeof(path),"%s%d.ppm",prefix,eye);
+		FILE *f=error==GL_NO_ERROR ? fopen(path,"wb"):nullptr;
+		if(!f) {ok=false;fprintf(stderr,"[d3d8gles] bench dump eye=%d failed: error=0x%x path=%s\n",eye,error,path);continue;}
+		// Top row first. The target holds colour times coverage; the room shows
+		// where coverage is zero, so those pixels come out black here.
+		fprintf(f,"P6\n%d %d\n255\n",m_xrStereoW,m_xrStereoH);
+		for(int y=m_xrStereoH-1;y>=0;--y) {
+			const unsigned char *source=&pixels[size_t(y)*m_xrStereoW*4];
+			for(int x=0;x<m_xrStereoW;++x) {row[size_t(x)*3]=source[size_t(x)*4];row[size_t(x)*3+1]=source[size_t(x)*4+1];row[size_t(x)*3+2]=source[size_t(x)*4+2];}
+			ok=fwrite(row.data(),1,row.size(),f)==row.size() && ok;
+		}
+		ok=fclose(f)==0 && ok;
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER,readFBO);glBindBuffer(GL_PIXEL_PACK_BUFFER,packBuffer);
+	for(int i=0;i<4;++i) glPixelStorei(packNames[i],packValues[i]);
+	return ok;
 }
 void WebGLPipeline::destroyXRLayers()
 {
