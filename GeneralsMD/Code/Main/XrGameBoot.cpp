@@ -518,12 +518,22 @@ static void xrBenchBeforeFrame() {
 	in.shellReady=TheShell && TheShell->isShellActive() && TheShell->top() && !in.inReplay && !in.loading &&
 		!TheGlobalData->m_playIntro && !TheGlobalData->m_afterIntro && !TheGlobalData->m_loadScreenRender &&
 		TheDisplay && !TheDisplay->isMoviePlaying();
+	// The replay pauses itself when its recorded checksums disagree with this
+	// simulation (Recorder CRC mismatch). Nobody is there to resume it: note it
+	// and carry on, so every run still replays the same commands.
+	const auto resume=[&] {
+		if(s_benchHeld || !TheGameLogic->isGamePaused() || !TheGameLogic->isInReplayGame()) return;
+		GXLOG("B1 note: the match paused itself at lf=%u (replay checksum mismatch=%d); resuming",
+			TheGameLogic->getFrame(),int(TheRecorder->sawCRCMismatch()));
+		TheGameLogic->setGamePaused(FALSE,FALSE,FALSE);
+	};
+	if(s_bench.phase==XrBenchPhase::Forward || s_bench.phase==XrBenchPhase::Settle || s_bench.phase==XrBenchPhase::Measure) resume();
 	const XrBenchPhase before=s_bench.phase;
 	const XrBenchAction action=xrBenchStep(s_bench,s_benchConfig,in);
 	if(action.start) {
 		// Exactly what the Replay menu does with the selected file.
 		if(!TheRecorder->playbackFile(AsciiString(s_benchConfig.replay))) s_bench.fail("the game refused the replay file");
-		else GXLOG("B1 replay %s accepted: %u logic frames",s_benchConfig.replay,TheRecorder->getPlaybackFrameCount());
+		else GXLOG("B1 replay %s accepted: %u logic frames (0 = length not written in the file)",s_benchConfig.replay,TheRecorder->getPlaybackFrameCount());
 	}
 	if(action.aim) xrBenchAim();
 	if(action.ticks>0 && TheMessageStream && TheGameClient) {
@@ -537,6 +547,8 @@ static void xrBenchBeforeFrame() {
 			TheGameClient->updateHeadless();
 			const unsigned frame=TheGameLogic->getFrame();
 			if(frame%900==0) GXLOG("B1 survey lf=%u objects=%d",frame,xrBenchObjects());
+			if(!TheGameLogic->isInReplayGame()) {GXLOG("B1 survey end lf=%u",frame);break;}
+			resume();
 		}
 	}
 	if(s_bench.phase==XrBenchPhase::Done && !s_benchHeld && TheGameLogic->isInReplayGame()) {

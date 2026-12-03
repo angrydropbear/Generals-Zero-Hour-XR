@@ -88,11 +88,13 @@ struct XrBenchState {
 	XrBenchPhase phase=XrBenchPhase::Off;
 	const char *error="";
 	int ready=0,waited=0;
+	unsigned lastFrame=0;int still=0; // engine frames in a row without a logic tick
 	// Frames before the window in which the match runs normally again, so
 	// animations, particles and the camera have caught up with fast-forward.
 	static constexpr int kSettle=150;
 	static constexpr int kReadyFrames=120;
 	static constexpr int kPatience=40000; // engine frames; about ten minutes
+	static constexpr int kStall=1440;     // engine frames without a tick; about 20 s
 	void fail(const char *why) {phase=XrBenchPhase::Failed;error=why;}
 	bool finished() const {return phase==XrBenchPhase::Done || phase==XrBenchPhase::Failed;}
 };
@@ -120,12 +122,16 @@ inline XrBenchAction xrBenchStep(XrBenchState &s,const XrBenchConfig &c,const Xr
 		break;
 	}
 	case XrBenchPhase::Settle:
-		if(!in.inReplay) s.fail("the replay ended before the window");
-		else if(in.frame>=unsigned(c.from)) s.phase=c.frames>0 ? XrBenchPhase::Measure:XrBenchPhase::Done;
-		break;
 	case XrBenchPhase::Measure:
-		if(in.frame>=unsigned(c.from)+unsigned(c.frames)) s.phase=XrBenchPhase::Done;
-		else if(!in.inReplay) s.fail("the replay ended inside the window");
+		// A match that stops ticking (paused, halted) would otherwise wait forever.
+		s.still=in.frame==s.lastFrame ? s.still+1:0;s.lastFrame=in.frame;
+		if(s.still>XrBenchState::kStall) {s.fail("the match stopped advancing");break;}
+		if(s.phase==XrBenchPhase::Measure) {
+			if(in.frame>=unsigned(c.from)+unsigned(c.frames)) s.phase=XrBenchPhase::Done;
+			else if(!in.inReplay) s.fail("the replay ended inside the window");
+		}
+		else if(!in.inReplay) s.fail("the replay ended before the window");
+		else if(in.frame>=unsigned(c.from)) s.phase=c.frames>0 ? XrBenchPhase::Measure:XrBenchPhase::Done;
 		break;
 	default: break;
 	}

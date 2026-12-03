@@ -143,8 +143,11 @@ run_one() {
 		front="$(foreign)"
 		[ -n "$front" ] && { verdict=bad; reason="$front took the screen"; break; }
 		# The headset's own tracking-lost screen covers the app when the room is
-		# too dark; the app is paused before it draws anything.
-		if ! grep -q "I/gx-xr *(" "$log" && grep -q "TrackingLost: .*-> TooDark" "$log" && [ $((SECONDS-started)) -ge 40 ]; then
+		# too dark: either the app is paused before it draws anything, or it
+		# draws but never gets the input focus (session state 4, not 5).
+		if grep -q "TrackingLost: .*-> TooDark" "$log" && [ $((SECONDS-started)) -ge 40 ] &&
+			{ ! grep -q "I/gx-xr *(" "$log" || { [ $((SECONDS-started)) -ge 60 ] &&
+			[ "$(sed -n 's/.*session state: *//p' "$log" | tail -1)" != 5 ]; }; }; then
 			verdict=bad; dark=1; reason="the room is too dark for the headset to track"; break
 		fi
 		if ! grep -q "I/gx-xr *(" "$log" && [ $((SECONDS-started)) -ge 120 ]; then

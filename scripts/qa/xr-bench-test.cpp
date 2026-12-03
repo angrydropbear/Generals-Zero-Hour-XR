@@ -77,6 +77,18 @@ int main() {
 		XrBenchInput running;running.inReplay=true;running.frame=5;
 		check(!xrBenchStep(look,still,running).aim && look.phase==XrBenchPhase::Settle,"look=0 leaves the camera");
 		xrBenchStep(look,still,running);check(look.phase==XrBenchPhase::Done,"no window: done once reached");
+		// A match that stops ticking (it paused itself) gives up instead of waiting forever.
+		XrBenchState stuck;stuck.phase=XrBenchPhase::Settle;XrBenchInput frozen;frozen.inReplay=true;frozen.frame=850;
+		for(int i=0;i<=XrBenchState::kStall;++i) xrBenchStep(stuck,cfg,frozen);
+		check(stuck.phase==XrBenchPhase::Settle,"a short pause is waited out");
+		xrBenchStep(stuck,cfg,frozen);check(stuck.phase==XrBenchPhase::Failed && *stuck.error,"a match that stopped advancing is reported");
+		XrBenchState halted;halted.phase=XrBenchPhase::Measure;frozen.frame=1100;
+		for(int i=0;i<=XrBenchState::kStall+1;++i) xrBenchStep(halted,cfg,frozen);
+		check(halted.phase==XrBenchPhase::Failed,"also inside the window");
+		// 30 ticks per second at 72 frames per second: two or three frames per tick is progress.
+		XrBenchState slow;slow.phase=XrBenchPhase::Settle;XrBenchInput paced;paced.inReplay=true;paced.frame=850;
+		for(int i=0;i<3*XrBenchState::kStall && !slow.finished();++i) {if(i%3==0) ++paced.frame;xrBenchStep(slow,cfg,paced);}
+		check(slow.phase==XrBenchPhase::Done,"slow ticking is not a stall");
 	}
 
 	// ---- Busiest spot. ----
