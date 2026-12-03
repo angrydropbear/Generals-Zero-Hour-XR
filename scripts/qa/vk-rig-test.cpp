@@ -21,6 +21,7 @@
 #include "d3d8gles.h"
 #include "gxvk_host.h"
 #include "XrVkHost.h" // the XR host's real Vulkan shaders and quad state
+#include "gx_vk_memory.h" // the bookkeeping of one block of device memory
 
 #define VK_NO_PROTOTYPES // only the types: every call goes through a function fetched at run time
 #include <vulkan/vulkan.h>
@@ -29,6 +30,7 @@ extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int 
 extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height);
 extern "C" int gxvk_ValidationErrors();
 extern "C" unsigned gxvk_NotYetCalls();
+extern "C" unsigned gxvk_MemoryAllocations();
 
 static int g_checks = 0, g_failures = 0;
 
@@ -1511,6 +1513,112 @@ static void caseXRStereo(IDirect3DDevice8 *dev)
 	check(gxvk_ReadXRImage(0, nullptr, 0, &w, &h) == false && w == kWidth, "%s: the flat frame is offered again", n);
 }
 
+// Device memory: a match has more textures and buffers than a driver allows
+// separate allocations, so they share large blocks.
+static void caseMemory()
+{
+	const char *n = "memory";
+
+	// The bookkeeping of one block, against a plain list of what is held.
+	{
+		const uint64_t blockSize = 1u << 20;
+		GXVkFreeSpace space(blockSize);
+		struct Piece {
+			uint64_t at, size;
+		};
+		std::vector<Piece> held;
+		uint64_t heldBytes = 0;
+		uint32_t seed = 12345;
+		const auto next = [&]() {
+			seed = seed * 1664525u + 1013904223u;
+			return seed >> 8;
+		};
+		bool sound = true;
+		int refused = 0;
+		for (int step = 0; step < 20000 && sound; step++) {
+			if (held.empty() || next() % 3) {
+				const uint64_t size = 1 + next() % 5000, alignment = 1ull << (next() % 9);
+				uint64_t at = 0;
+				if (!space.take(size, alignment, at)) {
+					refused++;
+					continue;
+				}
+				sound = at % alignment == 0 && at + size <= blockSize;
+				for (const Piece &piece : held) {
+					if (at < piece.at + piece.size && piece.at < at + size) sound = false;
+				}
+				held.push_back({at, size});
+				heldBytes += size;
+			} else {
+				const size_t which = next() % held.size();
+				space.give(held[which].at, held[which].size);
+				heldBytes -= held[which].size;
+				held[which] = held.back();
+				held.pop_back();
+			}
+			sound = sound && space.freeBytes() == blockSize - heldBytes;
+		}
+		check(sound, "%s: pieces of a block never overlap, are aligned, and the free total is right", n);
+		check(refused > 0, "%s: the block filled up during the test (%d requests refused)", n, refused);
+		for (const Piece &piece : held) space.give(piece.at, piece.size);
+		check(space.empty() && space.runs() == 1, "%s: everything given back joins into one free run", n);
+		uint64_t at = 1;
+		check(space.take(blockSize, 1, at) && at == 0 && !space.take(1, 1, at), "%s: a block can be taken whole, and then is full", n);
+	}
+
+	// Thousands of textures and meshes take a handful of allocations...
+	const unsigned before = gxvk_MemoryAllocations();
+	const int kCount = 5000;
+	uint8_t texels[8 * 8 * 4];
+	std::vector<unsigned> textures, meshes;
+	const float triangle[] = {-0.5f, -0.4f, 0.0f, 0.5f, -0.4f, 0.0f, 0.0f, 0.5f, 0.0f};
+	bool made = true;
+	for (int i = 0; i < kCount; i++) {
+		// Each its own colour, so one read back wrongly would show.
+		for (int t = 0; t < 64; t++) {
+			texels[t * 4 + 0] = (uint8_t)(i & 255);
+			texels[t * 4 + 1] = (uint8_t)(i >> 8);
+			texels[t * 4 + 2] = 77;
+			texels[t * 4 + 3] = 255;
+		}
+		textures.push_back(gxvk_HostTexture(0, 8, 8, texels, i & 1));
+		meshes.push_back(gxvk_HostMesh(0, triangle, sizeof(triangle), nullptr, 0));
+		made = made && textures.back() && meshes.back();
+	}
+	check(made, "%s: %d textures and %d meshes made", n, kCount, kCount);
+	const unsigned during = gxvk_MemoryAllocations();
+	check(during >= before && during - before <= 8, "%s: they took %u more allocations of device memory", n, during - before);
+
+	// ...and each still holds its own contents: one from the middle, shown.
+	const int probe = 2749;
+	const float black[4] = {0, 0, 0, 1};
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, black), "%s: BeginEye", n);
+	XrVkHost &vk = g_xrVk;
+	const float identity[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, none[4] = {0, 0, 0, 0}, whole[4] = {0, 0, 1, 1};
+	memcpy(vk.q.mvp, identity, sizeof(identity));
+	memcpy(vk.q.a, none, sizeof(none));
+	memcpy(vk.q.b, whole, sizeof(whole));
+	vk.q.i[0] = 6; // a panel: the texture as it is
+	vk.q.i[1] = -1;
+	vk.texture = textures[probe];
+	vk.blend = GXVK_HOST_BLEND_OFF;
+	vk.depth = false;
+	vk.drawQuad();
+	gxvk_HostEndEye();
+	const Frame shown = captureEye(g_hostEye, n);
+	expectPixelNear(shown, n, kHostEye / 2, kHostEye / 2, 0xFFu | (77u << 8) | ((uint32_t)(probe >> 8) << 16) | ((uint32_t)(probe & 255) << 24), 3);
+
+	// Given up, their memory goes back: at most one spare block of each kind stays.
+	for (int i = 0; i < kCount; i++) {
+		gxvk_HostDeleteTexture(textures[i]);
+		gxvk_HostDeleteMesh(meshes[i]);
+	}
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, black), "%s: BeginEye after the deletes", n);
+	gxvk_HostEndEye();
+	const unsigned after = gxvk_MemoryAllocations();
+	check(after <= before + 2, "%s: %u allocations before, %u with them, %u after they were deleted", n, before, during, after);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -1557,6 +1665,7 @@ int main(int argc, char **argv)
 	caseRenderTargets(dev);
 	caseShroud(dev);
 	caseHost(dev);
+	caseMemory();
 	caseXRSplit(dev);
 	caseXRStereo(dev);
 

@@ -57,7 +57,10 @@ static void updateDiagnostics(XrHello &x,const XrView *views,const XrControllerS
 		d.queryMetrics(x.session);
 		const auto &h=x.handInput;
 		XrDiagInfo info;
-		info.title=xrBuildVariantTitle(d.variant);info.build=XrGameBoot_BuildNumber();
+		// GeneralsX @feature Vulkan 04/12/2026 The title names the renderer in use:
+		// the Vulkan build can be started on OpenGL ES (debug.gxvk.backend=gles).
+		info.title=d.variant==XrBuildVariant::Vulkan && !g_xrVk.active ? "ZH XR VK-GL":xrBuildVariantTitle(d.variant);
+		info.build=XrGameBoot_BuildNumber();
 		xrStereoExtent(x.viewWidth,x.viewHeight,info.eyeWidth,info.eyeHeight,x.layout.resolutionTier);
 		info.quality=x.layout.resolutionTier==2 ? "ULTRA+":x.layout.resolutionTier==1 ? "HIGH":"BALANCED";
 		info.stereo=!x.stereoVisible ? "FLAT":x.performance.multiviewStereo ? "MULTIVIEW":x.performance.atlasStereo ? "ATLAS":"REFERENCE";

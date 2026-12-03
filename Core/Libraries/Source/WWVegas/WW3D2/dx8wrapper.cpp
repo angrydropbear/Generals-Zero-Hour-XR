@@ -396,7 +396,11 @@ void DX8Wrapper::Pillarbox_End()
 	// D3D already -- which is exactly why the same unmodified quad code has
 	// never shown this on DXVK.
 #if defined(__ANDROID__)
-	const bool flipForGLTextureStorage = !d3d8gles_ShouldUseVulkanBackend();
+	// GeneralsX @feature Vulkan 04/12/2026 The native Vulkan backend behind
+	// this layer stores render targets top row first too, so it needs no flip
+	// either (the other two "not DXVK" sites, render2d.cpp's screen bias and
+	// W3DSmudge.cpp, are about things that backend deliberately does as GLES does).
+	const bool flipForGLTextureStorage = !d3d8gles_ShouldUseVulkanBackend() && !d3d8gles_UseNativeVulkan();
 #else
 	const bool flipForGLTextureStorage = false;
 #endif

@@ -45,6 +45,7 @@
 #endif
 
 #include "gx_fixedfunction.h"
+#include "gx_vk_memory.h"
 #include "XRWorldElision.h"
 #include "XRStereoPolicy.h"
 #include "XRHandShadowShader.h" // GX_XR_HAND_SHADOW_CAPSULES
@@ -127,9 +128,18 @@ extern "C" int d3d8gles_SetDrawCategory(int category)
 #endif
 
 // An image the backend owns, with the layout it is currently in.
+// A piece of one of the backend's blocks of device memory
+// (GXVkPipeline::allocateMemory). block is 0 while nothing is held.
+struct GXVkMemory {
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0, size = 0;
+	uint8_t *mapped = nullptr; // where the piece starts, for memory the CPU can write
+	uint32_t block = 0;
+};
+
 struct GXVkImage {
 	VkImage image = VK_NULL_HANDLE;
-	VkDeviceMemory memory = VK_NULL_HANDLE;
+	GXVkMemory memory; // none for an image somebody else made (a runtime's swapchain image)
 	VkImageView view = VK_NULL_HANDLE;
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	VkImageAspectFlags aspect = 0;
@@ -154,7 +164,7 @@ struct GXVkTexture {
 // A host-visible buffer, mapped for its whole life.
 struct GXVkBuffer {
 	VkBuffer buffer = VK_NULL_HANDLE;
-	VkDeviceMemory memory = VK_NULL_HANDLE;
+	GXVkMemory memory;
 	uint8_t *mapped = nullptr;
 	VkDeviceSize size = 0;
 	unsigned usedSubmit = 0; // serial of the last submission that drew from it
@@ -437,6 +447,13 @@ public:
 	// if that image is not available now (the same rule the host will see).
 	bool readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
+	// How many allocations of device memory are held (for the rig).
+	unsigned memoryAllocations() const
+	{
+		unsigned count = 0;
+		for (const MemoryBlock &block : m_memoryBlocks) count += block.memory != VK_NULL_HANDLE;
+		return count;
+	}
 
 	// ---- The XR host (gxvk_host.h, vk_host.cpp) ----------------------------
 	bool createDeviceNow(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info);
@@ -488,6 +505,22 @@ private:
 	bool formatSupports(VkFormat format, VkFormatFeatureFlags features) const;
 	void destroyImage(GXVkImage &image);
 	bool findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wanted, uint32_t &index) const;
+	// Device memory comes from the driver in blocks, and images and buffers
+	// get pieces of them (gx_vk_memory.h says why). Images and buffers never
+	// share a block; anything large gets memory of its own.
+	struct MemoryBlock {
+		VkDeviceMemory memory = VK_NULL_HANDLE; // null: an unused slot
+		uint32_t type = 0;
+		bool mapped = false;    // buffers: the whole block stays mapped
+		bool dedicated = false; // made for one image or buffer
+		uint8_t *base = nullptr;
+		GXVkFreeSpace space;
+	};
+	static constexpr VkDeviceSize kImageBlock = 64ull << 20, kBufferBlock = 32ull << 20;
+	bool newMemoryBlock(VkDeviceSize size, uint32_t type, bool mapped, bool dedicated, uint32_t &index);
+	bool allocateMemory(const VkMemoryRequirements &need, VkMemoryPropertyFlags wanted, GXVkMemory &out, const char *what);
+	void releaseMemory(GXVkMemory &memory);
+	std::vector<MemoryBlock> m_memoryBlocks;
 	VkFormat pickDepthStencilFormat() const;
 
 	bool beginCommands();          // start recording this frame's command buffer if it is not open
@@ -962,6 +995,106 @@ bool GXVkPipeline::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wante
 	return false;
 }
 
+bool GXVkPipeline::newMemoryBlock(VkDeviceSize size, uint32_t type, bool mapped, bool dedicated, uint32_t &index)
+{
+	MemoryBlock block;
+	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	alloc.allocationSize = size;
+	alloc.memoryTypeIndex = type;
+	// Quiet on failure: the caller may have a smaller request to fall back on.
+	if (vkAllocateMemory(m_device, &alloc, nullptr, &block.memory) != VK_SUCCESS) return false;
+	if (mapped) {
+		void *base = nullptr;
+		if (!gxvkOk(vkMapMemory(m_device, block.memory, 0, VK_WHOLE_SIZE, 0, &base), "vkMapMemory(block)")) {
+			vkFreeMemory(m_device, block.memory, nullptr);
+			return false;
+		}
+		block.base = (uint8_t *)base;
+	}
+	block.type = type;
+	block.mapped = mapped;
+	block.dedicated = dedicated;
+	block.space = GXVkFreeSpace(size);
+	for (index = 0; index < m_memoryBlocks.size(); index++) {
+		if (m_memoryBlocks[index].memory == VK_NULL_HANDLE) break;
+	}
+	if (index == m_memoryBlocks.size()) m_memoryBlocks.emplace_back();
+	m_memoryBlocks[index] = std::move(block);
+	return true;
+}
+
+bool GXVkPipeline::allocateMemory(const VkMemoryRequirements &need, VkMemoryPropertyFlags wanted, GXVkMemory &out, const char *what)
+{
+	out = GXVkMemory{};
+	uint32_t type = 0;
+	if (!findMemoryType(need.memoryTypeBits, wanted, type)) {
+		gxvkLog("no memory type for %s (%llu bytes)", what, (unsigned long long)need.size);
+		return false;
+	}
+	const bool mapped = (wanted & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+	const VkDeviceSize blockSize = mapped ? kBufferBlock : kImageBlock;
+	uint32_t index = 0;
+	uint64_t offset = 0;
+	bool found = false;
+	if (need.size <= blockSize / 4) {
+		for (index = 0; index < m_memoryBlocks.size() && !found; index++) {
+			MemoryBlock &block = m_memoryBlocks[index];
+			found = block.memory != VK_NULL_HANDLE && !block.dedicated && block.type == type && block.mapped == mapped &&
+			        block.space.take(need.size, need.alignment, offset);
+			if (found) break;
+		}
+		if (!found && newMemoryBlock(blockSize, type, mapped, false, index)) {
+			found = m_memoryBlocks[index].space.take(need.size, need.alignment, offset);
+			uint32_t shared = 0, own = 0;
+			for (const MemoryBlock &block : m_memoryBlocks) {
+				if (block.memory != VK_NULL_HANDLE) (block.dedicated ? own : shared)++;
+			}
+			gxvkLog("memory: a new %u MB block for %s; %u blocks, and %u large allocations of their own",
+			        (unsigned)(blockSize >> 20), mapped ? "buffers" : "images", shared, own);
+		}
+	}
+	if (!found) {
+		// Too large to share a block (or the driver had no room for another
+		// block): memory of exactly this size.
+		if (!newMemoryBlock(need.size, type, mapped, true, index)) {
+			gxvkLog("out of device memory: %s of %llu bytes, with %u blocks held", what, (unsigned long long)need.size,
+			        (unsigned)m_memoryBlocks.size());
+			return false;
+		}
+		m_memoryBlocks[index].space.take(need.size, 1, offset);
+	}
+	const MemoryBlock &block = m_memoryBlocks[index];
+	out.memory = block.memory;
+	out.offset = offset;
+	out.size = need.size;
+	out.mapped = block.base ? block.base + offset : nullptr;
+	out.block = index + 1;
+	return true;
+}
+
+// The image or buffer that used it must be destroyed already.
+void GXVkPipeline::releaseMemory(GXVkMemory &memory)
+{
+	if (memory.block && memory.block <= m_memoryBlocks.size()) {
+		MemoryBlock &block = m_memoryBlocks[memory.block - 1];
+		block.space.give(memory.offset, memory.size);
+		if (block.space.empty()) {
+			// One empty block of a kind is kept for the next request; more go back to the driver.
+			bool spare = block.dedicated;
+			for (const MemoryBlock &other : m_memoryBlocks) {
+				if (&other != &block && other.memory != VK_NULL_HANDLE && !other.dedicated && other.type == block.type &&
+				    other.mapped == block.mapped && other.space.empty())
+					spare = true;
+			}
+			if (spare) {
+				vkFreeMemory(m_device, block.memory, nullptr); // also unmaps
+				block = MemoryBlock{};
+			}
+		}
+	}
+	memory = GXVkMemory{};
+}
+
 VkFormat GXVkPipeline::pickDepthStencilFormat() const
 {
 	// D24S8 is what the GLES backend uses; fall back to D32F+S8 where a
@@ -1002,14 +1135,8 @@ bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, 
 
 	VkMemoryRequirements need{};
 	vkGetImageMemoryRequirements(m_device, out.image, &need);
-	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-	alloc.allocationSize = need.size;
-	if (!findMemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc.memoryTypeIndex)) {
-		gxvkLog("no device-local memory type for a %ux%u image", width, height);
-		return false;
-	}
-	if (!gxvkOk(vkAllocateMemory(m_device, &alloc, nullptr, &out.memory), "vkAllocateMemory(image)")) return false;
-	if (!gxvkOk(vkBindImageMemory(m_device, out.image, out.memory, 0), "vkBindImageMemory")) return false;
+	if (!allocateMemory(need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out.memory, "an image")) return false;
+	if (!gxvkOk(vkBindImageMemory(m_device, out.image, out.memory.memory, out.memory.offset), "vkBindImageMemory")) return false;
 
 	VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 	view.image = out.image;
@@ -1024,7 +1151,7 @@ void GXVkPipeline::destroyImage(GXVkImage &image)
 {
 	if (image.view) vkDestroyImageView(m_device, image.view, nullptr);
 	if (image.image) vkDestroyImage(m_device, image.image, nullptr);
-	if (image.memory) vkFreeMemory(m_device, image.memory, nullptr);
+	releaseMemory(image.memory);
 	image = GXVkImage{};
 }
 
@@ -1848,6 +1975,16 @@ void GXVkPipeline::present()
 		const unsigned frames = m_frame - m_statsFrame;
 		gxvkLog("frame %u: %u draws a frame, %u shader programs, %u pipelines, %u calls into parts not written yet", m_frame,
 		        (m_draws - m_statsDraws) / (frames ? frames : 1), programCount(), pipelineCount(), m_notYetCalls);
+		uint64_t held = 0, used = 0;
+		uint32_t blocks = 0;
+		for (const MemoryBlock &block : m_memoryBlocks) {
+			if (block.memory == VK_NULL_HANDLE) continue;
+			blocks++;
+			held += block.space.size();
+			used += block.space.size() - block.space.freeBytes();
+		}
+		gxvkLog("frame %u: %u MB of device memory in %u allocations, %u MB of it in use", m_frame, (unsigned)(held >> 20), blocks,
+		        (unsigned)(used >> 20));
 		m_statsFrame = m_frame;
 		m_statsDraws = m_draws;
 	}
@@ -1874,20 +2011,14 @@ bool GXVkPipeline::createBuffer(GXVkBuffer &out, VkDeviceSize size, VkBufferUsag
 	if (!gxvkOk(vkCreateBuffer(m_device, &info, nullptr, &out.buffer), "vkCreateBuffer")) return false;
 	VkMemoryRequirements need{};
 	vkGetBufferMemoryRequirements(m_device, out.buffer, &need);
-	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-	alloc.allocationSize = need.size;
-	void *mapped = nullptr;
 	const bool ok =
-		findMemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		               alloc.memoryTypeIndex) &&
-		gxvkOk(vkAllocateMemory(m_device, &alloc, nullptr, &out.memory), "vkAllocateMemory(buffer)") &&
-		gxvkOk(vkBindBufferMemory(m_device, out.buffer, out.memory, 0), "vkBindBufferMemory") &&
-		gxvkOk(vkMapMemory(m_device, out.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory(buffer)");
+		allocateMemory(need, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out.memory, "a buffer") &&
+		gxvkOk(vkBindBufferMemory(m_device, out.buffer, out.memory.memory, out.memory.offset), "vkBindBufferMemory");
 	if (!ok) {
 		destroyBuffer(out);
 		return false;
 	}
-	out.mapped = (uint8_t *)mapped;
+	out.mapped = out.memory.mapped; // its block is mapped for as long as it exists
 	out.size = size;
 	return true;
 }
@@ -1895,7 +2026,7 @@ bool GXVkPipeline::createBuffer(GXVkBuffer &out, VkDeviceSize size, VkBufferUsag
 void GXVkPipeline::destroyBuffer(GXVkBuffer &buffer)
 {
 	if (buffer.buffer) vkDestroyBuffer(m_device, buffer.buffer, nullptr);
-	if (buffer.memory) vkFreeMemory(m_device, buffer.memory, nullptr); // also unmaps
+	releaseMemory(buffer.memory);
 	buffer = GXVkBuffer{};
 }
 
@@ -3071,3 +3202,4 @@ extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityByt
 }
 extern "C" int gxvk_ValidationErrors() { return g_gxvkValidationErrors; }
 extern "C" unsigned gxvk_NotYetCalls() { return GXVkPipeline::get()->notYetCalls(); }
+extern "C" unsigned gxvk_MemoryAllocations() { return GXVkPipeline::get()->memoryAllocations(); }
