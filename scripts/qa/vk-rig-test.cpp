@@ -402,6 +402,87 @@ static void caseLitDepth(IDirect3DDevice8 *dev)
 	expectPixel(frame, "lit-depth", 200, 135, 0x000000FF);
 }
 
+// Linear fog, the stencil buffer, and a draw with colour writes off.
+static void caseFogStencil(IDirect3DDevice8 *dev)
+{
+	IDirect3DVertexBuffer8 *vb = nullptr;
+	check(SUCCEEDED(dev->CreateVertexBuffer(4 * sizeof(LitVertex), D3DUSAGE_WRITEONLY, kLitFVF, D3DPOOL_MANAGED, &vb)) && vb,
+	      "fog-stencil: CreateVertexBuffer");
+	if (!vb) return;
+	// A unit quad as a strip (x -1..0, y 0..1), the same one caseLitDepth indexes.
+	const LitVertex strip[4] = {{-1, 1, 0, 0, 0, -1}, {0, 1, 0, 0, 0, -1}, {-1, 0, 0, 0, 0, -1}, {0, 0, 0, 0, 0, -1}};
+	BYTE *bytes = nullptr;
+	vb->Lock(0, 0, &bytes, 0);
+	memcpy(bytes, strip, sizeof(strip));
+	vb->Unlock();
+
+	beginFrame(dev, 0xFF000000);
+	// The engine's cameras look down -Z in view space, and fog distance is
+	// measured that way: here z = -10..0 is in view.
+	D3DMATRIX view = identity(), proj = identity(), world = identity();
+	proj._11 = 2.0f / 4.0f;
+	proj._22 = 2.0f / 4.0f;
+	proj._33 = -1.0f / 10.0f;
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE); // no vertex colour either: white
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kLitFVF);
+	dev->SetStreamSource(0, vb, sizeof(LitVertex));
+
+	// White quad half way into red fog (start 0, end 10, distance 5).
+	const float fogStart = 0.0f, fogEnd = 10.0f;
+	DWORD startBits, endBits;
+	memcpy(&startBits, &fogStart, 4);
+	memcpy(&endBits, &fogEnd, 4);
+	dev->SetRenderState(D3DRS_FOGENABLE, TRUE);
+	dev->SetRenderState(D3DRS_FOGCOLOR, 0xFFFF0000);
+	dev->SetRenderState(D3DRS_FOGSTART, startBits);
+	dev->SetRenderState(D3DRS_FOGEND, endBits);
+	world._41 = -0.5f; // x -1.5..-0.5: columns 80..240, rows 90..180
+	world._43 = -5.0f;
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+	dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+
+	// Mark a quad in the stencil buffer without touching colour or depth...
+	dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+	dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+	dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+	dev->SetRenderState(D3DRS_STENCILREF, 0x80808001); // only the low 8 bits count
+	dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+	dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+	dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+	world._41 = 1.5f; // x 0.5..1.5: columns 400..560
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+	// ...then draw a bigger quad only where the mark is.
+	dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+	dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+	dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+	D3DMATRIX big = identity();
+	big._11 = big._22 = 4.0f; // x -2..2 after the shift below: the whole width
+	big._41 = 2.0f;
+	big._42 = -2.0f;
+	big._43 = -5.0f;
+	dev->SetTransform(D3DTS_WORLD, &big);
+	dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+
+	dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetStreamSource(0, nullptr, 0);
+	const Frame frame = endFrame(dev, "fog-stencil");
+	vb->Release();
+
+	expectPixelNear(frame, "fog-stencil", 160, 135, 0xFF8080FF, 1); // white, half fogged towards red
+	expectPixel(frame, "fog-stencil", 480, 135, 0xFFFFFFFF);        // inside the stencil mark
+	expectPixel(frame, "fog-stencil", 480, 60, 0x000000FF);         // covered by the big quad, not marked
+	expectPixel(frame, "fog-stencil", 320, 135, 0x000000FF);
+}
+
 struct TexturedVertex {
 	float x, y, z, rhw;
 	D3DCOLOR color;
@@ -596,6 +677,7 @@ int main(int argc, char **argv)
 	caseClear(dev);
 	caseScreenSpace(dev);
 	caseLitDepth(dev);
+	caseFogStencil(dev);
 	caseTextures(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
