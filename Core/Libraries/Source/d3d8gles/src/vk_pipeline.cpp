@@ -95,7 +95,13 @@ struct GXVkImage {
 // The image behind a Direct3D texture.
 struct GXVkTexture {
 	GXVkImage image;
-	unsigned usedSubmit = 0; // serial of the last submission that sampled it
+	unsigned usedSubmit = 0; // serial of the last submission that sampled it or drew into it
+	// Made to be drawn into as well as sampled. Outside a pass on it, its image
+	// is always in SHADER_READ_ONLY layout.
+	bool renderTarget = false;
+	// The view a pass attaches, when image.view cannot be it (a view that
+	// rearranges channels may not be an attachment). Null: use image.view.
+	VkImageView targetView = VK_NULL_HANDLE;
 };
 
 // A host-visible buffer, mapped for its whole life.
@@ -248,13 +254,20 @@ public:
 	                   unsigned primCount, const void *indexData, unsigned indexFormat,
 	                   const void *vertexData, unsigned stride) override;
 	void present() override;
-	void setRenderTarget(WebGLDevice *, WebGLTexture *tex) override { if (tex) notYet("setRenderTarget(texture)"); }
-	void readbackRenderTarget(WebGLTexture *) override { notYet("readbackRenderTarget"); }
+	void setRenderTarget(WebGLDevice *dev, WebGLTexture *tex) override;
+	void readbackRenderTarget(WebGLTexture *tex) override;
 	void debugSampleRenderTarget(WebGLTexture *, const char *) override {}
 	void releaseTexture(GLTextureState &state) override
 	{
 		// As with buffers: recorded commands may still sample it.
-		if (state.backend) m_retiredTextures.push_back((GXVkTexture *)state.backend);
+		GXVkTexture *texture = (GXVkTexture *)state.backend;
+		if (texture && texture == m_target) {
+			// Released while still the render target: later draws go to the backbuffer.
+			endPass();
+			m_target = nullptr;
+			m_bound.dynamicValid = false;
+		}
+		if (texture) m_retiredTextures.push_back(texture);
 		state.backend = nullptr;
 		state.name = state.fbo = 0;
 	}
@@ -312,8 +325,14 @@ private:
 	// Textures.
 	bool beginUpload(); // start recording the upload command buffer if it is not open
 	uint8_t *stagingAlloc(VkDeviceSize bytes, VkBuffer *buffer, VkDeviceSize *offset);
-	GXVkTexture *ensureTexture(WebGLTexture *texture);
+	GXVkTexture *ensureTexture(WebGLTexture *texture, bool asTarget = false);
 	bool uploadTexture(WebGLTexture *texture, GXVkTexture *target);
+	void destroyTexture(GXVkTexture &texture);
+	// Render targets.
+	GXVkImage &targetColor() { return m_target ? m_target->image : m_backColor; }
+	GXVkImage *targetDepth();
+	// Copies level 0 of a colour image out as it is stored, top row first.
+	bool readImage(GXVkImage &image, std::vector<uint8_t> &bytes);
 	VkSampler getSampler(WebGLDevice *dev, unsigned stage, bool hasMips);
 	bool formatSupports(VkFormat format, VkFormatFeatureFlags features) const;
 	void destroyImage(GXVkImage &image);
@@ -423,6 +442,12 @@ private:
 
 	GXVkImage m_backColor;
 	GXVkImage m_backDepth;
+
+	// The texture draws go to; null for the backbuffer.
+	GXVkTexture *m_target = nullptr;
+	// Depth-stencil for texture targets, one per size, shared by every texture
+	// of that size (the GLES backend shares one renderbuffer the same way).
+	std::unordered_map<uint64_t, GXVkImage> m_targetDepths;
 };
 
 // ---------------------------------------------------------------------------
@@ -789,7 +814,7 @@ bool GXVkPipeline::submitAndWait()
 	}
 	m_retired.clear();
 	for (GXVkTexture *texture : m_retiredTextures) {
-		destroyImage(texture->image);
+		destroyTexture(*texture);
 		delete texture;
 	}
 	m_retiredTextures.clear();
@@ -843,20 +868,23 @@ void GXVkPipeline::transition(GXVkImage &image, VkImageLayout to)
 void GXVkPipeline::beginPass()
 {
 	if (m_inPass || !beginCommands()) return;
-	transition(m_backColor, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	transition(m_backDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	GXVkImage &colorImage = targetColor();
+	GXVkImage *depthImage = targetDepth();
+	if (!depthImage) return;
+	transition(colorImage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	transition(*depthImage, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-	color.imageView = m_backColor.view;
+	color.imageView = m_target && m_target->targetView ? m_target->targetView : colorImage.view;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	VkRenderingAttachmentInfo depth = color;
-	depth.imageView = m_backDepth.view;
+	depth.imageView = depthImage->view;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
 	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-	info.renderArea = {{0, 0}, {m_backColor.width, m_backColor.height}};
+	info.renderArea = {{0, 0}, {colorImage.width, colorImage.height}};
 	info.layerCount = 1;
 	info.colorAttachmentCount = 1;
 	info.pColorAttachments = &color;
@@ -864,6 +892,7 @@ void GXVkPipeline::beginPass()
 	info.pStencilAttachment = &depth;
 	vkCmdBeginRendering(m_cmd, &info);
 	m_inPass = true;
+	if (m_target) m_target->usedSubmit = m_submitSerial;
 }
 
 void GXVkPipeline::endPass()
@@ -871,6 +900,95 @@ void GXVkPipeline::endPass()
 	if (!m_inPass) return;
 	vkCmdEndRendering(m_cmd);
 	m_inPass = false;
+	// A texture target is sampled between its passes; the backbuffer is not.
+	if (m_target) transition(m_target->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+// ---------------------------------------------------------------------------
+// Render targets
+// ---------------------------------------------------------------------------
+
+GXVkImage *GXVkPipeline::targetDepth()
+{
+	if (!m_target) return &m_backDepth;
+	const uint32_t width = m_target->image.width, height = m_target->image.height;
+	const uint64_t key = ((uint64_t)width << 32) | height;
+	const auto found = m_targetDepths.find(key);
+	if (found != m_targetDepths.end()) return found->second.image ? &found->second : nullptr;
+	GXVkImage &image = m_targetDepths[key];
+	if (!createImage(image, width, height, m_backDepth.format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	                 VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+		destroyImage(image); // stays in the map empty: logged once, not retried every draw
+		return nullptr;
+	}
+	return &image;
+}
+
+// Direct3D draws into level 0 of a texture. The image is created (or
+// recreated) with its CPU bytes as the starting contents, as the GLES backend
+// uploads a texture before attaching it. From then on what is drawn is the
+// truth: m_gl.fbo tells the Direct3D layer the CPU bytes are behind.
+void GXVkPipeline::setRenderTarget(WebGLDevice *, WebGLTexture *texture)
+{
+	if (!m_ready) return;
+	endPass(); // on the old target, which goes back to being sampled
+	m_bound.dynamicValid = false; // the scissor follows the target's size
+
+	GXVkTexture *target = nullptr;
+	if (texture && !texture->m_levels.empty()) {
+		// Every render target the engine makes is A8R8G8B8 or X8R8G8B8.
+		if (texture->m_format != D3DFMT_A8R8G8B8 && texture->m_format != D3DFMT_X8R8G8B8) {
+			static bool s_warned = false;
+			if (!s_warned) gxvkLog("render target format %d is not supported: drawing to the backbuffer", (int)texture->m_format);
+			s_warned = true;
+		} else {
+			target = ensureTexture(texture, true);
+			if (target) texture->m_gl.fbo = 1;
+		}
+	}
+	m_target = target;
+}
+
+void GXVkPipeline::readbackRenderTarget(WebGLTexture *texture)
+{
+	if (!m_ready || !texture || texture->m_levels.empty()) return;
+	GXVkTexture *target = (GXVkTexture *)texture->m_gl.backend;
+	if (!target || !target->renderTarget || !target->image.image) return;
+	WebGLSurface *surface = texture->m_levels[0];
+	const uint32_t width = target->image.width, height = target->image.height;
+	if (surface->m_width != width || surface->m_height != height) return;
+	if (surface->m_bits.size() < (size_t)height * surface->m_pitch || (size_t)surface->m_pitch < (size_t)width * 4) return;
+
+	// B8G8R8A8 is Direct3D's A8R8G8B8 byte for byte, and rows are already in
+	// Direct3D's order.
+	std::vector<uint8_t> bytes;
+	if (!readImage(target->image, bytes)) return;
+	for (uint32_t y = 0; y < height; y++) {
+		memcpy(surface->m_bits.data() + (size_t)y * surface->m_pitch, bytes.data() + (size_t)y * width * 4, (size_t)width * 4);
+	}
+}
+
+// Blocks until the GPU has finished everything recorded so far.
+bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes)
+{
+	const VkDeviceSize size = (VkDeviceSize)image.width * image.height * 4;
+	GXVkBuffer buffer;
+	if (!createBuffer(buffer, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
+	endPass();
+	bool ok = beginCommands();
+	if (ok) {
+		const VkImageLayout before = image.layout;
+		transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		VkBufferImageCopy region{};
+		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		region.imageExtent = {image.width, image.height, 1};
+		vkCmdCopyImageToBuffer(m_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &region);
+		if (before != VK_IMAGE_LAYOUT_UNDEFINED) transition(image, before);
+		ok = submitAndWait();
+	}
+	if (ok) bytes.assign(buffer.mapped, buffer.mapped + size);
+	destroyBuffer(buffer);
+	return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -884,8 +1002,9 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 	// Direct3D clears the viewport region only. Same origin as Vulkan: no flip.
 	const D3DVIEWPORT8 &vp = dev->getViewport();
 	const int64_t x0 = vp.X, y0 = vp.Y;
-	const int64_t x1 = x0 + vp.Width < m_backColor.width ? x0 + vp.Width : m_backColor.width;
-	const int64_t y1 = y0 + vp.Height < m_backColor.height ? y0 + vp.Height : m_backColor.height;
+	const int64_t targetWidth = targetColor().width, targetHeight = targetColor().height;
+	const int64_t x1 = x0 + vp.Width < targetWidth ? x0 + vp.Width : targetWidth;
+	const int64_t y1 = y0 + vp.Height < targetHeight ? y0 + vp.Height : targetHeight;
 	if (x1 <= x0 || y1 <= y0) return;
 
 	VkClearAttachment attachments[2]{};
@@ -900,7 +1019,7 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 		// The backbuffer is always cleared opaque, whatever alpha the caller
 		// passed: callers reuse unrelated values there (see the long note in
 		// WebGLPipeline::clear). Texture render targets keep the real alpha.
-		color.clearValue.color.float32[3] = 1.0f;
+		color.clearValue.color.float32[3] = m_target ? (float)(argb >> 24) / 255.0f : 1.0f;
 	}
 	if (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) {
 		VkClearAttachment &depth = attachments[count++];
@@ -1140,8 +1259,13 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	if (blend && !dst) dst = D3DBLEND_ZERO;
 	const uint32_t mask = dev->getRenderState(D3DRS_COLORWRITEENABLE) & 0xF;
 	const unsigned topologyClass = gxvkTopologyClass(primType);
-	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)mask << 16) |
-	                     ((uint64_t)(blend ? 1 : 0) << 15) | ((uint64_t)(src & 0x1F) << 8) | (uint64_t)(dst & 0x1F);
+	// A pipeline is built for one attachment format: the backbuffer's (0) or
+	// a texture target's (1; they are all B8G8R8A8).
+	const VkFormat colorFormat = targetColor().format;
+	const unsigned formatSlot = colorFormat == m_backColor.format ? 0 : 1;
+	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)formatSlot << 20) |
+	                     ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) | ((uint64_t)(src & 0x1F) << 8) |
+	                     (uint64_t)(dst & 0x1F);
 	const auto found = m_pipelines.find(key);
 	if (found != m_pipelines.end()) return found->second;
 
@@ -1198,7 +1322,7 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
 	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachmentFormats = &m_backColor.format;
+	rendering.pColorAttachmentFormats = &colorFormat;
 	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_backDepth.format;
 
 	VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -1358,7 +1482,10 @@ bool GXVkPipeline::uploadTexture(WebGLTexture *texture, GXVkTexture *target)
 
 	GXVkTextureFormat f = gxvkTextureFormat(texture->m_format);
 	const bool compressed = f.blockBytes != 0;
-	bool generate = !compressed && texture->m_levels.size() > 1;
+	// A render target is level 0 alone: nothing would keep the other levels
+	// in step with what is drawn. (setRenderTarget only lets B8G8R8A8 through.)
+	const bool asTarget = target->renderTarget;
+	bool generate = !compressed && texture->m_levels.size() > 1 && !asTarget;
 	bool expand = false;
 	auto levelBytes = [&](uint32_t w, uint32_t h) -> size_t {
 		if (compressed) return (size_t)((w + 3) / 4) * ((h + 3) / 4) * f.blockBytes;
@@ -1400,15 +1527,26 @@ bool GXVkPipeline::uploadTexture(WebGLTexture *texture, GXVkTexture *target)
 
 	GXVkImage &image = target->image;
 	if (image.image && (image.format != format || image.width != width || image.height != height || image.levels != levels)) {
-		destroyImage(image);
+		destroyTexture(*target);
 	}
 	if (!image.image) {
 		const VkComponentMapping identity{};
-		if (!createImage(image, width, height, format,
-		                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-		                 (generate ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
-		                 VK_IMAGE_ASPECT_COLOR_BIT, levels, rgba8 ? &identity : &f.swizzle)) {
-			destroyImage(image);
+		const VkComponentMapping &swizzle = rgba8 ? identity : f.swizzle;
+		VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		if (generate) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		if (asTarget) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // drawn into, read back
+		bool ok = createImage(image, width, height, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, levels, &swizzle);
+		if (ok && asTarget && memcmp(&swizzle, &identity, sizeof(identity)) != 0) {
+			// X8R8G8B8 is sampled with alpha forced to one; the pass needs a plain view.
+			VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+			view.image = image.image;
+			view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			view.format = format;
+			view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+			ok = gxvkOk(vkCreateImageView(m_device, &view, nullptr, &target->targetView), "vkCreateImageView(target)");
+		}
+		if (!ok) {
+			destroyTexture(*target);
 			return false;
 		}
 	}
@@ -1485,20 +1623,37 @@ bool GXVkPipeline::uploadTexture(WebGLTexture *texture, GXVkTexture *target)
 }
 
 // The image behind a Direct3D texture, up to date with its CPU bytes.
-GXVkTexture *GXVkPipeline::ensureTexture(WebGLTexture *texture)
+void GXVkPipeline::destroyTexture(GXVkTexture &texture)
+{
+	if (texture.targetView) vkDestroyImageView(m_device, texture.targetView, nullptr);
+	texture.targetView = VK_NULL_HANDLE;
+	destroyImage(texture.image);
+}
+
+// asTarget: the image must be one a pass can draw into (setRenderTarget).
+GXVkTexture *GXVkPipeline::ensureTexture(WebGLTexture *texture, bool asTarget)
 {
 	GLTextureState &state = texture->m_gl;
 	GXVkTexture *target = (GXVkTexture *)state.backend;
-	if (target && state.dirty && target->usedSubmit == m_submitSerial) {
-		// Draws already recorded sample the old contents, and uploads run
-		// ahead of every draw: leave those draws their image, take a new one.
+	bool wasTarget = false, wasCurrent = false;
+	// Two reasons to leave the old image to the draws already recorded and
+	// take a new one:
+	//  - its CPU bytes changed after this submission used it (uploads run
+	//    ahead of every draw, so they cannot go into the same image);
+	//  - it was made for sampling only and is now to be drawn into.
+	if (target && ((state.dirty && target->usedSubmit == m_submitSerial) || (asTarget && !target->renderTarget))) {
+		wasTarget = target->renderTarget;
+		wasCurrent = target == m_target;
+		if (wasCurrent) endPass();
 		m_retiredTextures.push_back(target);
 		target = nullptr;
 	}
 	if (!target) {
 		target = new GXVkTexture();
+		target->renderTarget = asTarget || wasTarget;
 		state.backend = target;
 		state.dirty = true;
+		if (wasCurrent) m_target = target; // the new bytes replace what was drawn
 	}
 	if (state.dirty) {
 		uploadTexture(texture, target); // logs if it fails; not retried every draw
@@ -1586,7 +1741,7 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType)
 	// as Direct3D has it. The image comes out top row first on every target.
 	const VkViewport viewport{(float)vp.X, (float)(vp.Y + vp.Height), (float)vp.Width, -(float)vp.Height, vp.MinZ, vp.MaxZ};
 	vkCmdSetViewport(m_cmd, 0, 1, &viewport);
-	const VkRect2D scissor{{0, 0}, {m_backColor.width, m_backColor.height}}; // Direct3D 8 has no scissor
+	const VkRect2D scissor{{0, 0}, {targetColor().width, targetColor().height}}; // Direct3D 8 has no scissor
 	vkCmdSetScissor(m_cmd, 0, 1, &scissor);
 
 	vkCmdSetCullMode(m_cmd, s.cullMode == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT :
@@ -1735,6 +1890,14 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		textures[s] = ensureTexture(texture);
 		samplers[s] = textures[s] ? getSampler(dev, s, texture->m_levels.size() > 1) : VK_NULL_HANDLE;
 		if (!samplers[s]) return; // already logged where it failed
+		if (textures[s] == m_target) {
+			// Reading the image being drawn into has no defined result on any
+			// backend, and here it is an error: the draw is dropped.
+			static bool s_warned = false;
+			if (!s_warned) gxvkLog("draw samples its own render target: skipped");
+			s_warned = true;
+			return;
+		}
 	}
 	GXVkProgram *program = getProgram(desc);
 	if (!program->vs) return;
@@ -1863,51 +2026,9 @@ void GXVkPipeline::drawIndexedUP(WebGLDevice *dev, unsigned primType, unsigned m
 bool GXVkPipeline::readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &height)
 {
 	if (!m_ready) return false;
-	if (!submitAndWait()) return false; // anything still recorded must land first
 	width = (int)m_backColor.width;
 	height = (int)m_backColor.height;
-	const VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
-
-	VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-	info.size = bytes;
-	info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	VkBuffer buffer = VK_NULL_HANDLE;
-	VkDeviceMemory memory = VK_NULL_HANDLE;
-	if (!gxvkOk(vkCreateBuffer(m_device, &info, nullptr, &buffer), "vkCreateBuffer(readback)")) return false;
-	VkMemoryRequirements need{};
-	vkGetBufferMemoryRequirements(m_device, buffer, &need);
-	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-	alloc.allocationSize = need.size;
-	bool ok = findMemoryType(need.memoryTypeBits,
-	                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, alloc.memoryTypeIndex) &&
-	          gxvkOk(vkAllocateMemory(m_device, &alloc, nullptr, &memory), "vkAllocateMemory(readback)") &&
-	          gxvkOk(vkBindBufferMemory(m_device, buffer, memory, 0), "vkBindBufferMemory(readback)");
-
-	if (ok && beginCommands()) {
-		const VkImageLayout before = m_backColor.layout;
-		transition(m_backColor, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		VkBufferImageCopy region{};
-		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		region.imageExtent = {m_backColor.width, m_backColor.height, 1};
-		vkCmdCopyImageToBuffer(m_cmd, m_backColor.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
-		if (before != VK_IMAGE_LAYOUT_UNDEFINED) transition(m_backColor, before);
-		ok = submitAndWait();
-	} else {
-		ok = false;
-	}
-
-	void *mapped = nullptr;
-	if (ok && gxvkOk(vkMapMemory(m_device, memory, 0, bytes, 0, &mapped), "vkMapMemory(readback)")) {
-		rgba.resize((size_t)bytes);
-		memcpy(rgba.data(), mapped, (size_t)bytes);
-		vkUnmapMemory(m_device, memory);
-	} else {
-		ok = false;
-	}
-	if (buffer) vkDestroyBuffer(m_device, buffer, nullptr);
-	if (memory) vkFreeMemory(m_device, memory, nullptr);
-	return ok;
+	return readImage(m_backColor, rgba); // the backbuffer is R8G8B8A8: already the bytes wanted
 }
 
 // C entry points for the test rig (scripts/qa/vk-rig-test.cpp).

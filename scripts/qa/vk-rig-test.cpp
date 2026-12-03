@@ -650,6 +650,149 @@ static void caseTextures(IDirect3DDevice8 *dev)
 	expectPixel(frame, n, 340, 220, 0x00FF00FF);         // drawn after
 }
 
+// One pixel of a 32-bit surface as Direct3D's own 0xAARRGGBB value.
+static void expectSurfacePixel(const D3DLOCKED_RECT &locked, const char *name, int x, int y, uint32_t argb)
+{
+	uint32_t got = 0;
+	memcpy(&got, (const uint8_t *)locked.pBits + (size_t)y * locked.Pitch + (size_t)x * 4, 4);
+	check(got == argb, "%s: surface pixel (%d,%d) is %08X, expected %08X", name, x, y, got, argb);
+}
+
+// Drawing into a texture: which way up it comes out, its own depth buffer,
+// the clear keeping the alpha it was given, contents kept between two visits
+// in one frame, an X8R8G8B8 target, and the copy back to CPU bytes that
+// CopyRects relies on (how the game moves projected shadows into a texture).
+static void caseRenderTargets(IDirect3DDevice8 *dev)
+{
+	const char *n = "render-target";
+	IDirect3DTexture8 *target = nullptr, *targetX = nullptr;
+	dev->CreateTexture(64, 64, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &target);
+	dev->CreateTexture(64, 64, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &targetX);
+	IDirect3DSurface8 *back = nullptr, *depth = nullptr, *surface = nullptr, *surfaceX = nullptr;
+	dev->GetRenderTarget(&back);
+	dev->GetDepthStencilSurface(&depth);
+	if (target) target->GetSurfaceLevel(0, &surface);
+	if (targetX) targetX->GetSurfaceLevel(0, &surfaceX);
+	check(target && targetX && back && surface && surfaceX, "%s: textures and surfaces", n);
+	if (!(target && targetX && back && surface && surfaceX)) return;
+
+	auto quad = [&](float x0, float y0, float x1, float y1, float z, D3DCOLOR color) {
+		const ScreenVertex v[4] = {{x0, y0, z, 1, color}, {x1, y0, z, 1, color}, {x0, y1, z, 1, color}, {x1, y1, z, 1, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ScreenVertex));
+	};
+	auto untextured = [&]() {
+		dev->SetTexture(0, nullptr);
+		dev->SetVertexShader(kScreenFVF);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	};
+	auto textured = [&](IDirect3DTexture8 *texture) {
+		dev->SetTexture(0, texture);
+		dev->SetVertexShader(kTexturedFVF);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	};
+
+	beginFrame(dev, 0xFF101010);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+
+	// First visit: clear with a real alpha, then red in the top left, green
+	// behind it (hidden where they overlap), blue in the top right.
+	dev->SetRenderTarget(surface, depth);
+	setViewport(dev, 0, 0, 64, 64);
+	dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x40204060, 1.0f, 0);
+	untextured();
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	quad(0, 0, 32, 32, 0.3f, 0xFFFF0000);
+	quad(16, 16, 48, 48, 0.6f, 0xFF00FF00);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	quad(48, 0, 64, 16, 0.5f, 0xFF0000FF);
+
+	// On the backbuffer at twice the size.
+	dev->SetRenderTarget(back, depth);
+	setViewport(dev, 0, 0, kWidth, kHeight);
+	textured(target);
+	texturedQuad(dev, 20, 20, 148, 148);
+
+	// Second visit in the same frame: what was drawn is still there.
+	dev->SetRenderTarget(surface, depth);
+	setViewport(dev, 0, 0, 64, 64);
+	untextured();
+	quad(0, 48, 16, 64, 0.5f, 0xFFFFFFFF);
+	dev->SetRenderTarget(back, depth);
+	setViewport(dev, 0, 0, kWidth, kHeight);
+	textured(target);
+	texturedQuad(dev, 180, 20, 308, 148);
+
+	// X8R8G8B8 target cleared with alpha 0: sampled, its alpha reads as 1.
+	dev->SetRenderTarget(surfaceX, depth);
+	setViewport(dev, 0, 0, 64, 64);
+	dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00FF8000, 1.0f, 0);
+	dev->SetRenderTarget(back, depth);
+	setViewport(dev, 0, 0, kWidth, kHeight);
+	textured(targetX);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	texturedQuad(dev, 340, 20, 468, 148);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	const Frame frame = endFrame(dev, n);
+
+	expectPixel(frame, n, 36, 36, 0xFF0000FF);   // target (8,8): red, at the top left
+	expectPixel(frame, n, 60, 60, 0xFF0000FF);   // target (20,20): red is in front of green
+	expectPixel(frame, n, 100, 100, 0x00FF00FF); // target (40,40): green
+	expectPixel(frame, n, 132, 36, 0x0000FFFF);  // target (56,8): blue, at the top right
+	expectPixel(frame, n, 140, 140, 0x20406040); // target (60,60): the clear colour with its alpha
+	expectPixel(frame, n, 36, 132, 0x20406040);  // target (8,56): not yet white when this was drawn
+	expectPixel(frame, n, 196, 132, 0xFFFFFFFF); // second copy: white from the second visit
+	expectPixel(frame, n, 196, 36, 0xFF0000FF);  // and the first visit's red still there
+	expectPixel(frame, n, 400, 80, 0xFF8000FF);  // X8R8G8B8: opaque although cleared with alpha 0
+
+	// The copy back to CPU bytes, in Direct3D's layout and row order.
+	IDirect3DSurface8 *copy = nullptr;
+	dev->CreateImageSurface(64, 64, D3DFMT_A8R8G8B8, &copy);
+	D3DLOCKED_RECT locked{};
+	const bool copied = copy && SUCCEEDED(dev->CopyRects(surface, nullptr, 0, copy, nullptr)) &&
+	                    SUCCEEDED(copy->LockRect(&locked, nullptr, 0)) && locked.pBits;
+	check(copied, "%s: CopyRects from the render target", n);
+	if (copied) {
+		expectSurfacePixel(locked, n, 8, 8, 0xFFFF0000);
+		expectSurfacePixel(locked, n, 40, 40, 0xFF00FF00);
+		expectSurfacePixel(locked, n, 56, 8, 0xFF0000FF);
+		expectSurfacePixel(locked, n, 8, 56, 0xFFFFFFFF);
+		expectSurfacePixel(locked, n, 60, 60, 0x40204060);
+		copy->UnlockRect();
+	}
+
+	// A frame after the textures are gone still draws to the backbuffer.
+	IUnknown *all[] = {copy, surface, surfaceX, target, targetX, back, depth};
+	for (IUnknown *object : all) {
+		if (object) object->Release();
+	}
+	beginFrame(dev, 0xFF303030);
+	const Frame after = endFrame(dev, "render-target-after");
+	expectPixel(after, "render-target-after", 100, 100, 0x303030FF);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -679,6 +822,7 @@ int main(int argc, char **argv)
 	caseLitDepth(dev);
 	caseFogStencil(dev);
 	caseTextures(dev);
+	caseRenderTargets(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());
