@@ -296,6 +296,7 @@ static GLuint compileShader(GLenum type, const char *src)
 // forwards runtime text events into the original Generals entry gadgets.
 #include "XrMetaKeyboard.h"
 #include "XrHandRender.h"
+#include "XrDiagHud.h"
 
 // ---------------------------------------------------------------------------
 // Phase 1.0 game panel: a tilted quad sampling the game frame texture.
@@ -474,6 +475,8 @@ struct XrHello {
 	XrHandInputState handInput;
 	// Quest passthrough video trails display time by roughly this much.
 	XrDuration handVideoLag=40000000;
+	// GeneralsX @feature Hands 03/12/2026 On-screen touch and performance readout.
+	XrDiagHud diag;
 	bool pointerVisible = false, pointerPressed = false;
 	float pointerU = 0.5f, pointerV = 0.5f;
 	bool keyHeld[5] = {};
@@ -639,6 +642,13 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	if(wantHandSource)allExts.push_back(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
 #endif
 	XR_LOG("H1 hand extensions: tracking=%d aim=%d dataSource=%d",int(wantHands),int(wantHandAim),int(wantHandSource));
+	// GeneralsX @feature Hands 03/12/2026 The headset's own frame-time and load
+	// counters feed the diagnostics readout; optional like everything above.
+	bool wantMetrics=false;
+#ifdef XR_META_performance_metrics
+	wantMetrics=hasExtension(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+	if(wantMetrics)allExts.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+#endif
 	XR_LOG("passthrough extension: %s", wantPassthrough ? "present" : "MISSING (opaque fallback)");
 	XR_LOG("Meta native keyboard extensions: %s",wantKeyboard ? "present":"MISSING");
 
@@ -735,6 +745,7 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	if (!initControls(x.controls, x.instance, x.session)) return false;
 	x.keyboard.init(x.instance,x.session,systemId,x.localSpace,wantKeyboard);
 	x.hands.init(x.instance,x.session,systemId,wantHands,wantHandAim,wantHandSource);
+	x.diag.initMetrics(x.instance,wantMetrics);
 
 	// Phase 1.1a passthrough: full-room reconstruction layer, submitted
 	// below the projection layer. Any failure here is NON-fatal (opaque
@@ -1054,6 +1065,7 @@ static void xrSceneMenuText(const XrHello &,std::string &,char *,size_t);
 #include "XrSceneUI.h"
 #include "XrVoiceChat.h"
 #include "XrHandInput.h"
+#include "XrDiagFrame.h"
 
 // GeneralsX @bugfix Codex 15/09/2026 Movies and gameplay consume origin changes
 // before rendering with current eye poses, exactly once through the same path.
@@ -1270,6 +1282,10 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		// GeneralsX @feature Muse 16/09/2026 Match-result card last: the
 		// head-yaw billboard stays readable above every other panel.
 		if(x.resultVisible && !x.loadingPresentation) panel(x.resultSurface,.5f,x.resultTexture);
+		// GeneralsX @feature Hands 03/12/2026 Diagnostics readout: over every
+		// panel, under the hands, in observer mode too.
+		if(x.diag.visible && x.diag.texture && !x.loadingPresentation)
+			panel(x.diag.surface,float(XrDiagCanvas::kHeight)/XrDiagCanvas::kWidth,x.diag.texture);
 		if(x.observerFadeStart && x.lastFrameShouldRender && !x.loadingPresentation) {
 			const float elapsed=float(x.lastFrameTime-x.observerFadeStart)*1e-9f;
 			const float alpha=std::clamp(1.0f-elapsed/.18f,0.0f,1.0f);
@@ -1291,7 +1307,12 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		if(x.layout.handInput && x.layout.handVisual!=2 && !observing) {
 			const bool ghost=x.layout.handVisual==1 || !x.passthroughActive;
 			const XrDuration lag=ghost ? 0:x.handVideoLag;
-			x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost);
+			// With the readout on, ghost hands also show what the recognizer
+			// thinks: brighter while hovering over the board, amber on contact.
+			int states[2]={};
+			for(int i=0;i<2 && x.diag.visible;++i)
+				states[i]=x.handInput.touching[i] ? 2:x.handInput.gestures.hands[i].hover ? 1:0;
+			x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost,states);
 			xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);
 		}
 		// P7.4 Always show the tracked right aim, including misses. UI is an
@@ -1476,6 +1497,7 @@ static void runLoop(XrHello &x)
 			break;
 		const double perfWait=xrPerfNow()-perfFrameStart;
 		bool perfMeasured=false;double perfEngine=0,perfEyes=0;
+		x.diag.perf.frame(perfFrameStart+perfWait,perfWait,double(frameState.predictedDisplayPeriod)*1e-6);
 		XrFrameBeginInfo beginInfo = { XR_TYPE_FRAME_BEGIN_INFO, nullptr };
 		if (!XR_SUCCEEDED(xrBeginFrame(x.session, &beginInfo)))
 			break;
@@ -1508,6 +1530,7 @@ static void runLoop(XrHello &x)
 		XrControllerState controls = pollControls(x.controls,x.session,x.localSpace,
 			frameState.predictedDisplayTime,x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender,x.layout.leftHanded);
 		x.lastFrameTime=frameState.predictedDisplayTime;
+		const double diagHandsStart=xrPerfNow();
 		x.hands.locate(x.localSpace,frameState.predictedDisplayTime,
 			x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender);
 		x.handTrail.push(frameState.predictedDisplayTime,xrHandCapsules(x.hands.joints[0]),xrHandCapsules(x.hands.joints[1]));
@@ -1515,6 +1538,8 @@ static void runLoop(XrHello &x)
 		// owns input this frame: the controllers, or bare hands in their place.
 		// Board gestures follow below, once the head pose is known to be good.
 		controls=updateHandSource(x,controls,frameState.predictedDisplayTime);
+		x.diag.handsMs=xrPerfNow()-diagHandsStart;
+		x.diag.visible=false;x.diag.hudMs=0;
 		if(x.gameBooted) {
 			if(x.keyboard.token && XrGameBoot_FocusedTextField()!=x.keyboard.token)x.keyboard.hide();
 			if(x.keyboard.visible && controls.back)x.keyboard.hide();
@@ -1589,7 +1614,11 @@ static void runLoop(XrHello &x)
 					// GeneralsX @feature Hands 03/12/2026 Tracked views, rebased
 					// workspace and current presentation are settled: evaluate the
 					// board gestures against exactly this frame's board.
-					controls=updateHandBoard(x,controls,frameState.predictedDisplayTime);
+					{
+						const double diagBoardStart=xrPerfNow();
+						controls=updateHandBoard(x,controls,frameState.predictedDisplayTime);
+						x.diag.handsMs+=xrPerfNow()-diagBoardStart;
+					}
 					if(x.keyboard.visible) {
 						// While the runtime keyboard owns both controller rays, do not
 						// also send the same trigger to the game or movable XR panels.
@@ -1740,6 +1769,7 @@ static void runLoop(XrHello &x)
 						XrGameBoot_PresentationStatus(x.stereoVisible,x.stereoWorld).c_str(),int(x.stereoWorld),int(x.uprightGame),int(x.splitVisible),x.layout.resolutionTier==2 ? "ultra+":x.layout.resolutionTier==1 ? "high":"balanced");
 					updateVoiceChat(x);
 					updateMenuTextures(x,frameState.predictedDisplayTime);
+					updateDiagnostics(x,views,controls,frameState.predictedDisplayTime);
 					if(x.observer.mode!=XrObserverMode::Off) {
 						float fx=0,fz=-1;yawForwardFromQuat(views[0].pose.orientation,&fx,&fz);
 						const auto head=xrScale(xrAdd(views[0].pose.position,views[1].pose.position),.5f);
@@ -1758,6 +1788,7 @@ static void runLoop(XrHello &x)
 					ok = renderEye(x, eye, views[eye].pose, views[eye].fov);
 				perfEyes=xrPerfNow()-perfEyeStart;
 				if(!ok)perfMeasured=false;
+				x.diag.perf.work(perfEngine,perfEyes,x.diag.handsMs,x.diag.hudMs);
 				// The quad rebound program/VAO/FBO behind the pipeline's
 				// back -- drop its GL caches before the next game frame.
 				if (x.gameBooted && ok)
@@ -1856,6 +1887,7 @@ static void shutdownXr(XrHello &x)
 	x.keyboard.shutdown();
 	x.hands.shutdown(); // Trackers belong to the session destroyed below.
 	x.handRender.shutdown();
+	x.diag.shutdown();
 	if (x.sessionRunning) {
 		xrEndSession(x.session);
 		x.sessionRunning = false;
@@ -1942,6 +1974,25 @@ static void shutdownXr(XrHello &x)
 	XR_LOG("XR shutdown");
 }
 
+// GeneralsX @feature Hands 03/12/2026 The application id tells the side-by-side
+// personal builds apart (see xrBuildVariant).
+static std::string xrPackageName(JNIEnv *env,jobject activity) {
+	std::string name;
+	jclass cls=env->GetObjectClass(activity);
+	jmethodID method=cls ? env->GetMethodID(cls,"getPackageName","()Ljava/lang/String;"):nullptr;
+	if(env->ExceptionCheck()) {env->ExceptionClear();method=nullptr;}
+	if(method) {
+		auto text=static_cast<jstring>(env->CallObjectMethod(activity,method));
+		if(env->ExceptionCheck()) {env->ExceptionClear();text=nullptr;}
+		if(text) {
+			if(const char *chars=env->GetStringUTFChars(text,nullptr)) {name=chars;env->ReleaseStringUTFChars(text,chars);}
+			env->DeleteLocalRef(text);
+		}
+	}
+	if(cls) env->DeleteLocalRef(cls);
+	return name;
+}
+
 extern "C" {
 
 JNIEXPORT void JNICALL
@@ -1976,7 +2027,16 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		if(x.gameBooted)XrGameBoot_ConfigureMultiview([](const char *name)->void * {return reinterpret_cast<void *>(eglGetProcAddress(name));});
 		bool restored=x.layout.load(XrGameBoot_LayoutPath());
 		if(!restored) restored=x.layout.load(XrGameBoot_LegacyLayoutPath());
-		x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
+		// GeneralsX @feature Hands 03/12/2026 The Ghost build is this same
+		// library under another package id: it starts with ghost hands and the
+		// diagnostics readout on. Either can still be changed in the menu.
+		const std::string package=xrPackageName(env,activityRef);
+		x.diag.variant=xrBuildVariant(package.c_str());
+		if(x.diag.variant==XrBuildVariant::Ghost) {x.layout.handVisual=1;x.layout.diagnostics=1;}
+		const bool handSettings=x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
+		XR_LOG("D0 build %s (%s, CI run %d): hands=%d visual=%d diagnostics=%d (%s)",xrBuildVariantTitle(x.diag.variant),
+			package.c_str(),XrGameBoot_BuildNumber(),x.layout.handInput,x.layout.handVisual,x.layout.diagnostics,
+			handSettings ? "saved":"defaults");
 		x.layout.initializeLanguage(restored,initialLanguage);
 		// Versioned requested adjustments run once, retaining other custom choices.
 		const bool upgraded=x.layout.upgradeDefaults();

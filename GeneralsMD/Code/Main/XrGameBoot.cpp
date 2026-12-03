@@ -475,6 +475,7 @@ Bool XrGameBoot_Frame()
 const char *XrGameBoot_LayoutPath() { return s_layoutPath.c_str(); }
 const char *XrGameBoot_LegacyLayoutPath() { return s_legacyLayoutPath.c_str(); }
 const char *XrGameBoot_HandSettingsPath() { static std::string path; path=s_layoutPath.empty() ? std::string():s_layoutPath+".hands"; return path.c_str(); }
+int XrGameBoot_BuildNumber() { return ANDROID_CI_BUILD_NUMBER; }
 
 // GeneralsX @bugfix Codex 14/09/2026 Native quit/options are not necessarily
 // modal windows. They need the entire UI canvas, not just the command band.

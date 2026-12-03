@@ -15,6 +15,7 @@
 #pragma once
 #include "XrHandedness.h"
 #include "XrHandGestures.h"
+#include "XrDiagnostics.h"
 
 // One hand's far pointer (XR_FB_hand_tracking_aim), index 0 = physical left.
 struct XrHandRay {
@@ -147,6 +148,8 @@ struct XrHandInputState {
 	struct Ripple {XrVector3f room={};XrTime start=0;int kind=0;bool live=false;};
 	Ripple ripples[4];int nextRipple=0;
 	unsigned frames=0;
+	// What the recognizer decided, for the on-screen diagnostics.
+	XrHandDiag diag;
 	void addRipple(XrVector3f room,XrTime time,int kind) {
 		ripples[nextRipple]={room,time,kind,true};nextRipple=(nextRipple+1)%4;
 	}

@@ -58,7 +58,10 @@ static void xrHandRays(const XrHello &x,XrHandRay (&rays)[2]) {
 static XrControllerState updateHandSource(XrHello &x,const XrControllerState &controller,XrTime time) {
 	auto &h=x.handInput;
 	if((h.frames++%144)==0) xrHandReadTuning(x);
-	for(int i=0;i<2;++i) h.pointerValid[i]=h.touching[i]=false;
+	for(int i=0;i<2;++i) {
+		h.pointerValid[i]=h.touching[i]=false;
+		h.diag.tracking(i,x.hands.joints[i].active,x.hands.joints[i].tracked);
+	}
 	const bool enabled=x.layout.handInput!=0 && x.hands.available;
 	const bool controllerTracked=controller.physicalAimValid[0] || controller.physicalAimValid[1];
 	const bool controllerBusy=controller.select || controller.secondary || controller.buttonsHeld ||
@@ -113,7 +116,7 @@ static XrControllerState updateHandSource(XrHello &x,const XrControllerState &co
 
 static XrControllerState updateHandBoard(XrHello &x,const XrControllerState &early,XrTime time) {
 	auto &h=x.handInput;
-	if(!h.wasHands) return early;
+	if(!h.wasHands) {h.diag.idle("");return early;}
 	// Frames were skipped (tracking lost, session paused): whatever was in
 	// progress is stale. Drop it without a click.
 	if(h.lastBoardTime && time-h.lastBoardTime>150000000) {h.gestures.reset();XrGameBoot_CancelSpatialGesture();}
@@ -154,6 +157,8 @@ static XrControllerState updateHandBoard(XrHello &x,const XrControllerState &ear
 		if(!probe(tip,true,idle ? h.snapMetres:0,under)) continue;
 		f.surfaceValid=true;f.surfaceIndex=under.top;f.surfaceMiddle=under.top;f.surfacePinch=under.ground;
 		h.top[i]=under.top;
+		h.diag.hand[i].surfaceTop=under.top;
+		if(idle) h.diag.hand[i].snapped=under.snapped;
 		if(idle) {h.snap[i]=under.snapped ? under.snap:XrVector3f{};h.snapTop[i]=under.snapped ? under.snapTop:under.top;}
 		XrHandSurface other;
 		if(f.valid[kXrJointMiddleTip]) {
@@ -168,6 +173,12 @@ static XrControllerState updateHandBoard(XrHello &x,const XrControllerState &ear
 	if(boardLive && aspect>0) out=h.gestures.update(frames,halfWidth,halfDepth,double(time)*1e-9,h.tuning);
 	else if(h.boardLive) {h.gestures.reset();XrGameBoot_CancelSpatialGesture();}
 	h.boardLive=boardLive && aspect>0;
+	if(h.boardLive) h.diag.observe(h.gestures,out,frames,double(time)*1e-9);
+	else h.diag.idle(!x.gameBooted ? "NO GAME":!x.interactiveGame ? "SHELL":
+		!x.stereoWorld || !x.splitVisible || !x.stereoVisible ? "2D VIEW":x.arranging ? "ARRANGE":x.menu.open ? "MENU":
+		x.scene.placing ? "PLACING":x.diorama ? "DIORAMA":x.recoveryVisible ? "RECOVER":x.roomPoseLost ? "NO ROOM":
+		x.keyboard.visible ? "KEYS":x.loadingPresentation ? "LOADING":x.observer.mode!=XrObserverMode::Off ? "OBSERVE":
+		x.state!=XR_SESSION_STATE_FOCUSED ? "UNFOCUS":XrGameBoot_ExpandedUI() ? "BIG UI":"NO BOARD");
 	// Hands took over with something already held: let go of it first.
 	if(h.controls.settle) {out.tap=out.attackMove=out.cancelSwipe=false;out.navActive=false;}
 

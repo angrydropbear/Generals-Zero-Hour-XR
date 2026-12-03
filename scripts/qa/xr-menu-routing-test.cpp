@@ -159,7 +159,11 @@ int main(){
 	applyMenuAction(x,19,views);check(x.layout.handVisual==1);
 	applyMenuAction(x,19,views);check(x.layout.handVisual==2);
 	applyMenuAction(x,19,views);check(x.layout.handVisual==0);
-	applyMenuAction(x,26,views);check(x.menu.page==3); // still nothing above the known ids
+	// 26 toggles the on-screen diagnostics, stored in the same side file.
+	check(x.layout.diagnostics==0);
+	applyMenuAction(x,26,views);check(x.layout.diagnostics==1 && x.menu.open==wasOpen && x.layout.handVisual==0);
+	applyMenuAction(x,26,views);check(x.layout.diagnostics==0);
+	applyMenuAction(x,27,views);check(x.menu.page==3 && x.layout.diagnostics==0); // still nothing above the known ids
 	// Recover from flat mode BEFORE any split capture exists. The old action
 	// required splitVisible and never cleared the override that prevented it.
 	x.splitVisible=false;x.uprightGame=true;x.stereoWorld=false;x.startViewApplied=false;

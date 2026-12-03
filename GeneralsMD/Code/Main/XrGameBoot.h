@@ -114,6 +114,8 @@ const char *XrGameBoot_LayoutPath();
 const char *XrGameBoot_LegacyLayoutPath();
 // GeneralsX @feature Hands 03/12/2026 Hand preferences live beside the layout.
 const char *XrGameBoot_HandSettingsPath();
+// GeneralsX @feature Hands 03/12/2026 CI run number of this build (0 for local builds).
+int XrGameBoot_BuildNumber();
 void XrGameBoot_SetSplitEnabled(bool enabled);
 bool XrGameBoot_SplitReady();
 XrGameRect XrGameBoot_WorldRect();

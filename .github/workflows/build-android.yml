@@ -460,6 +460,7 @@ jobs:
           echo "version_code=${{ inputs.version_code || '' }}" >> "$GITHUB_OUTPUT"
           echo "version_name=${{ inputs.version_name || '' }}" >> "$GITHUB_OUTPUT"
           echo "apk_name=GeneralsXZH-android-run${{ github.run_number }}.apk" >> "$GITHUB_OUTPUT"
+          echo "ghost_apk_name=GeneralsXZH-ghost-run${{ github.run_number }}.apk" >> "$GITHUB_OUTPUT"
 
       - name: Package APK
         env:
@@ -476,9 +477,16 @@ jobs:
           # GeneralsX @build Hands 03/12/2026 Personal hand-tracking branch: XR
           # flavor only, installed side by side with the published app.
           GX_FLAVORS: xr
-          ORG_GRADLE_PROJECT_gxXrIdSuffix: .hands
-          ORG_GRADLE_PROJECT_gxXrLabel: Zero Hour XR Hands
         run: |
+          # GeneralsX @build Hands 03/12/2026 One native build, packaged twice.
+          # The two apps differ only in package id and label; the library picks
+          # its defaults (ghost hands, diagnostics readout) from the package id
+          # at startup (xrBuildVariant in XrDiagnostics.h). Ghost goes first so
+          # the Hands APK is the one left at the stable path the steps below use.
+          export ORG_GRADLE_PROJECT_gxXrIdSuffix=.ghost ORG_GRADLE_PROJECT_gxXrLabel="Zero Hour XR Ghost"
+          ./scripts/build/android/package-android-zh.sh
+          cp build/apk/Generals-Zero-Hour-XR.apk "${{ steps.artifact.outputs.ghost_apk_name }}"
+          export ORG_GRADLE_PROJECT_gxXrIdSuffix=.hands ORG_GRADLE_PROJECT_gxXrLabel="Zero Hour XR Hands"
           ./scripts/build/android/package-android-zh.sh
 
       - name: Locate APK
@@ -492,6 +500,15 @@ jobs:
           if [ ! -f "$APK" ]; then echo "::error::APK not found at $APK"; exit 1; fi
           cp "$APK" "${{ steps.artifact.outputs.apk_name }}"
           echo "path=${{ steps.artifact.outputs.apk_name }}" >> "$GITHUB_OUTPUT"
+          GHOST="${{ steps.artifact.outputs.ghost_apk_name }}"
+          if [ ! -f "$GHOST" ]; then echo "::error::Ghost APK not found at $GHOST"; exit 1; fi
+          # Same libraries, different package: prove each APK is the app it claims to be.
+          AAPT="$(ls "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/aapt2 | sort -V | tail -1)"
+          for pair in "$GHOST=com.generalsx.zerohour.xr.ghost" "$APK=com.generalsx.zerohour.xr.hands"; do
+            id="$("$AAPT" dump packagename "${pair%%=*}")"
+            echo "${pair%%=*}: $id"
+            if [ "$id" != "${pair#*=}" ]; then echo "::error::${pair%%=*} is package '$id', expected '${pair#*=}'"; exit 1; fi
+          done
 
       # GeneralsX @bugfix Android CI 07/07/2026 A real device caught what CI
       # missed: run #10's APK was missing libgamespy.so (a genuine DT_NEEDED
@@ -541,6 +558,13 @@ jobs:
           # an hour while chasing device-specific bugs) filled it to 90% on
           # its own even with the "Delete old artifacts" cleanup step below.
           # 7 days is still ample time for a tester to grab a build.
+          retention-days: 7
+
+      - name: Upload Ghost APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.artifact.outputs.ghost_apk_name }}
+          path: ${{ steps.artifact.outputs.ghost_apk_name }}
           retention-days: 7
 
       # Same 7 days as the APK above on purpose: the table is only useful while

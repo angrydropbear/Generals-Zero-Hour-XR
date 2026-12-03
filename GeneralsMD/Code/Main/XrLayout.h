@@ -23,6 +23,9 @@ struct XrLayout {
 	// 0 real hands through a passthrough cutout, 1 ghost hands, 2 shadow only.
 	// Kept in a side file so the versioned layout format stays untouched.
 	int handInput=1,handVisual=0;
+	// On-screen touch and performance readout (XrDiagnostics.h): 0 off, 1 on.
+	// Same side file, from its version 2.
+	int diagnostics=0;
 	int formatVersion=12;
 	XrLanguage language=XrLanguage::German;
 	// GeneralsX @feature Codex 14/09/2026 Only a fresh layout adopts the OS
@@ -96,21 +99,23 @@ struct XrLayout {
 		if(ok && version>=8) {int language=0;ok=fscanf(f," %d",&language)==1 && language>=0 && language<=1;parsed.language=static_cast<XrLanguage>(language);}
 		if(ok && version>=12) {int voice=0;ok=fscanf(f," %d",&voice)==1 && voice>=0 && voice<=2;parsed.voiceChat=voice;}
 		parsed.formatVersion=version;
-		parsed.handInput=handInput;parsed.handVisual=handVisual; // side file owns these
+		parsed.handInput=handInput;parsed.handVisual=handVisual;parsed.diagnostics=diagnostics; // side file owns these
 		fclose(f); if(ok) *this=parsed; return ok;
 	}
 	bool loadHandSettings(const char *path) {
 		FILE *f=path && *path ? fopen(path,"r"):nullptr; if(!f) return false;
-		int version=0,input=0,visual=0;
-		const bool ok=fscanf(f,"GENERALS_XR_HANDS %d %d %d",&version,&input,&visual)==3 && version==1 &&
+		int version=0,input=0,visual=0,diag=diagnostics;
+		bool ok=fscanf(f,"GENERALS_XR_HANDS %d %d %d",&version,&input,&visual)==3 && (version==1 || version==2) &&
 			input>=0 && input<=1 && visual>=0 && visual<=2;
-		fclose(f); if(ok) {handInput=input;handVisual=visual;} return ok;
+		// Version 1 predates the readout: it keeps this build's default.
+		if(ok && version>=2) ok=fscanf(f," %d",&diag)==1 && (diag==0 || diag==1);
+		fclose(f); if(ok) {handInput=input;handVisual=visual;diagnostics=diag;} return ok;
 	}
 	bool saveHandSettings(const char *path) const {
 		if(!path || !*path) return false;
 		const std::string temp=std::string(path)+".tmp";
 		FILE *f=fopen(temp.c_str(),"w"); if(!f) return false;
-		bool ok=fprintf(f,"GENERALS_XR_HANDS 1\n%d %d\n",handInput,handVisual)>0;
+		bool ok=fprintf(f,"GENERALS_XR_HANDS 2\n%d %d %d\n",handInput,handVisual,diagnostics)>0;
 		ok=fclose(f)==0 && ok;
 		return ok && rename(temp.c_str(),path)==0;
 	}

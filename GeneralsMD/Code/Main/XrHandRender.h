@@ -53,16 +53,18 @@ struct XrHandRenderer {
 
 	// Leaves blending off, depth test and writes on (LEQUAL) and no program
 	// or vertex array bound; the caller rebinds its own.
+	// states (ghost only, optional): per hand 0 idle, 1 hovering over the
+	// board, 2 touching it; the diagnostics build tints the hand accordingly.
 	void draw(const XrHandCapsules &left,const XrHandCapsules &right,const float *projection,const float *view,
-		XrVector3f eye,bool ghost) {
+		XrVector3f eye,bool ghost,const int *states=nullptr) {
 		if(left.count<=0 && right.count<=0) return;
 		if(!ensure()) return;
 		// Cutout: 9 mm of clear margin, then a 12 mm fade, because tracked
 		// joints and the camera image never line up exactly. Ghost: the bone
 		// surface itself with a hairline edge.
 		const float inner=ghost ? .0005f:.009f,outer=ghost ? .0012f:.021f;
-		int count=xrHandBillboards(left,eye,outer,vertices);
-		count+=xrHandBillboards(right,eye,outer,vertices+count*kXrHandBillboardFloats);
+		const int leftCount=xrHandBillboards(left,eye,outer,vertices);
+		const int count=leftCount+xrHandBillboards(right,eye,outer,vertices+leftCount*kXrHandBillboardFloats);
 		if(count<=0) return;
 		float mvp[16];matMultiply(mvp,projection,view);
 		xr_glUseProgram(program);xr_glUniformMatrix4fv(uMvp,1,GL_FALSE,mvp);
@@ -86,8 +88,14 @@ struct XrHandRenderer {
 			xr_glDrawArrays(GL_TRIANGLES,0,count);
 			xr_glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);xr_glDepthMask(GL_FALSE);xr_glDepthFunc(GL_EQUAL);
 			xr_glEnable(GL_BLEND);xr_glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-			xr_glUniform4f(uColor,.10f,.26f,.34f,.42f); // premultiplied, linear
-			xr_glDrawArrays(GL_TRIANGLES,0,count);
+			// Premultiplied, linear: teal, brighter over the board, amber on it.
+			const auto tint=[&](int state) {
+				if(state==2) xr_glUniform4f(uColor,.52f,.25f,.04f,.58f);
+				else if(state==1) xr_glUniform4f(uColor,.13f,.38f,.48f,.50f);
+				else xr_glUniform4f(uColor,.10f,.26f,.34f,.42f);
+			};
+			if(leftCount>0) {tint(states ? states[0]:0);xr_glDrawArrays(GL_TRIANGLES,0,leftCount);}
+			if(count>leftCount) {tint(states ? states[1]:0);xr_glDrawArrays(GL_TRIANGLES,leftCount,count-leftCount);}
 		}
 		xr_glBindBuffer(GL_ARRAY_BUFFER,0);xr_glBindVertexArray(0);xr_glUseProgram(0);
 		xr_glDisable(GL_BLEND);xr_glEnable(GL_DEPTH_TEST);xr_glDepthFunc(GL_LEQUAL);xr_glDepthMask(GL_TRUE);
