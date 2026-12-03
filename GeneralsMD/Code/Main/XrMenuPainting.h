@@ -19,6 +19,12 @@ static float xrPanelAnisotropy() {
 	}
 	return level;
 }
+// A texture xrUploadPanelTexture made, in whichever session made it.
+static void xrDeletePanelTexture(GLuint &texture) {
+	if(!texture) return;
+	if(g_xrVk.active) gxvk_HostDeleteTexture(texture); else xr_glDeleteTextures(1,&texture);
+	texture=0;
+}
 static void xrUploadPanelTexture(GLuint &texture,int w,int h,const unsigned char *rgba) {
 	// GeneralsX @feature Vulkan 04/12/2026 The same texture in a Vulkan session:
 	// mipmapped, trilinear and anisotropic there too (gxvk_host.h).

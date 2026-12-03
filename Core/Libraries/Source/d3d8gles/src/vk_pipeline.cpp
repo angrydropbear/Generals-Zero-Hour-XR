@@ -467,7 +467,7 @@ public:
 	bool hostBeginEye(VkImage image, VkFormat format, int width, int height, const float *clear);
 	void hostDraw(const GXVkHostDraw &draw);
 	void hostClearDepth();
-	void hostEndEye();
+	bool hostEndEye();
 	void hostForgetImages();
 	VkImage testEyeImage(VkFormat format, int width, int height);
 	bool readEyeImage(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
@@ -3149,7 +3149,13 @@ void GXVkPipeline::writePPM(const char *name, const std::vector<uint8_t> &rgba, 
 	// The app's own folder, never the game data's.
 	std::string folder = ".";
 #if defined(__ANDROID__)
-	if (const char *own = SDL_GetAndroidExternalStoragePath()) folder = own;
+	// The activity's getExternalFilesDir, which the XR boot leaves here
+	// (XrGameBoot.cpp). SDL's own lookup cannot be used: it calls into
+	// SDLActivity, and an XR session has none. Before the boot there is
+	// nowhere to write, and the working directory is the game data's.
+	const char *own = getenv("GXVK_CAPTURE_DIR");
+	if (!own || !*own) return;
+	folder = own;
 #endif
 	// Written under another name first: whoever fetches it never sees half a file.
 	const std::string path = folder + "/" + name + ".ppm", partial = path + ".part";

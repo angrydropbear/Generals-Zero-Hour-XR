@@ -497,14 +497,14 @@ void GXVkPipeline::hostClearDepth()
 	vkCmdClearAttachments(m_cmd, 1, &clear, 1, &rect);
 }
 
-void GXVkPipeline::hostEndEye()
+bool GXVkPipeline::hostEndEye()
 {
-	if (!m_hostInPass) return;
+	if (!m_hostInPass) return false;
 	vkCmdEndRendering(m_cmd);
 	m_hostInPass = false;
 	HostEye *eye = m_hostEye;
 	m_hostEye = nullptr;
-	submitAndWait();
+	if (!submitAndWait()) return false;
 	m_hostEyesDrawn++;
 	if (m_hostEyesDrawn == 1 || m_hostEyesDrawn == 120 || m_hostEyesDrawn % 7200 == 0)
 		gxvkLog("host: %u eye images drawn (%ux%u, format %d)", m_hostEyesDrawn, eye->image.width, eye->image.height,
@@ -512,11 +512,15 @@ void GXVkPipeline::hostEndEye()
 	// A capture frame (writeCapture) is followed by the two eyes as shown.
 	if (m_hostCaptureDue > 0) {
 		std::vector<uint8_t> rgba;
-		if (readImage(eye->image, rgba))
+		const bool blueFirst = eye->image.format == VK_FORMAT_B8G8R8A8_SRGB || eye->image.format == VK_FORMAT_B8G8R8A8_UNORM;
+		const bool read = readImage(eye->image, rgba);
+		for (size_t i = 0; read && blueFirst && i + 3 < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
+		if (read)
 			writePPM(m_hostCaptureDue == 2 ? "gxvk_capture_shown0" : "gxvk_capture_shown1", rgba, (int)eye->image.width,
 			         (int)eye->image.height);
 		m_hostCaptureDue--;
 	}
+	return true;
 }
 
 void GXVkPipeline::hostForgetImages()
@@ -617,9 +621,10 @@ extern "C" void gxvk_HostClearDepth(void)
 {
 	if (GXVkPipeline *host = gxvkHost()) host->hostClearDepth();
 }
-extern "C" void gxvk_HostEndEye(void)
+extern "C" bool gxvk_HostEndEye(void)
 {
-	if (GXVkPipeline *host = gxvkHost()) host->hostEndEye();
+	GXVkPipeline *host = gxvkHost();
+	return host && host->hostEndEye();
 }
 extern "C" void gxvk_HostForgetImages(void)
 {

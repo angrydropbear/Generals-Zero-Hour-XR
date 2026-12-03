@@ -36,6 +36,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -49,6 +50,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -589,6 +591,20 @@ static bool hasExtension(const char *name)
 	return false;
 }
 
+// GeneralsX @feature Vulkan 04/12/2026 debug.gxvk.capture: every how many
+// frames the eye images are saved for a run with nobody in the headset
+// (0: never). The Vulkan backend reads the same property for its own images.
+static int xrCaptureEvery()
+{
+	static int every = -1;
+	if (every < 0) {
+		char value[PROP_VALUE_MAX] = {};
+		every = __system_property_get("debug.gxvk.capture", value) > 0 ? atoi(value) : 0;
+		if (every < 0) every = 0;
+	}
+	return every;
+}
+
 // GeneralsX @feature Vulkan 04/12/2026 XR_KHR_vulkan_enable2: the runtime
 // creates the Vulkan instance and device itself, from the create-info the
 // backend would have used (gxvk_host.h), and adds what the headset needs.
@@ -668,6 +684,11 @@ static bool xrVkBindSession(XrInstance instance, XrSystemId systemId, XrGraphics
 	XR_LOG("Vulkan reqs: %d.%d to %d.%d", (int)XR_VERSION_MAJOR(reqs.minApiVersionSupported),
 		(int)XR_VERSION_MINOR(reqs.minApiVersionSupported), (int)XR_VERSION_MAJOR(reqs.maxApiVersionSupported),
 		(int)XR_VERSION_MINOR(reqs.maxApiVersionSupported));
+	// The backend is written against Vulkan 1.3 and asks for it. Outside the
+	// runtime's stated range the runtime may refuse below; say why in advance.
+	const XrVersion wanted = XR_MAKE_VERSION(1, 3, 0);
+	if (wanted < reqs.minApiVersionSupported || wanted > reqs.maxApiVersionSupported)
+		XR_LOGE("Vulkan 1.3 is outside the range this runtime states; trying it anyway");
 	XrVkDeviceRequest request = { instance, systemId };
 	const GXVkDeviceHooks hooks = { &request, xrVkCreateInstance, xrVkPhysicalDevice, xrVkCreateDevice };
 	GXVkDeviceInfo device = {};
@@ -916,17 +937,26 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	std::vector<int64_t> formats(fmtCount);
 	XR_CHECK(xrEnumerateSwapchainFormats(x.session, fmtCount, &fmtCount, formats.data()),
 		"xrEnumerateSwapchainFormats");
-	// The same two formats under either API's name for them.
-	const int64_t wantSrgb = vulkan ? (int64_t)VK_FORMAT_R8G8B8A8_SRGB : (int64_t)GL_SRGB8_ALPHA8;
-	const int64_t wantPlain = vulkan ? (int64_t)VK_FORMAT_R8G8B8A8_UNORM : (int64_t)GL_RGBA8;
+	// In order of preference, sRGB first, under either API's name for the
+	// format. A Vulkan runtime may offer its 8-bit formats blue first only.
+	const int64_t wantedVulkan[] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB,
+		VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+	const int64_t wantedGles[] = { GL_SRGB8_ALPHA8, GL_RGBA8 };
+	const int64_t *wanted = vulkan ? wantedVulkan : wantedGles;
+	const int wantedCount = vulkan ? 4 : 2;
 	x.swapchainFormat = 0;
-	for (uint32_t i = 0; i < fmtCount; i++) {
-		if (formats[i] == wantSrgb) { x.swapchainFormat = formats[i]; break; }
-	}
-	if (x.swapchainFormat == 0) {
+	for (int want = 0; want < wantedCount && x.swapchainFormat == 0; want++) {
 		for (uint32_t i = 0; i < fmtCount; i++) {
-			if (formats[i] == wantPlain) { x.swapchainFormat = formats[i]; break; }
+			if (formats[i] == wanted[want]) { x.swapchainFormat = formats[i]; break; }
 		}
+	}
+	if (vulkan) {
+		// The first run on a new runtime: what it offered, for the log.
+		char offered[256] = {};
+		size_t used = 0;
+		for (uint32_t i = 0; i < fmtCount && used + 8 < sizeof(offered); i++)
+			used += (size_t)snprintf(offered + used, sizeof(offered) - used, " %lld", (long long)formats[i]);
+		XR_LOG("swapchain formats offered (VkFormat):%s", offered);
 	}
 	if (x.swapchainFormat == 0) {
 		XR_LOGE("no RGBA8/sRGB swapchain format (first offered: 0x%llx)",
@@ -938,8 +968,8 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	for (int eye = 0; eye < 2; eye++) {
 		XrSwapchainCreateInfo swci = { XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr };
 		swci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-		// Readable back, so an unattended run can save what the eyes were shown (debug.gxvk.capture).
-		if (vulkan) swci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+		// Readable back only when an unattended run asked for what the eyes were shown.
+		if (vulkan && xrCaptureEvery() > 0) swci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
 		swci.format = x.swapchainFormat;
 		swci.sampleCount = 1;
 		swci.width = x.viewWidth;
@@ -1010,6 +1040,10 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 			return false;
 		}
 		g_xrVk.triangleMesh = gxvk_HostMesh(0, verts, int(sizeof(verts)), nullptr, 0);
+		if (!g_xrVk.triangleMesh) {
+			XR_LOGE("the host's first Vulkan mesh could not be made");
+			return false;
+		}
 	}
 	XR_LOG("XR init complete");
 	return true;
@@ -1289,13 +1323,8 @@ static void quadRebind(XrHello &x) {
 // the eye's framebuffer still bound; a Vulkan session does this itself.
 static void captureEyeGL(XrHello &x, int eye)
 {
-	static int every = -1;
 	static unsigned frame = 0;
-	if (every < 0) {
-		char value[PROP_VALUE_MAX] = {};
-		every = __system_property_get("debug.gxvk.capture", value) > 0 ? atoi(value) : 0;
-		if (every < 0) every = 0;
-	}
+	const int every = xrCaptureEvery();
 	if (every == 0) return;
 	if (eye == 0) frame++;
 	if (frame % (unsigned)every) return;
@@ -1540,11 +1569,6 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		// pointer overlay, then restore the quad state for the visible ray.
 		// (Not drawn in a Vulkan session yet: its model is still OpenGL ES only.)
 		if(x.keyboard.visible && !vk){x.keyboard.render(proj,view);quadRebind(x);}
-		else if(x.keyboard.visible) {
-			static bool said=false;
-			if(!said) XR_LOGE("the Quest keyboard is not drawn in a Vulkan session yet");
-			said=true;
-		}
 		// GeneralsX @feature Hands 03/12/2026 Hands go over the board and every
 		// panel: a cutout that lets passthrough show the real hand, or ghost
 		// hands when there is no passthrough (or by preference).
@@ -1597,8 +1621,13 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		}
 	}
 	// The eye is submitted and finished before the runtime gets its image back.
-	if (vk) gxvk_HostEndEye();
-	else captureEyeGL(x, eye);
+	if (vk && !gxvk_HostEndEye()) {
+		XR_LOGE("eye %d: the Vulkan pass was not submitted", eye);
+		XrSwapchainImageReleaseInfo abandon = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
+		xrReleaseSwapchainImage(x.swapchains[eye].handle, &abandon);
+		return false;
+	}
+	if (!vk) captureEyeGL(x, eye);
 
 	XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
 	r = xrReleaseSwapchainImage(x.swapchains[eye].handle, &releaseInfo);
@@ -1721,7 +1750,8 @@ struct XrLoadingPresenter {
 
 static void runLoop(XrHello &x)
 {
-	XR_LOG("P12 GPU timer: %s (optional, measurements off initially)",xrInitGpuTimer(x.gpuTimer) ? "EXT_disjoint_timer_query":"unavailable");
+	XR_LOG("P12 GPU timer: %s (optional, measurements off initially)",g_xrVk.active ? "unavailable (it would time OpenGL ES, and the work is done by Vulkan)":
+		xrInitGpuTimer(x.gpuTimer) ? "EXT_disjoint_timer_query":"unavailable");
 	bool quit = false;
 	XrView views[2] = { { XR_TYPE_VIEW, nullptr }, { XR_TYPE_VIEW, nullptr } };
 	int idleFrames = 0;
@@ -1963,7 +1993,14 @@ static void runLoop(XrHello &x)
 					x.keyboardPointerHeld=x.pointerPressed;
 					if(textFieldPress) {
 						const uintptr_t token=XrGameBoot_FocusedTextFieldAtPointer();
-						if(token)x.keyboard.show(token,views[0].pose);
+						// A Vulkan session cannot draw the keyboard yet, and a keyboard
+						// nobody can see must not take the pointer away from the game.
+						if(token && !g_xrVk.active)x.keyboard.show(token,views[0].pose);
+						else if(token) {
+							static bool said=false;
+							if(!said) XR_LOGE("text entry: the Quest keyboard is not available in a Vulkan session yet");
+							said=true;
+						}
 					}
 					// Movies/dialogs can start during the native frame. Never use
 					// the previous frame's crop or show stale stereo captures.
@@ -2167,17 +2204,17 @@ static void shutdownXr(XrHello &x)
 	}
 	x.scene.clear();
 	for(int i=0;i<2;++i) if(x.controls.aimSpace[i]!=XR_NULL_HANDLE) xrDestroySpace(x.controls.aimSpace[i]);
-	if (x.uiButtonTexture) xr_glDeleteTextures(1,&x.uiButtonTexture);
-	if (x.groundButtonTexture) xr_glDeleteTextures(1,&x.groundButtonTexture);
-	if (x.voiceTexture) xr_glDeleteTextures(1,&x.voiceTexture);
-	if (x.settingsTexture) xr_glDeleteTextures(1,&x.settingsTexture);
-	if (x.hoverTexture) xr_glDeleteTextures(1,&x.hoverTexture);
-	if (x.sceneTexture) xr_glDeleteTextures(1,&x.sceneTexture);
-	if (x.recoveryTexture) xr_glDeleteTextures(1,&x.recoveryTexture);
-	if (x.resultTexture) xr_glDeleteTextures(1,&x.resultTexture);
-	if (x.observerHintTexture) xr_glDeleteTextures(1,&x.observerHintTexture);
-	if (x.commandsTexture) xr_glDeleteTextures(1,&x.commandsTexture);
-	if (x.commandButtonTexture) xr_glDeleteTextures(1,&x.commandButtonTexture);
+	xrDeletePanelTexture(x.uiButtonTexture);
+	xrDeletePanelTexture(x.groundButtonTexture);
+	xrDeletePanelTexture(x.voiceTexture);
+	xrDeletePanelTexture(x.settingsTexture);
+	xrDeletePanelTexture(x.hoverTexture);
+	xrDeletePanelTexture(x.sceneTexture);
+	xrDeletePanelTexture(x.recoveryTexture);
+	xrDeletePanelTexture(x.resultTexture);
+	xrDeletePanelTexture(x.observerHintTexture);
+	xrDeletePanelTexture(x.commandsTexture);
+	xrDeletePanelTexture(x.commandButtonTexture);
 	for (int i=0;i<2;++i) if(x.controls.gripSpace[i]!=XR_NULL_HANDLE) xrDestroySpace(x.controls.gripSpace[i]);
 	if (x.controls.set != XR_NULL_HANDLE) xrDestroyActionSet(x.controls.set);
 	// Passthrough teardown (before the session dies). Entry points are

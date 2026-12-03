@@ -103,7 +103,8 @@ typedef struct GXVkHostDraw {
 bool gxvk_HostBeginEye(void *image, int format, int width, int height, const float *clearRGBA);
 void gxvk_HostDraw(const GXVkHostDraw *draw);
 void gxvk_HostClearDepth(void);
-void gxvk_HostEndEye(void);
+// False if the eye could not be submitted: its image must not be shown.
+bool gxvk_HostEndEye(void);
 // Forgets every swapchain image seen so far; call before destroying them.
 void gxvk_HostForgetImages(void);
 

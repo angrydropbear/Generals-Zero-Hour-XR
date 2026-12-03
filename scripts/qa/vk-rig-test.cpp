@@ -1196,7 +1196,7 @@ static void caseHost(IDirect3DDevice8 *dev)
 	billboard(cutout, 0.3f, -0.45f, 0.45f, -0.3f, 0.0f);
 	const float black[4] = {0, 0, 0, 1}, cutParams[4] = {0.009f, 0.021f, 0.002f, 0.0f};
 	hand(cutout, 6, 0, 6, black, cutParams, GXVK_HOST_BLEND_CUT, GXVK_HOST_DEPTH_OFF, false, true);
-	gxvk_HostEndEye();
+	check(gxvk_HostEndEye(), "an eye pass is submitted");
 
 	const Frame eye = captureEye(g_hostEye, n);
 	check(eye.width == kHostEye && eye.height == kHostEye, "%s: %dx%d", n, kHostEye, kHostEye);
@@ -1261,7 +1261,7 @@ static void hostStereoCheck(const Frame &left, const Frame &right)
 		vk.blend = GXVK_HOST_BLEND_OVER;
 		vk.depth = false;
 		vk.drawQuad();
-		gxvk_HostEndEye();
+		check(gxvk_HostEndEye(), "an eye pass is submitted");
 		const Frame shown = captureEye(g_hostEye, n);
 		const Frame &world = eye ? right : left;
 		// The world image pixel for pixel: colour divided by coverage, made
@@ -1604,7 +1604,7 @@ static void caseMemory()
 	vk.blend = GXVK_HOST_BLEND_OFF;
 	vk.depth = false;
 	vk.drawQuad();
-	gxvk_HostEndEye();
+	check(gxvk_HostEndEye(), "an eye pass is submitted");
 	const Frame shown = captureEye(g_hostEye, n);
 	expectPixelNear(shown, n, kHostEye / 2, kHostEye / 2, 0xFFu | (77u << 8) | ((uint32_t)(probe >> 8) << 16) | ((uint32_t)(probe & 255) << 24), 3);
 
@@ -1614,7 +1614,7 @@ static void caseMemory()
 		gxvk_HostDeleteMesh(meshes[i]);
 	}
 	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, black), "%s: BeginEye after the deletes", n);
-	gxvk_HostEndEye();
+	check(gxvk_HostEndEye(), "an eye pass is submitted");
 	const unsigned after = gxvk_MemoryAllocations();
 	check(after <= before + 2, "%s: %u allocations before, %u with them, %u after they were deleted", n, before, during, after);
 }

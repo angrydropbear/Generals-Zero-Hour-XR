@@ -259,6 +259,9 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 	// flavor and the 2D flavor share one set of settings/saves. Needs
 	// MANAGE_EXTERNAL_STORAGE granted for this package (Setup grants it).
 	setenv("HOME", internalPath.c_str(), 1);
+	// GeneralsX @feature Vulkan 04/12/2026 Where debug.gxvk.capture images are
+	// written (vk_pipeline.cpp writePPM): this app's own folder, never the game's.
+	if (!externalPath.empty()) setenv("GXVK_CAPTURE_DIR", externalPath.c_str(), 1);
 	const int userId = (int)(getuid() / 100000);
 	char generalsRoot[280], zhUserDataDir[400];
 	snprintf(generalsRoot, sizeof(generalsRoot), "/storage/emulated/%d/Generals", userId);
