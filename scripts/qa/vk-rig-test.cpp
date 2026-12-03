@@ -402,6 +402,173 @@ static void caseLitDepth(IDirect3DDevice8 *dev)
 	expectPixel(frame, "lit-depth", 200, 135, 0x000000FF);
 }
 
+struct TexturedVertex {
+	float x, y, z, rhw;
+	D3DCOLOR color;
+	float u, v;
+};
+static const DWORD kTexturedFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+// A texture with level 0 filled from `bytes` (rows packed, no padding).
+static IDirect3DTexture8 *makeTexture(IDirect3DDevice8 *dev, unsigned width, unsigned height, unsigned levels,
+                                      D3DFORMAT format, const void *bytes, size_t size)
+{
+	IDirect3DTexture8 *texture = nullptr;
+	if (FAILED(dev->CreateTexture(width, height, levels, 0, format, D3DPOOL_MANAGED, &texture)) || !texture) {
+		check(false, "CreateTexture %ux%u format %d", width, height, (int)format);
+		return nullptr;
+	}
+	D3DLOCKED_RECT locked{};
+	if (FAILED(texture->LockRect(0, &locked, nullptr, 0)) || !locked.pBits) {
+		check(false, "LockRect %ux%u format %d", width, height, (int)format);
+		return texture;
+	}
+	memcpy(locked.pBits, bytes, size);
+	texture->UnlockRect(0);
+	return texture;
+}
+
+// The whole of the bound texture on a screen rectangle.
+static void texturedQuad(IDirect3DDevice8 *dev, float x0, float y0, float x1, float y1, D3DCOLOR color = 0xFFFFFFFF)
+{
+	const TexturedVertex quad[4] = {
+		{x0, y0, 0.5f, 1, color, 0, 0}, {x1, y0, 0.5f, 1, color, 1, 0},
+		{x0, y1, 0.5f, 1, color, 0, 1}, {x1, y1, 0.5f, 1, color, 1, 1}};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TexturedVertex));
+}
+
+// Texture formats as Direct3D lays them out in memory, which way up a texture
+// is, the stage combiner, alpha test, generated mipmaps, and a texture changed
+// between two draws of one frame.
+static void caseTextures(IDirect3DDevice8 *dev)
+{
+	// 2x2: red, green / blue, white-with-alpha-0x40. D3DCOLOR is BGRA in memory.
+	const uint32_t four[4] = {0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0x40FFFFFF};
+	IDirect3DTexture8 *argb = makeTexture(dev, 2, 2, 1, D3DFMT_A8R8G8B8, four, sizeof(four));
+	IDirect3DTexture8 *xrgb = makeTexture(dev, 2, 2, 1, D3DFMT_X8R8G8B8, four, sizeof(four));
+	// One BC1 block of solid red: both endpoints 0xF800, every index 0.
+	const uint8_t bc1[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+	IDirect3DTexture8 *dxt1 = makeTexture(dev, 4, 4, 1, D3DFMT_DXT1, bc1, sizeof(bc1));
+	const uint16_t green565 = 0x07E0, red4444 = 0x8F00, blue1555 = 0x801F, clear1555 = 0x001F;
+	IDirect3DTexture8 *rgb565 = makeTexture(dev, 1, 1, 1, D3DFMT_R5G6B5, &green565, 2);
+	IDirect3DTexture8 *argb4444 = makeTexture(dev, 1, 1, 1, D3DFMT_A4R4G4B4, &red4444, 2);
+	IDirect3DTexture8 *argb1555 = makeTexture(dev, 1, 1, 1, D3DFMT_A1R5G5B5, &blue1555, 2);
+	IDirect3DTexture8 *xrgb1555 = makeTexture(dev, 1, 1, 1, D3DFMT_X1R5G5B5, &clear1555, 2);
+	const uint8_t grey = 0x80, lumAlpha[2] = {0xC0, 0x20};
+	IDirect3DTexture8 *l8 = makeTexture(dev, 1, 1, 1, D3DFMT_L8, &grey, 1);
+	IDirect3DTexture8 *a8 = makeTexture(dev, 1, 1, 1, D3DFMT_A8, &grey, 1);
+	IDirect3DTexture8 *a8l8 = makeTexture(dev, 1, 1, 1, D3DFMT_A8L8, lumAlpha, 2);
+	// 8x8 one-pixel checkerboard with a mip chain to generate.
+	uint32_t checker[64];
+	for (int i = 0; i < 64; i++) checker[i] = ((i + i / 8) & 1) ? 0xFFFFFFFF : 0xFF000000;
+	IDirect3DTexture8 *mipped = makeTexture(dev, 8, 8, 4, D3DFMT_A8R8G8B8, checker, sizeof(checker));
+	const uint32_t solidRed = 0xFFFF0000, solidGreen = 0xFF00FF00;
+	IDirect3DTexture8 *changing = makeTexture(dev, 1, 1, 1, D3DFMT_A8R8G8B8, &solidRed, 4);
+
+	beginFrame(dev, 0xFF101010);
+	dev->SetVertexShader(kTexturedFVF);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	// Texture colour and alpha, untouched by the vertex colour.
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+
+	dev->SetTexture(0, argb);
+	texturedQuad(dev, 20, 20, 120, 120);
+	dev->SetTexture(0, xrgb);
+	texturedQuad(dev, 140, 20, 240, 120);
+	// Alpha test: the quarter with alpha 0x40 is rejected.
+	dev->SetTexture(0, argb);
+	dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ALPHAREF, 0x80);
+	dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+	texturedQuad(dev, 260, 20, 360, 120);
+	dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+
+	IDirect3DTexture8 *row[] = {dxt1, rgb565, argb4444, argb1555, xrgb1555, l8, a8, a8l8};
+	for (int i = 0; i < 8; i++) {
+		dev->SetTexture(0, row[i]);
+		texturedQuad(dev, 20.0f + 60.0f * i, 140, 60.0f + 60.0f * i, 180);
+	}
+
+	// Modulated by the vertex colour (Direct3D's default stage 0).
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTexture(0, dxt1);
+	texturedQuad(dev, 20, 200, 60, 240, 0xFF808080);
+	// A second stage with no texture still runs: times the texture factor.
+	dev->SetRenderState(D3DRS_TEXTUREFACTOR, 0xFF4080FF);
+	dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+	dev->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+	dev->SetTexture(0, l8);
+	texturedQuad(dev, 80, 200, 120, 240);
+	dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+
+	// Minified 4:1 with mip filtering: the generated levels are an even grey.
+	dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_POINT);
+	dev->SetTexture(0, mipped);
+	texturedQuad(dev, 140, 200, 142, 202);
+	// Not minified, point sampled: the checkerboard itself, top-left texel black.
+	dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+	texturedQuad(dev, 160, 200, 240, 280);
+
+	// One texture, changed between two draws of the same frame.
+	dev->SetTexture(0, changing);
+	texturedQuad(dev, 260, 200, 300, 240);
+	if (changing) {
+		D3DLOCKED_RECT locked{};
+		if (SUCCEEDED(changing->LockRect(0, &locked, nullptr, 0)) && locked.pBits) {
+			memcpy(locked.pBits, &solidGreen, 4);
+			changing->UnlockRect(0);
+		}
+	}
+	texturedQuad(dev, 320, 200, 360, 240);
+
+	dev->SetTexture(0, nullptr);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	const Frame frame = endFrame(dev, "textures");
+	IDirect3DTexture8 *all[] = {argb, xrgb, dxt1, rgb565, argb4444, argb1555, xrgb1555, l8, a8, a8l8, mipped, changing};
+	for (IDirect3DTexture8 *texture : all) {
+		if (texture) texture->Release();
+	}
+
+	const char *n = "textures";
+	expectPixel(frame, n, 40, 40, 0xFF0000FF);   // v = 0 is the top row, u = 0 the left column
+	expectPixel(frame, n, 100, 40, 0x00FF00FF);
+	expectPixel(frame, n, 40, 100, 0x0000FFFF);
+	expectPixel(frame, n, 100, 100, 0xFFFFFF40); // alpha comes from the texture
+	expectPixel(frame, n, 220, 100, 0xFFFFFFFF); // X8R8G8B8: alpha reads as 1
+	expectPixel(frame, n, 280, 40, 0xFF0000FF);  // alpha test keeps the opaque texels
+	expectPixel(frame, n, 340, 100, 0x101010FF); // and drops the 0x40 one
+	expectPixel(frame, n, 40, 160, 0xFF0000FF);          // DXT1
+	expectPixel(frame, n, 100, 160, 0x00FF00FF);         // R5G6B5
+	expectPixelNear(frame, n, 160, 160, 0xFF000088, 1);  // A4R4G4B4
+	expectPixel(frame, n, 220, 160, 0x0000FFFF);         // A1R5G5B5, alpha bit set
+	expectPixel(frame, n, 280, 160, 0x0000FFFF);         // X1R5G5B5, alpha bit clear but ignored
+	expectPixel(frame, n, 340, 160, 0x808080FF);         // L8
+	expectPixel(frame, n, 400, 160, 0x00000080);         // A8
+	expectPixel(frame, n, 460, 160, 0xC0C0C020);         // A8L8
+	expectPixelNear(frame, n, 40, 220, 0x800000FF, 1);   // red texture x grey vertex colour
+	expectPixelNear(frame, n, 100, 220, 0x204080FF, 1);  // grey texture x texture factor
+	expectPixelNear(frame, n, 140, 200, 0x808080FF, 2);  // generated mip level
+	expectPixel(frame, n, 162, 202, 0x000000FF);         // checkerboard, texel (0,0)
+	expectPixel(frame, n, 172, 202, 0xFFFFFFFF);         // texel (1,0)
+	expectPixel(frame, n, 162, 212, 0xFFFFFFFF);         // texel (0,1)
+	expectPixel(frame, n, 280, 220, 0xFF0000FF);         // drawn before the texture changed
+	expectPixel(frame, n, 340, 220, 0x00FF00FF);         // drawn after
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -429,6 +596,7 @@ int main(int argc, char **argv)
 	caseClear(dev);
 	caseScreenSpace(dev);
 	caseLitDepth(dev);
+	caseTextures(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

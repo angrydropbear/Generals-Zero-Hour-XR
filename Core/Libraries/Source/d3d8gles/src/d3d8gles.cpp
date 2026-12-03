@@ -535,7 +535,7 @@ public:
 		// GeneralsX @feature Vulkan 03/12/2026 The backend frees its own
 		// objects and forgets its cache entries for them (GLES:
 		// WebGLPipeline::releaseTexture in gles_pipeline.cpp).
-		if (m_gl.fbo || m_gl.name) {
+		if (m_gl.fbo || m_gl.name || m_gl.backend) {
 			if (m_gl.name) g_texturesDeleted++;
 			GXPipeline::get()->releaseTexture(m_gl);
 		}
@@ -865,7 +865,7 @@ public:
 	// invalidateTextureBinding().
 	~WebGLVertexBuffer()
 	{
-		if (m_gl.name) {
+		if (m_gl.name || m_gl.backend) {
 			GXPipeline::get()->releaseBuffer(m_gl);
 		}
 	}
@@ -952,7 +952,7 @@ public:
 	// ~WebGLVertexBuffer()'s comment; same missing-destructor leak, same fix.
 	~WebGLIndexBuffer()
 	{
-		if (m_gl.name) {
+		if (m_gl.name || m_gl.backend) {
 			GXPipeline::get()->releaseBuffer(m_gl);
 		}
 	}

@@ -89,6 +89,13 @@ struct GXVkImage {
 	VkImageAspectFlags aspect = 0;
 	VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	uint32_t width = 0, height = 0;
+	uint32_t levels = 1;
+};
+
+// The image behind a Direct3D texture.
+struct GXVkTexture {
+	GXVkImage image;
+	unsigned usedSubmit = 0; // serial of the last submission that sampled it
 };
 
 // A host-visible buffer, mapped for its whole life.
@@ -244,7 +251,13 @@ public:
 	void setRenderTarget(WebGLDevice *, WebGLTexture *tex) override { if (tex) notYet("setRenderTarget(texture)"); }
 	void readbackRenderTarget(WebGLTexture *) override { notYet("readbackRenderTarget"); }
 	void debugSampleRenderTarget(WebGLTexture *, const char *) override {}
-	void releaseTexture(GLTextureState &state) override { state.backend = nullptr; state.name = state.fbo = 0; }
+	void releaseTexture(GLTextureState &state) override
+	{
+		// As with buffers: recorded commands may still sample it.
+		if (state.backend) m_retiredTextures.push_back((GXVkTexture *)state.backend);
+		state.backend = nullptr;
+		state.name = state.fbo = 0;
+	}
 	void releaseBuffer(GLBufferState &state) override
 	{
 		// Commands already recorded may still read it: destroyed after the next submit.
@@ -293,7 +306,16 @@ private:
 	bool createBackbuffer(uint32_t width, uint32_t height);
 	void destroyBackbuffer();
 	bool createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,
-	                 VkImageUsageFlags usage, VkImageAspectFlags aspect);
+	                 VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels = 1,
+	                 const VkComponentMapping *swizzle = nullptr);
+
+	// Textures.
+	bool beginUpload(); // start recording the upload command buffer if it is not open
+	uint8_t *stagingAlloc(VkDeviceSize bytes, VkBuffer *buffer, VkDeviceSize *offset);
+	GXVkTexture *ensureTexture(WebGLTexture *texture);
+	bool uploadTexture(WebGLTexture *texture, GXVkTexture *target);
+	VkSampler getSampler(WebGLDevice *dev, unsigned stage, bool hasMips);
+	bool formatSupports(VkFormat format, VkFormatFeatureFlags features) const;
 	void destroyImage(GXVkImage &image);
 	bool findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wanted, uint32_t &index) const;
 	VkFormat pickDepthStencilFormat() const;
@@ -351,7 +373,17 @@ private:
 	std::unordered_map<uint64_t, GXVkProgram *> m_programs;
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
 	std::vector<GXVkBuffer *> m_retired;
+	std::vector<GXVkTexture *> m_retiredTextures;
 	unsigned m_submitSerial = 1;
+
+	// Texture uploads are recorded apart from the draws and submitted ahead
+	// of them, so an upload in the middle of a frame never splits a pass.
+	VkCommandBuffer m_uploadCmd = VK_NULL_HANDLE;
+	bool m_uploading = false;
+	std::vector<GXVkBuffer *> m_staging; // texel data on its way to images; emptied at submit
+	VkDeviceSize m_stagingHead = 0;
+	static constexpr VkDeviceSize kStagingChunk = 8u << 20;
+	std::unordered_map<uint32_t, VkSampler> m_samplers;
 
 	// The uniform blocks as the next draw wants them. Fields a program does
 	// not read keep their last value, so they never cause an upload.
@@ -368,6 +400,8 @@ private:
 		VkBuffer vertexBuffer = VK_NULL_HANDLE, indexBuffer = VK_NULL_HANDLE;
 		VkDeviceSize vertexOffset = 0, indexOffset = 0;
 		VkIndexType indexType = VK_INDEX_TYPE_UINT16;
+		VkImageView textureView[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+		VkSampler textureSampler[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 		bool sceneValid = false, objectValid = false, blocksBound = false;
 		uint32_t sceneAt = 0, objectAt = 0;
 		gxff::SceneBlock scene;
@@ -539,6 +573,7 @@ bool GXVkPipeline::createDevice()
 	wantVertexInput.vertexInputDynamicState = VK_TRUE;
 	VkPhysicalDeviceVulkan13Features want13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &wantVertexInput};
 	want13.dynamicRendering = VK_TRUE;
+	want13.shaderDemoteToHelperInvocation = VK_TRUE; // what `discard` compiles to; required of every 1.3 device
 	VkPhysicalDeviceVulkan11Features want11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &want13};
 	want11.multiview = have11.multiview; // the stereo world pass
 	VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &want11};
@@ -572,8 +607,11 @@ bool GXVkPipeline::createDevice()
 	VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 	alloc.commandPool = m_pool;
 	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	alloc.commandBufferCount = 1;
-	if (!gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, &m_cmd), "vkAllocateCommandBuffers")) return false;
+	alloc.commandBufferCount = 2;
+	VkCommandBuffer buffers[2];
+	if (!gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, buffers), "vkAllocateCommandBuffers")) return false;
+	m_cmd = buffers[0];
+	m_uploadCmd = buffers[1];
 
 	VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	return gxvkOk(vkCreateFence(m_device, &fence, nullptr, &m_fence), "vkCreateFence");
@@ -604,19 +642,21 @@ VkFormat GXVkPipeline::pickDepthStencilFormat() const
 }
 
 bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,
-                               VkImageUsageFlags usage, VkImageAspectFlags aspect)
+                               VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels,
+                               const VkComponentMapping *swizzle)
 {
 	out = GXVkImage{};
 	out.format = format;
 	out.aspect = aspect;
 	out.width = width;
 	out.height = height;
+	out.levels = levels;
 
 	VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	info.imageType = VK_IMAGE_TYPE_2D;
 	info.format = format;
 	info.extent = {width, height, 1};
-	info.mipLevels = 1;
+	info.mipLevels = levels;
 	info.arrayLayers = 1;
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -640,7 +680,8 @@ bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, 
 	view.image = out.image;
 	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	view.format = format;
-	view.subresourceRange = {aspect, 0, 1, 0, 1};
+	if (swizzle) view.components = *swizzle;
+	view.subresourceRange = {aspect, 0, levels, 0, 1};
 	return gxvkOk(vkCreateImageView(m_device, &view, nullptr, &out.view), "vkCreateImageView");
 }
 
@@ -710,22 +751,35 @@ bool GXVkPipeline::beginCommands()
 
 bool GXVkPipeline::submitAndWait()
 {
-	if (!m_recording) return true;
+	if (!m_recording && !m_uploading) return true;
 	endPass();
-	m_recording = false;
-	if (!gxvkOk(vkEndCommandBuffer(m_cmd), "vkEndCommandBuffer")) return false;
+	// Uploads first: every draw recorded here expects its textures filled.
+	VkCommandBuffer buffers[2];
+	uint32_t count = 0;
+	bool ok = true;
+	if (m_uploading) {
+		m_uploading = false;
+		ok = gxvkOk(vkEndCommandBuffer(m_uploadCmd), "vkEndCommandBuffer(upload)") && ok;
+		buffers[count++] = m_uploadCmd;
+	}
+	if (m_recording) {
+		m_recording = false;
+		ok = gxvkOk(vkEndCommandBuffer(m_cmd), "vkEndCommandBuffer") && ok;
+		buffers[count++] = m_cmd;
+	}
+	if (!ok) return false;
 
 	VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-	submit.commandBufferCount = 1;
-	submit.pCommandBuffers = &m_cmd;
+	submit.commandBufferCount = count;
+	submit.pCommandBuffers = buffers;
 	if (!gxvkOk(vkQueueSubmit(m_queue, 1, &submit, m_fence), "vkQueueSubmit")) return false;
-	// Blocking on the GPU every frame is bring-up behaviour: it keeps the one
-	// command buffer trivially reusable. Frames in flight replace it later.
+	// Blocking on the GPU every frame is bring-up behaviour: it keeps the
+	// command buffers trivially reusable. Frames in flight replace it later.
 	const bool done = gxvkOk(vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, 5000000000ull), "vkWaitForFences");
 	vkResetFences(m_device, 1, &m_fence);
-	vkResetCommandBuffer(m_cmd, 0);
-	// The GPU is idle: the streaming buffer is free again and buffers that
-	// were replaced or released while commands still named them can go.
+	for (uint32_t i = 0; i < count; i++) vkResetCommandBuffer(buffers[i], 0);
+	// The GPU is idle: the streaming buffers are free again and whatever was
+	// replaced or released while commands still named it can go.
 	m_ringHead = 0;
 	m_bound = Bound{};
 	m_submitSerial++;
@@ -734,6 +788,18 @@ bool GXVkPipeline::submitAndWait()
 		delete buffer;
 	}
 	m_retired.clear();
+	for (GXVkTexture *texture : m_retiredTextures) {
+		destroyImage(texture->image);
+		delete texture;
+	}
+	m_retiredTextures.clear();
+	// Keep one staging chunk of the ordinary size for the next uploads.
+	while (m_staging.size() > 1 || (m_staging.size() == 1 && m_staging[0]->size != kStagingChunk)) {
+		destroyBuffer(*m_staging.back());
+		delete m_staging.back();
+		m_staging.pop_back();
+	}
+	m_stagingHead = 0;
 	return done;
 }
 
@@ -769,7 +835,7 @@ void GXVkPipeline::transition(GXVkImage &image, VkImageLayout to)
 	barrier.newLayout = to;
 	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = image.image;
-	barrier.subresourceRange = {image.aspect, 0, 1, 0, 1};
+	barrier.subresourceRange = {image.aspect, 0, image.levels, 0, 1};
 	vkCmdPipelineBarrier(m_cmd, from.stage, dest.stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 	image.layout = to;
 }
@@ -1154,6 +1220,337 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 }
 
 // ---------------------------------------------------------------------------
+// Draw path: textures
+// ---------------------------------------------------------------------------
+
+// How a Direct3D texture format is stored. Direct3D's bytes go to the GPU as
+// they are (the GLES backend converts most of them on the CPU first); a view
+// swizzle supplies what the format leaves out.
+struct GXVkTextureFormat {
+	VkFormat format = VK_FORMAT_UNDEFINED; // UNDEFINED: not handled, drawn magenta
+	VkComponentMapping swizzle{};          // all-identity unless channels must move
+	unsigned bytesPerPixel = 0;            // 0 for block-compressed formats
+	unsigned blockBytes = 0;               // bytes per 4x4 block, compressed formats only
+};
+
+static GXVkTextureFormat gxvkTextureFormat(D3DFORMAT format)
+{
+	const VkComponentSwizzle I = VK_COMPONENT_SWIZZLE_IDENTITY, R = VK_COMPONENT_SWIZZLE_R, G = VK_COMPONENT_SWIZZLE_G,
+	                         ONE = VK_COMPONENT_SWIZZLE_ONE, ZERO = VK_COMPONENT_SWIZZLE_ZERO;
+	switch (format) {
+	case D3DFMT_A8R8G8B8: return {VK_FORMAT_B8G8R8A8_UNORM, {I, I, I, I}, 4, 0};
+	case D3DFMT_X8R8G8B8: return {VK_FORMAT_B8G8R8A8_UNORM, {I, I, I, ONE}, 4, 0};
+	case D3DFMT_R5G6B5: return {VK_FORMAT_R5G6B5_UNORM_PACK16, {I, I, I, I}, 2, 0};
+	case D3DFMT_A4R4G4B4: return {VK_FORMAT_A4R4G4B4_UNORM_PACK16, {I, I, I, I}, 2, 0};
+	case D3DFMT_A1R5G5B5: return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, {I, I, I, I}, 2, 0};
+	case D3DFMT_X1R5G5B5: return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, {I, I, I, ONE}, 2, 0};
+	case D3DFMT_L8: return {VK_FORMAT_R8_UNORM, {R, R, R, ONE}, 1, 0};        // (L, L, L, 1)
+	case D3DFMT_A8: return {VK_FORMAT_R8_UNORM, {ZERO, ZERO, ZERO, R}, 1, 0}; // (0, 0, 0, A)
+	case D3DFMT_A8L8: return {VK_FORMAT_R8G8_UNORM, {R, R, R, G}, 2, 0};      // (L, L, L, A)
+	case D3DFMT_DXT1: return {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {I, I, I, I}, 0, 8};
+	case D3DFMT_DXT2:
+	case D3DFMT_DXT3: return {VK_FORMAT_BC2_UNORM_BLOCK, {I, I, I, I}, 0, 16};
+	case D3DFMT_DXT4:
+	case D3DFMT_DXT5: return {VK_FORMAT_BC3_UNORM_BLOCK, {I, I, I, I}, 0, 16};
+	default: return {};
+	}
+}
+
+// Fallback for a format the GPU cannot take as it is: the same pixels as
+// B8G8R8A8, with what the swizzle would have supplied written out.
+static void gxvkExpandToBGRA8(D3DFORMAT format, const uint8_t *src, size_t pixels, uint8_t *dst)
+{
+	for (size_t i = 0; i < pixels; i++, dst += 4) {
+		uint8_t r = 255, g = 0, b = 255, a = 255;
+		uint16_t v = 0;
+		switch (format) {
+		case D3DFMT_A8R8G8B8:
+		case D3DFMT_X8R8G8B8:
+			b = src[i * 4];
+			g = src[i * 4 + 1];
+			r = src[i * 4 + 2];
+			a = format == D3DFMT_X8R8G8B8 ? 255 : src[i * 4 + 3];
+			break;
+		case D3DFMT_R5G6B5:
+			memcpy(&v, src + i * 2, 2);
+			r = (uint8_t)(((v >> 11) & 31) * 255 / 31);
+			g = (uint8_t)(((v >> 5) & 63) * 255 / 63);
+			b = (uint8_t)((v & 31) * 255 / 31);
+			break;
+		case D3DFMT_A4R4G4B4:
+			memcpy(&v, src + i * 2, 2);
+			a = (uint8_t)(((v >> 12) & 15) * 17);
+			r = (uint8_t)(((v >> 8) & 15) * 17);
+			g = (uint8_t)(((v >> 4) & 15) * 17);
+			b = (uint8_t)((v & 15) * 17);
+			break;
+		case D3DFMT_A1R5G5B5:
+		case D3DFMT_X1R5G5B5:
+			memcpy(&v, src + i * 2, 2);
+			a = (format == D3DFMT_X1R5G5B5 || (v & 0x8000)) ? 255 : 0;
+			r = (uint8_t)(((v >> 10) & 31) * 255 / 31);
+			g = (uint8_t)(((v >> 5) & 31) * 255 / 31);
+			b = (uint8_t)((v & 31) * 255 / 31);
+			break;
+		case D3DFMT_L8: r = g = b = src[i]; break;
+		case D3DFMT_A8: r = g = b = 0; a = src[i]; break;
+		case D3DFMT_A8L8: r = g = b = src[i * 2]; a = src[i * 2 + 1]; break;
+		default: break; // magenta
+		}
+		dst[0] = b;
+		dst[1] = g;
+		dst[2] = r;
+		dst[3] = a;
+	}
+}
+
+bool GXVkPipeline::formatSupports(VkFormat format, VkFormatFeatureFlags features) const
+{
+	VkFormatProperties props{};
+	vkGetPhysicalDeviceFormatProperties(m_physical, format, &props);
+	return (props.optimalTilingFeatures & features) == features;
+}
+
+bool GXVkPipeline::beginUpload()
+{
+	if (m_uploading) return true;
+	VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (!gxvkOk(vkBeginCommandBuffer(m_uploadCmd, &begin), "vkBeginCommandBuffer(upload)")) return false;
+	m_uploading = true;
+	return true;
+}
+
+uint8_t *GXVkPipeline::stagingAlloc(VkDeviceSize bytes, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	const VkDeviceSize at = (m_stagingHead + 15) & ~(VkDeviceSize)15; // a multiple of every texel block size
+	if (m_staging.empty() || at + bytes > m_staging.back()->size) {
+		GXVkBuffer *chunk = new GXVkBuffer();
+		if (!createBuffer(*chunk, bytes > kStagingChunk ? bytes : kStagingChunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+			delete chunk;
+			return nullptr;
+		}
+		m_staging.push_back(chunk);
+		m_stagingHead = bytes;
+		*buffer = chunk->buffer;
+		*offset = 0;
+		return chunk->mapped;
+	}
+	m_stagingHead = at + bytes;
+	*buffer = m_staging.back()->buffer;
+	*offset = at;
+	return m_staging.back()->mapped + at;
+}
+
+// Fills the image behind a Direct3D texture from its CPU bytes, creating the
+// image if needed. Follows the GLES backend's rules for which levels count:
+//  - compressed textures come with their mip chain: every level is uploaded;
+//  - an uncompressed texture with more than one level has only level 0
+//    filled in by the engine, so the rest of a FULL chain is generated here;
+//  - an uncompressed texture with one level has one level.
+// A format this backend does not handle comes out magenta rather than failing.
+bool GXVkPipeline::uploadTexture(WebGLTexture *texture, GXVkTexture *target)
+{
+	if (texture->m_levels.empty() || !beginUpload()) return false;
+	const WebGLSurface *base = texture->m_levels[0];
+	const uint32_t width = base->m_width, height = base->m_height;
+	if (width == 0 || height == 0) return false;
+
+	GXVkTextureFormat f = gxvkTextureFormat(texture->m_format);
+	const bool compressed = f.blockBytes != 0;
+	bool generate = !compressed && texture->m_levels.size() > 1;
+	bool expand = false;
+	auto levelBytes = [&](uint32_t w, uint32_t h) -> size_t {
+		if (compressed) return (size_t)((w + 3) / 4) * ((h + 3) / 4) * f.blockBytes;
+		return (size_t)w * h * f.bytesPerPixel;
+	};
+
+	// How many of Direct3D's levels can be uploaded as they are.
+	uint32_t stored = 0;
+	if (f.format != VK_FORMAT_UNDEFINED) {
+		const uint32_t wanted = compressed ? (uint32_t)texture->m_levels.size() : 1;
+		while (stored < wanted) {
+			const WebGLSurface *level = texture->m_levels[stored];
+			if (level->m_bits.size() < levelBytes(level->m_width, level->m_height) || level->m_width == 0) break;
+			stored++;
+		}
+		VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+		if (generate) need |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+		if (!formatSupports(f.format, need)) {
+			if (compressed) stored = 0; // no software decoder here: neither target lacks BC
+			else expand = true;
+		}
+	}
+	const bool magenta = stored == 0;
+	if (magenta) {
+		static int s_logged = 0;
+		if (s_logged++ < 20) {
+			gxvkLog("MAGENTA: texture format %d (0x%x) %ux%u cannot be uploaded", (int)texture->m_format,
+			        (unsigned)texture->m_format, width, height);
+		}
+		generate = false;
+	}
+	const bool rgba8 = magenta || expand;
+	const VkFormat format = rgba8 ? VK_FORMAT_B8G8R8A8_UNORM : f.format;
+	uint32_t levels = magenta ? 1 : stored;
+	if (generate) {
+		levels = 1;
+		for (uint32_t side = width > height ? width : height; side > 1; side >>= 1) levels++;
+	}
+
+	GXVkImage &image = target->image;
+	if (image.image && (image.format != format || image.width != width || image.height != height || image.levels != levels)) {
+		destroyImage(image);
+	}
+	if (!image.image) {
+		const VkComponentMapping identity{};
+		if (!createImage(image, width, height, format,
+		                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		                 (generate ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+		                 VK_IMAGE_ASPECT_COLOR_BIT, levels, rgba8 ? &identity : &f.swizzle)) {
+			destroyImage(image);
+			return false;
+		}
+	}
+
+	// Whatever the image held is replaced; nothing recorded ahead of this in
+	// the upload buffer reads it (ensureTexture gives a texture a new image
+	// if this submission already drew with the old contents).
+	auto barrier = [&](uint32_t firstLevel, uint32_t count, VkImageLayout from, VkImageLayout to) {
+		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		b.oldLayout = from;
+		b.newLayout = to;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = image.image;
+		b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, firstLevel, count, 0, 1};
+		VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		if (from == VK_IMAGE_LAYOUT_UNDEFINED) {
+			srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		} else {
+			b.srcAccessMask = from == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+		}
+		if (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+			dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		} else {
+			b.dstAccessMask = to == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+		}
+		vkCmdPipelineBarrier(m_uploadCmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+	};
+	barrier(0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	const uint32_t copied = generate || magenta ? 1 : stored;
+	for (uint32_t i = 0; i < copied; i++) {
+		const WebGLSurface *level = texture->m_levels[i];
+		const uint32_t w = level->m_width, h = level->m_height;
+		const size_t bytes = rgba8 ? (size_t)w * h * 4 : levelBytes(w, h);
+		VkBuffer staging = VK_NULL_HANDLE;
+		VkDeviceSize at = 0;
+		uint8_t *texels = stagingAlloc(bytes, &staging, &at);
+		if (!texels) return false;
+		if (magenta) gxvkExpandToBGRA8(D3DFMT_UNKNOWN, nullptr, (size_t)w * h, texels);
+		else if (expand) gxvkExpandToBGRA8(texture->m_format, level->m_bits.data(), (size_t)w * h, texels);
+		else memcpy(texels, level->m_bits.data(), bytes);
+		VkBufferImageCopy region{};
+		region.bufferOffset = at;
+		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+		region.imageExtent = {w, h, 1};
+		vkCmdCopyBufferToImage(m_uploadCmd, staging, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	}
+
+	if (generate) {
+		// Each level is a linear-filtered half of the one above, as
+		// glGenerateMipmap produces.
+		int32_t w = (int32_t)width, h = (int32_t)height;
+		for (uint32_t i = 1; i < levels; i++) {
+			const int32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+			barrier(i - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			VkImageBlit blit{};
+			blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
+			blit.srcOffsets[1] = {w, h, 1};
+			blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+			blit.dstOffsets[1] = {nw, nh, 1};
+			vkCmdBlitImage(m_uploadCmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image,
+			               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+			w = nw;
+			h = nh;
+		}
+		if (levels > 1) barrier(0, levels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		barrier(levels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	} else {
+		barrier(0, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
+	image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	return true;
+}
+
+// The image behind a Direct3D texture, up to date with its CPU bytes.
+GXVkTexture *GXVkPipeline::ensureTexture(WebGLTexture *texture)
+{
+	GLTextureState &state = texture->m_gl;
+	GXVkTexture *target = (GXVkTexture *)state.backend;
+	if (target && state.dirty && target->usedSubmit == m_submitSerial) {
+		// Draws already recorded sample the old contents, and uploads run
+		// ahead of every draw: leave those draws their image, take a new one.
+		m_retiredTextures.push_back(target);
+		target = nullptr;
+	}
+	if (!target) {
+		target = new GXVkTexture();
+		state.backend = target;
+		state.dirty = true;
+	}
+	if (state.dirty) {
+		uploadTexture(texture, target); // logs if it fails; not retried every draw
+		state.dirty = false;
+	}
+	if (!target->image.view) return nullptr;
+	target->usedSubmit = m_submitSerial;
+	return target;
+}
+
+// Direct3D sampler state for a stage, with the GLES backend's reading of it:
+// no mip filtering unless the texture has levels and a mip filter is set,
+// BORDER treated as CLAMP, anisotropic treated as linear.
+VkSampler GXVkPipeline::getSampler(WebGLDevice *dev, unsigned stage, bool hasMips)
+{
+	const DWORD minFilter = dev->getStageState(stage, D3DTSS_MINFILTER);
+	const DWORD magFilter = dev->getStageState(stage, D3DTSS_MAGFILTER);
+	const DWORD mipFilter = dev->getStageState(stage, D3DTSS_MIPFILTER);
+	const DWORD addressU = dev->getStageState(stage, D3DTSS_ADDRESSU);
+	const DWORD addressV = dev->getStageState(stage, D3DTSS_ADDRESSV);
+	const bool mips = hasMips && mipFilter != D3DTEXF_NONE;
+	const uint32_t key = (uint32_t)((minFilter == D3DTEXF_POINT ? 1 : 0) | (magFilter == D3DTEXF_POINT ? 2 : 0) |
+	                                (mips ? 4 : 0) | (mips && mipFilter == D3DTEXF_POINT ? 8 : 0) |
+	                                ((addressU & 7) << 4) | ((addressV & 7) << 7));
+	const auto found = m_samplers.find(key);
+	if (found != m_samplers.end()) return found->second;
+
+	auto address = [](DWORD mode) {
+		switch (mode) {
+		case D3DTADDRESS_MIRROR: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+		case D3DTADDRESS_CLAMP:
+		case D3DTADDRESS_BORDER: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+		}
+	};
+	VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+	info.minFilter = minFilter == D3DTEXF_POINT ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+	info.magFilter = magFilter == D3DTEXF_POINT ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+	info.mipmapMode = mips && mipFilter != D3DTEXF_POINT ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	info.addressModeU = address(addressU);
+	info.addressModeV = address(addressV);
+	info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	// Without mip filtering only the base level is ever read. 0.25 keeps the
+	// choice between the min and mag filters working, as Vulkan specifies.
+	info.maxLod = mips ? VK_LOD_CLAMP_NONE : 0.25f;
+	VkSampler sampler = VK_NULL_HANDLE;
+	gxvkOk(vkCreateSampler(m_device, &info, nullptr, &sampler), "vkCreateSampler");
+	m_samplers[key] = sampler;
+	return sampler;
+}
+
+// ---------------------------------------------------------------------------
 // Draw path: per-draw state
 // ---------------------------------------------------------------------------
 
@@ -1330,9 +1727,14 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		return;
 	}
 	if (stride == 0) stride = (unsigned)desc.layout.stride;
-	if (desc.stageReadsTexture[0] || desc.stageReadsTexture[1]) {
-		notYet("textured draw");
-		return;
+	GXVkTexture *textures[2] = {nullptr, nullptr};
+	VkSampler samplers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	for (int s = 0; s < 2; s++) {
+		if (!desc.stageReadsTexture[s]) continue;
+		WebGLTexture *texture = dev->getTexture2D(s);
+		textures[s] = ensureTexture(texture);
+		samplers[s] = textures[s] ? getSampler(dev, s, texture->m_levels.size() > 1) : VK_NULL_HANDLE;
+		if (!samplers[s]) return; // already logged where it failed
 	}
 	GXVkProgram *program = getProgram(desc);
 	if (!program->vs) return;
@@ -1348,6 +1750,20 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	applyDynamicState(dev, primType);
 	applyBlocks(dev, desc);
 	applyVertexInput(desc.layout, fvf, stride);
+	for (int s = 0; s < 2; s++) {
+		if (!textures[s]) continue;
+		const VkImageView view = textures[s]->image.view;
+		if (m_bound.textureView[s] == view && m_bound.textureSampler[s] == samplers[s]) continue;
+		const VkDescriptorImageInfo image{samplers[s], view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+		write.dstBinding = (uint32_t)(gxff::kBindTex0 + s);
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo = &image;
+		m_pushDescriptorSet(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 1, 1, &write);
+		m_bound.textureView[s] = view;
+		m_bound.textureSampler[s] = samplers[s];
+	}
 
 	// The world matrix changes on nearly every draw: a push constant.
 	if (!desc.layout.xyzrhw) {
