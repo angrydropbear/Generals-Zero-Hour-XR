@@ -9,6 +9,7 @@
 
 #include <d3d8.h>
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,11 @@
 #include <vector>
 
 #include "d3d8gles.h"
+#include "gxvk_host.h"
+#include "XrVkHost.h" // the XR host's real Vulkan shaders and quad state
+
+#define VK_NO_PROTOTYPES // only the types: every call goes through a function fetched at run time
+#include <vulkan/vulkan.h>
 
 extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int *width, int *height);
 extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height);
@@ -197,6 +203,75 @@ static void expectPixelNear(const Frame &frame, const char *name, int x, int y, 
 		ok = ok && (a > b ? a - b : b - a) <= slack;
 	}
 	check(ok, "%s: pixel (%d,%d) is %08X, expected %08X +-%d", name, x, y, got, rgba, slack);
+}
+
+// An image given to gxvk_HostBeginEye, as stored.
+static Frame captureEye(void *image, const char *name)
+{
+	Frame frame;
+	int w = 0, h = 0;
+	frame.rgba.resize((size_t)kMaxFramePixels * 4);
+	const bool ok = gxvk_ReadEyeImage(image, frame.rgba.data(), (int)frame.rgba.size(), &w, &h) && w > 0 && h > 0;
+	check(ok, "%s: eye image readback", name);
+	if (!ok) {
+		frame.rgba.assign(4, 0);
+		frame.width = frame.height = 1;
+		return frame;
+	}
+	frame.rgba.resize((size_t)w * h * 4);
+	frame.width = w;
+	frame.height = h;
+	const std::string path = g_outDir + "/" + name + ".png";
+	check(writePng(path, frame.rgba, w, h), "%s: write %s", name, path.c_str());
+	return frame;
+}
+
+// ---- The device, made the way an OpenXR runtime makes it --------------------
+
+// Stand-ins for xrCreateVulkanInstanceKHR and friends: the backend hands over
+// its create-info and gets the handle back.
+struct DeviceHooks {
+	PFN_vkGetInstanceProcAddr get = nullptr;
+	VkInstance instance = VK_NULL_HANDLE;
+	int instances = 0, choices = 0, devices = 0;
+};
+static int hookCreateInstance(void *user, void *getInstanceProcAddr, const void *createInfo, void **instance)
+{
+	DeviceHooks *hooks = (DeviceHooks *)user;
+	hooks->instances++;
+	hooks->get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+	const auto create = (PFN_vkCreateInstance)hooks->get(VK_NULL_HANDLE, "vkCreateInstance");
+	const VkResult result = create((const VkInstanceCreateInfo *)createInfo, nullptr, &hooks->instance);
+	*instance = hooks->instance;
+	return (int)result;
+}
+static int hookPhysicalDevice(void *user, void *instance, void **physicalDevice)
+{
+	DeviceHooks *hooks = (DeviceHooks *)user;
+	hooks->choices++;
+	const auto enumerate = (PFN_vkEnumeratePhysicalDevices)hooks->get((VkInstance)instance, "vkEnumeratePhysicalDevices");
+	const auto properties =
+		(PFN_vkGetPhysicalDeviceProperties)hooks->get((VkInstance)instance, "vkGetPhysicalDeviceProperties");
+	uint32_t count = 0;
+	enumerate((VkInstance)instance, &count, nullptr);
+	std::vector<VkPhysicalDevice> all(count);
+	enumerate((VkInstance)instance, &count, all.data());
+	if (!count) return (int)VK_ERROR_INITIALIZATION_FAILED;
+	VkPhysicalDevice chosen = all[0];
+	for (VkPhysicalDevice each : all) {
+		VkPhysicalDeviceProperties props{};
+		properties(each, &props);
+		if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) chosen = each;
+	}
+	*physicalDevice = chosen;
+	return (int)VK_SUCCESS;
+}
+static int hookCreateDevice(void *user, void *, void *physicalDevice, const void *createInfo, void **device)
+{
+	DeviceHooks *hooks = (DeviceHooks *)user;
+	hooks->devices++;
+	const auto create = (PFN_vkCreateDevice)hooks->get(hooks->instance, "vkCreateDevice");
+	return (int)create((VkPhysicalDevice)physicalDevice, (const VkDeviceCreateInfo *)createInfo, nullptr, (VkDevice *)device);
 }
 
 // ---- Cases -----------------------------------------------------------------
@@ -942,6 +1017,260 @@ static void caseXRSplit(IDirect3DDevice8 *dev)
 	expectPixel(after, "xr-split-after", 400, 150, 0x303030FF);
 }
 
+// ---- The XR host's own drawing ---------------------------------------------
+
+static const int kHostEye = 256;
+static const int kFormatSRGB = 43; // VK_FORMAT_R8G8B8A8_SRGB, what the host asks an OpenXR runtime for
+static void *g_hostEye = nullptr;  // stands in for a swapchain image
+
+// Column-major, as the host's matrices are: scale then move, in OpenGL clip space.
+static void placeMatrix(float *m, float sx, float sy, float tx, float ty)
+{
+	memset(m, 0, 16 * sizeof(float));
+	m[0] = sx;
+	m[5] = sy;
+	m[10] = m[15] = 1.0f;
+	m[12] = tx;
+	m[13] = ty;
+}
+
+static void hostSetup()
+{
+	check(g_xrVk.buildPrograms(), "host: every program compiles");
+	// The host's quad (buildQuadResources): one unit wide, as tall as the game frame's shape.
+	const float halfW = 0.5f, halfH = halfW * (float)kHeight / (float)kWidth;
+	const float quad[] = {
+		-halfW, -halfH, 0.0f, 0.0f, 0.0f, halfW, -halfH, 0.0f, 1.0f, 0.0f, halfW,  halfH, 0.0f, 1.0f, 1.0f,
+		-halfW, -halfH, 0.0f, 0.0f, 0.0f, halfW, halfH,  0.0f, 1.0f, 1.0f, -halfW, halfH, 0.0f, 0.0f, 1.0f,
+	};
+	g_xrVk.quadMesh = gxvk_HostMesh(0, quad, sizeof(quad), nullptr, 0);
+	const float triangle[] = {-0.5f, -0.4f, 0.0f, 0.5f, -0.4f, 0.0f, 0.0f, 0.5f, 0.0f};
+	g_xrVk.triangleMesh = gxvk_HostMesh(0, triangle, sizeof(triangle), nullptr, 0);
+	check(g_xrVk.quadMesh && g_xrVk.triangleMesh, "host: meshes");
+	g_hostEye = gxvk_TestEyeImage(kFormatSRGB, kHostEye, kHostEye);
+	check(g_hostEye != nullptr, "host: an image to draw an eye into");
+}
+
+// Everything the host draws around the game image, into one eye.
+static void caseHost(IDirect3DDevice8 *dev)
+{
+	const char *n = "host-eye";
+	const float aspect = (float)kHeight / (float)kWidth;
+
+	// A game frame to show: red top left, green bottom right.
+	beginFrame(dev, 0xFF204080);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetTexture(0, nullptr);
+	const ScreenVertex red[4] = {{0, 0, 0.5f, 1, 0xFFFF0000}, {320, 0, 0.5f, 1, 0xFFFF0000}, {0, 180, 0.5f, 1, 0xFFFF0000}, {320, 180, 0.5f, 1, 0xFFFF0000}};
+	const ScreenVertex green[4] = {{320, 180, 0.5f, 1, 0xFF00FF00}, {640, 180, 0.5f, 1, 0xFF00FF00}, {320, 360, 0.5f, 1, 0xFF00FF00}, {640, 360, 0.5f, 1, 0xFF00FF00}};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, red, sizeof(ScreenVertex));
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, green, sizeof(ScreenVertex));
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	endFrame(dev, "host-game");
+	check(d3d8gles_GetGameTexture() == GXVK_HOST_IMAGE_COMPOSED, "%s: the game frame has a name the host can draw", n);
+
+	// A panel texture of the host's own: row 0 white, the rest blue.
+	uint8_t texels[4 * 4 * 4];
+	for (int i = 0; i < 16; i++) {
+		const bool first = i < 4;
+		texels[i * 4 + 0] = texels[i * 4 + 1] = first ? 255 : 0;
+		texels[i * 4 + 2] = texels[i * 4 + 3] = 255;
+	}
+	const unsigned panel = gxvk_HostTexture(0, 4, 4, texels, 1);
+	check(panel != 0, "%s: a host texture", n);
+	check(gxvk_HostTexture(panel, 4, 4, texels, 1) == panel, "%s: refilling a host texture keeps its name", n);
+
+	const float transparent[4] = {0, 0, 0, 0};
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+	XrVkHost &vk = g_xrVk;
+	auto uniforms = [&](int layer, float px, float py, float pz, float pw) {
+		vk.q.i[0] = layer;
+		vk.q.i[1] = -1;
+		const float pointer[4] = {px, py, pz, pw}, whole[4] = {0, 0, 1, 1};
+		memcpy(vk.q.a, pointer, sizeof(pointer));
+		memcpy(vk.q.b, whole, sizeof(whole));
+	};
+
+	// The game frame on the middle half of the eye (columns and rows 64..192),
+	// with the pointer at three quarters across and up.
+	placeMatrix(vk.q.mvp, 1.0f, 1.0f / aspect, 0, 0);
+	uniforms(0, 0.75f, 0.75f, 1, 0);
+	vk.texture = d3d8gles_GetGameTexture();
+	vk.blend = GXVK_HOST_BLEND_OFF;
+	vk.depth = true;
+	vk.drawQuad();
+
+	// A draw whose texture is missing is left out, not drawn with whatever is bound.
+	placeMatrix(vk.q.mvp, 0.4f, 0.2f / (0.5f * aspect), 0.7f, 0.7f);
+	uniforms(0, 0, 0, 0, 0);
+	vk.texture = 0;
+	vk.drawQuad();
+	// The editing outline in the same place: texture-free, a fifth of the quad on each side.
+	uniforms(7, 0.2f, 0.2f, 0, 0);
+	vk.depth = false;
+	vk.drawQuad();
+
+	// A painted panel, top left: columns and rows 12.8..64.
+	placeMatrix(vk.q.mvp, 0.4f, 0.2f / (0.5f * aspect), -0.7f, 0.7f);
+	uniforms(6, 0, 0, 0, 0);
+	vk.texture = panel;
+	vk.blend = GXVK_HOST_BLEND_OVER;
+	vk.drawQuad();
+
+	// The fade veil at half strength, bottom right.
+	placeMatrix(vk.q.mvp, 0.4f, 0.2f / (0.5f * aspect), 0.7f, -0.7f);
+	uniforms(10, 0.5f, 0, 0, 0);
+	vk.drawQuad();
+	vk.blend = GXVK_HOST_BLEND_OFF;
+	vk.depth = true;
+
+	// The fallback triangle below the game frame, the diorama's program above it.
+	float mvp[16];
+	placeMatrix(mvp, 0.2f, 0.2f, 0, -0.75f);
+	vk.drawMesh(vk.triangle, vk.triangleMesh, 3, mvp);
+	{
+		// Position, normal (straight at the light), colour.
+		const float lit[] = {-0.5f, -0.4f, 0, -0.5f, -0.7f, 1, 0.25f, 0.5f, 0.75f, 0.5f, -0.4f, 0, -0.5f, -0.7f, 1, 0.25f, 0.5f, 0.75f,
+		                     0.0f,  0.5f,  0, -0.5f, -0.7f, 1, 0.25f, 0.5f, 0.75f};
+		XrVkConstants constants{};
+		placeMatrix(constants.mvp, 0.2f, 0.2f, 0, 0.75f);
+		GXVkHostDraw draw{};
+		draw.program = vk.diorama;
+		draw.vertices = lit;
+		draw.vertexBytes = sizeof(lit);
+		draw.count = 3;
+		draw.constants = &constants;
+		draw.constantBytes = sizeof(constants);
+		draw.depthTest = GXVK_HOST_DEPTH_LEQUAL;
+		draw.depthWrite = draw.colorWrite = 1;
+		gxvk_HostDraw(&draw);
+	}
+
+	// Hands, as XrHandRender.h draws them. Each vertex: position, then the
+	// capsule it belongs to (here: always well inside one).
+	auto billboard = [](float *out, float x0, float y0, float x1, float y1, float z) {
+		const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+		for (int i = 0; i < 6; i++) {
+			const float vertex[7] = {corners[i][0], corners[i][1], z, 0.5f, 0.0f, 1.0f, 0.1f};
+			memcpy(out + i * 7, vertex, sizeof(vertex));
+		}
+	};
+	auto hand = [&](const float *vertices, int count, int first, int drawn, const float *color, const float *params, int blend,
+	                int depthTest, bool depthWrite, bool colorWrite) {
+		XrVkConstants constants{};
+		placeMatrix(constants.mvp, 1, 1, 0, 0);
+		memcpy(constants.a, color, 4 * sizeof(float));
+		memcpy(constants.b, params, 4 * sizeof(float));
+		GXVkHostDraw draw{};
+		draw.program = vk.hand;
+		draw.vertices = vertices;
+		draw.vertexBytes = count * 7 * (int)sizeof(float);
+		draw.first = first;
+		draw.count = drawn;
+		draw.constants = &constants;
+		draw.constantBytes = sizeof(constants);
+		draw.blend = blend;
+		draw.depthTest = depthTest;
+		draw.depthWrite = depthWrite;
+		draw.colorWrite = colorWrite;
+		gxvk_HostDraw(&draw);
+	};
+	// Ghost: two bones that overlap, the second one behind. Depth first, then
+	// colour only where a bone is the nearest, so the overlap is tinted once.
+	float ghost[12 * 7];
+	billboard(ghost, -0.9f, -0.9f, -0.5f, -0.5f, 0.0f);
+	billboard(ghost + 6 * 7, -0.8f, -0.8f, -0.4f, -0.4f, 0.5f);
+	const float none[4] = {0, 0, 0, 0}, tint[4] = {0.10f, 0.26f, 0.34f, 0.42f}, ghostParams[4] = {0.0005f, 0.0012f, 0.5f, 1.0f};
+	gxvk_HostClearDepth();
+	hand(ghost, 12, 0, 12, none, ghostParams, GXVK_HOST_BLEND_OFF, GXVK_HOST_DEPTH_LESS, true, false);
+	hand(ghost, 12, 0, 6, tint, ghostParams, GXVK_HOST_BLEND_OVER, GXVK_HOST_DEPTH_EQUAL, false, true);
+	hand(ghost, 12, 6, 6, tint, ghostParams, GXVK_HOST_BLEND_OVER, GXVK_HOST_DEPTH_EQUAL, false, true);
+	// Cutout: a hole through whatever is there, here the game frame's green.
+	float cutout[6 * 7];
+	billboard(cutout, 0.3f, -0.45f, 0.45f, -0.3f, 0.0f);
+	const float black[4] = {0, 0, 0, 1}, cutParams[4] = {0.009f, 0.021f, 0.002f, 0.0f};
+	hand(cutout, 6, 0, 6, black, cutParams, GXVK_HOST_BLEND_CUT, GXVK_HOST_DEPTH_OFF, false, true);
+	gxvk_HostEndEye();
+
+	const Frame eye = captureEye(g_hostEye, n);
+	check(eye.width == kHostEye && eye.height == kHostEye, "%s: %dx%d", n, kHostEye, kHostEye);
+	// The game frame, upright: colours come back as they went in (display
+	// values to linear in the shader, encoded again by the sRGB image).
+	expectPixelNear(eye, n, 96, 96, 0xFF0000FF);    // red, top left
+	expectPixelNear(eye, n, 144, 144, 0x00FF00FF);  // green, bottom right
+	expectPixelNear(eye, n, 176, 80, 0x204080FF);   // the clear colour, top right
+	expectPixelNear(eye, n, 96, 160, 0x204080FF);   // and bottom left
+	expectPixelNear(eye, n, 160, 96, 0x050505FF);   // the pointer's dark disc, three quarters across and up
+	expectPixel(eye, n, 20, 128, 0x00000000);       // beside the game frame: nothing, transparent
+	// The outline: orange near its edge, nothing in the middle (and no trace of the draw without a texture).
+	expectPixelNear(eye, n, 195, 38, 0xFFA61FFF);
+	expectPixel(eye, n, 217, 38, 0x00000000);
+	// The panel: its row 0 is its bottom edge.
+	expectPixelNear(eye, n, 38, 61, 0xFFFFFFFF);
+	expectPixelNear(eye, n, 38, 30, 0x0000FFFF);
+	expectPixelNear(eye, n, 217, 217, 0x00000080);  // the veil over nothing: half covered
+	expectPixelNear(eye, n, 128, 226, 0xBCAACBFF, 6); // the triangle's middle: (0.5, 0.4, 0.6) linear
+	expectPixelNear(eye, n, 128, 35, 0x89BCE1FF);   // the lit colour (0.25, 0.5, 0.75) linear, fully lit
+	expectPixelNear(eye, n, 44, 211, 0x598C9E6B);   // ghost hand where the bones overlap: tinted once
+	expectPixelNear(eye, n, 70, 185, 0x5D92B6FF);   // the far bone alone, over the game frame's clear colour
+	expectPixel(eye, n, 176, 176, 0x00000000);      // the cutout: a hole in the game frame
+
+	gxvk_HostDeleteTexture(panel);
+}
+
+// What the host's quad shader makes of a pixel of a premultiplied game image.
+static uint32_t shownFromWorld(uint32_t rgba)
+{
+	const float alpha = (float)(rgba & 0xFF) / 255.0f;
+	if (alpha < 0.001f) return 0;
+	uint32_t out = rgba & 0xFF;
+	for (int shift = 24; shift >= 8; shift -= 8) {
+		float c = (float)((rgba >> shift) & 0xFF) / 255.0f / alpha;
+		c = c < 0 ? 0 : c > 1 ? 1 : c;
+		const float linear = (c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f)) * alpha;
+		const float stored = linear <= 0.0031308f ? linear * 12.92f : 1.055f * powf(linear, 1.0f / 2.4f) - 0.055f;
+		out |= (uint32_t)(stored * 255.0f + 0.5f) << shift;
+	}
+	return out;
+}
+
+// The stereo world image as the host shows it: one full-eye quad per eye,
+// straight from the two-layer image. Called while a stereo frame is current.
+static void hostStereoCheck(const Frame &left, const Frame &right)
+{
+	const float aspect = (float)kHeight / (float)kWidth, transparent[4] = {0, 0, 0, 0};
+	check(d3d8gles_XRStereoTexture(0) == GXVK_HOST_IMAGE_STEREO && d3d8gles_XRStereoTexture(1) == GXVK_HOST_IMAGE_STEREO,
+	      "host-stereo: the eye images have a name the host can draw");
+	XrVkHost &vk = g_xrVk;
+	for (int eye = 0; eye < 2; eye++) {
+		const char *n = eye ? "host-stereo-right" : "host-stereo-left";
+		check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+		placeMatrix(vk.q.mvp, 2.0f, 2.0f / aspect, 0, 0);
+		vk.q.i[0] = 3;
+		vk.q.i[1] = eye;
+		const float nothing[4] = {0, 0, 0, 0}, whole[4] = {0, 0, 1, 1};
+		memcpy(vk.q.a, nothing, sizeof(nothing));
+		memcpy(vk.q.b, whole, sizeof(whole));
+		vk.texture = d3d8gles_XRStereoTexture(eye);
+		vk.blend = GXVK_HOST_BLEND_OVER;
+		vk.depth = false;
+		vk.drawQuad();
+		gxvk_HostEndEye();
+		const Frame shown = captureEye(g_hostEye, n);
+		const Frame &world = eye ? right : left;
+		// The world image pixel for pixel: colour divided by coverage, made
+		// linear, multiplied by coverage again, and encoded by the sRGB image.
+		const int points[][2] = {{120, 128}, {160, 128}, {160, 105}, {160, 95}, {80, 128}, {70, 128},
+		                         {30, 128},  {128, 10},  {201, 105}, {201, 99}, {212, 128}};
+		for (const auto &p : points) expectPixelNear(shown, n, p[0], p[1], shownFromWorld(world.at(p[0], p[1])));
+	}
+	g_xrVk.q.i[1] = -1;
+}
+
 struct WorldVertex {
 	float x, y, z;
 	D3DCOLOR color;
@@ -1096,6 +1425,7 @@ static void caseXRStereo(IDirect3DDevice8 *dev)
 	const Frame l = captureXR(3, "xr-stereo-left");
 	const Frame r = captureXR(4, "xr-stereo-right");
 	check(l.width == kEye && l.height == kEye && r.width == kEye && r.height == kEye, "%s: eye images %dx%d", n, kEye, kEye);
+	hostStereoCheck(l, r);
 
 	// The flat frame, through the game's camera: x by 2/(z+200), 320 pixels a unit.
 	expectPixel(flat, n, 100, 180, 0x00FF00FF);
@@ -1185,6 +1515,17 @@ int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
 
+	// The device first, handed over the way an OpenXR runtime would make it;
+	// Direct3D then finds it there.
+	DeviceHooks hooked;
+	const GXVkDeviceHooks hooks = {&hooked, hookCreateInstance, hookPhysicalDevice, hookCreateDevice};
+	GXVkDeviceInfo deviceInfo{};
+	check(gxvk_CreateDevice(&hooks, &deviceInfo), "device: made ahead of Direct3D through the host's hooks");
+	check(hooked.instances == 1 && hooked.choices == 1 && hooked.devices == 1, "device: each hook called once (%d %d %d)",
+	      hooked.instances, hooked.choices, hooked.devices);
+	check(deviceInfo.instance == (void *)hooked.instance && deviceInfo.physicalDevice && deviceInfo.device,
+	      "device: handles reported back");
+
 	IDirect3D8 *d3d = Direct3DCreate8_GLES(D3D_SDK_VERSION);
 	if (!d3d) {
 		fprintf(stderr, "Direct3DCreate8_GLES returned null\n");
@@ -1205,6 +1546,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	check(hooked.instances == 1 && hooked.devices == 1, "device: Direct3D adopted it instead of making another");
+	hostSetup();
+
 	caseClear(dev);
 	caseScreenSpace(dev);
 	caseLitDepth(dev);
@@ -1212,6 +1556,7 @@ int main(int argc, char **argv)
 	caseTextures(dev);
 	caseRenderTargets(dev);
 	caseShroud(dev);
+	caseHost(dev);
 	caseXRSplit(dev);
 	caseXRStereo(dev);
 

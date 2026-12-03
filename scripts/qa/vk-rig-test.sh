@@ -27,7 +27,7 @@ mkdir -p "$out"
 # which avoids needing import libraries built for this compiler.
 "$cxx" -std=c++20 -O1 -g -Wall -Wno-unknown-pragmas \
 	-DGX_NO_GLES -DGX_VULKAN -DGXVK_GLSLANG \
-	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" \
+	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" -I "$root/GeneralsMD/Code/Main" \
 	"$layer/src/d3d8gles.cpp" "$root/scripts/qa/vk-rig-test.cpp" \
 	"$sdk/Bin/glslang.dll" "$sdk/Bin/glslang-default-resource-limits.dll" \
 	-static-libgcc -static-libstdc++ \

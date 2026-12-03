@@ -48,6 +48,7 @@
 #include "XRWorldElision.h"
 #include "XRStereoPolicy.h"
 #include "XRHandShadowShader.h" // GX_XR_HAND_SHADOW_CAPSULES
+#include "gxvk_host.h"
 
 #include <cmath>
 #include <cstdarg>
@@ -383,11 +384,20 @@ public:
 	unsigned xrOrdinarySkipped() const override { return m_xrElision.publishedSkipped; }
 	bool beginXRUI(bool elideWorldCopy) override;
 	bool xrSplitReady() const override { return m_xrSplitReady; }
-	// Nothing can show a Vulkan image yet: the XR host is an OpenGL ES session
-	// and reads these as GL texture names. They stay 0 ("not available") until
-	// the host has a Vulkan session; the rig reads the images through
-	// readXRImage instead.
-	GXImageHandle imageHandle(GXImage, int) const override { return 0; }
+	// The images as names for gxvk_HostDraw (gxvk_host.h); 0 while one is not
+	// valid. Only a host with a Vulkan session can use them: an OpenGL ES host
+	// would take them for GL texture names, and it is never given this backend.
+	GXImageHandle imageHandle(GXImage which, int eye) const override
+	{
+		if (!xrImage(which, eye, nullptr)) return 0;
+		switch (which) {
+		case GXImage::Composed: return GXVK_HOST_IMAGE_COMPOSED;
+		case GXImage::World: return GXVK_HOST_IMAGE_WORLD;
+		case GXImage::UI: return GXVK_HOST_IMAGE_UI;
+		case GXImage::Stereo: return GXVK_HOST_IMAGE_STEREO;
+		}
+		return 0;
+	}
 	// The shroud folded into the base draw: the engine names the texture and
 	// its world-to-UV mapping once per scene, then marks the draws to fold.
 	void setShroudTexture(WebGLTexture *tex, const float *worldToUV) override
@@ -427,6 +437,21 @@ public:
 	// if that image is not available now (the same rule the host will see).
 	bool readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
+
+	// ---- The XR host (gxvk_host.h, vk_host.cpp) ----------------------------
+	bool createDeviceNow(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info);
+	unsigned hostProgram(const char *vertex, const char *fragment, const int *attributeFloats, int attributeCount);
+	unsigned hostTexture(unsigned name, int width, int height, const unsigned char *rgba, bool mipmaps);
+	void hostDeleteTexture(unsigned name);
+	unsigned hostMesh(unsigned name, const void *vertices, int vertexBytes, const uint32_t *indices, int indexCount);
+	void hostDeleteMesh(unsigned name);
+	bool hostBeginEye(VkImage image, VkFormat format, int width, int height, const float *clear);
+	void hostDraw(const GXVkHostDraw &draw);
+	void hostClearDepth();
+	void hostEndEye();
+	void hostForgetImages();
+	VkImage testEyeImage(VkFormat format, int width, int height);
+	bool readEyeImage(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned programCount() const { return (unsigned)m_programs.size(); }
 	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
 	unsigned drawCount() const { return m_draws; }
@@ -437,6 +462,11 @@ private:
 	bool createInstance();
 	bool pickPhysicalDevice();
 	bool createDevice();
+	// Which of the images the host may be given is valid now, and for the
+	// stereo image which layer is that eye's. One rule for imageHandle and
+	// readXRImage.
+	const GXVkImage *xrImage(GXImage which, int eye, uint32_t *layer) const;
+	void writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height);
 	bool createBackbuffer(uint32_t width, uint32_t height);
 	void destroyBackbuffer();
 	bool createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,
@@ -530,6 +560,11 @@ private:
 	VkSampler m_shroudSampler = VK_NULL_HANDLE;
 
 	bool m_ready = false;
+	// The instance and device exist. They may be made ahead of everything
+	// else (createDeviceNow), by whoever m_hooks names.
+	bool m_deviceReady = false;
+	GXVkDeviceHooks m_hooks{};
+	float m_anisotropy = 1.0f; // the most the device filters with; 1 = not at all
 	unsigned m_notYetCalls = 0;
 	unsigned m_frame = 0;
 	unsigned m_draws = 0;
@@ -645,6 +680,41 @@ private:
 	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
 	bool m_decorFailed = false, m_handFailed = false;
 
+	// The XR host's own drawing (vk_host.cpp).
+	struct HostProgram {
+		VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+		VkVertexInputAttributeDescription attributes[4]{};
+		uint32_t attributeCount = 0, stride = 0;
+		bool sampler2D = false, samplerArray = false; // what its texture must be
+	};
+	struct HostMesh {
+		GXVkBuffer *vertices = nullptr, *indices = nullptr;
+		uint32_t indexCount = 0;
+	};
+	// A swapchain image, or one of the rig's stand-ins (then memory is ours).
+	struct HostEye {
+		GXVkImage image;
+		bool own = false;
+	};
+	bool createHostResources();
+	VkPipeline hostPipeline(unsigned program, int blend, bool colorWrite, VkFormat format);
+	GXVkImage *hostSampled(unsigned texture, VkSampler *sampler);
+	VkDescriptorSetLayout m_hostSetLayout = VK_NULL_HANDLE;
+	VkPipelineLayout m_hostLayout = VK_NULL_HANDLE;
+	VkSampler m_hostLinear = VK_NULL_HANDLE, m_hostTrilinear = VK_NULL_HANDLE;
+	bool m_hostFailed = false;
+	std::vector<HostProgram> m_hostPrograms; // a program's name is its index + 1
+	std::unordered_map<unsigned, GXVkTexture *> m_hostTextures;
+	std::unordered_map<unsigned, HostMesh> m_hostMeshes;
+	unsigned m_hostTextureNext = 1, m_hostMeshNext = 1;
+	std::unordered_map<uint64_t, VkPipeline> m_hostPipelines;
+	std::unordered_map<uint64_t, HostEye> m_hostEyes; // by VkImage
+	GXVkImage m_hostDepth;
+	bool m_hostInPass = false;
+	HostEye *m_hostEye = nullptr; // the one being drawn
+	unsigned m_hostEyesDrawn = 0;
+	int m_hostCaptureDue = 0; // eyes still to be written out after a capture frame
+
 	// The texture draws go to; null for the backbuffer.
 	GXVkTexture *m_target = nullptr;
 	// Depth-stencil for texture targets, one per size, shared by every texture
@@ -714,7 +784,12 @@ bool GXVkPipeline::createInstance()
 			info.pNext = &messenger; // also covers instance creation itself
 		}
 	}
-	if (!gxvkOk(vkCreateInstance(&info, nullptr, &m_instance), "vkCreateInstance")) return false;
+	// An OpenXR runtime creates the instance itself, adding what it needs.
+	const VkResult created = m_hooks.createInstance ?
+		(VkResult)m_hooks.createInstance(m_hooks.user, reinterpret_cast<void *>(vkGetInstanceProcAddr), &info,
+		                                 reinterpret_cast<void **>(&m_instance)) :
+		vkCreateInstance(&info, nullptr, &m_instance);
+	if (!gxvkOk(created, m_hooks.createInstance ? "the host's instance creation" : "vkCreateInstance")) return false;
 	if (const char *missing = gxvkLoadInstanceFunctions(m_instance)) {
 		gxvkLog("the Vulkan instance has no %s", missing);
 		return false;
@@ -724,16 +799,26 @@ bool GXVkPipeline::createInstance()
 		auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(m_instance, "vkCreateDebugUtilsMessengerEXT");
 		if (create) create(m_instance, &messenger, nullptr, &m_messenger);
 	}
-	gxvkLog("instance created (validation %s)", validation ? "ON" : "off");
+	gxvkLog("instance created%s (validation %s)", m_hooks.createInstance ? " by the host" : "", validation ? "ON" : "off");
 	return true;
 }
 
 bool GXVkPipeline::pickPhysicalDevice()
 {
 	uint32_t count = 0;
-	vkEnumeratePhysicalDevices(m_instance, &count, nullptr);
-	std::vector<VkPhysicalDevice> devices(count);
-	vkEnumeratePhysicalDevices(m_instance, &count, devices.data());
+	std::vector<VkPhysicalDevice> devices;
+	if (m_hooks.physicalDevice) {
+		// An OpenXR runtime says which device its headset is on.
+		VkPhysicalDevice named = VK_NULL_HANDLE;
+		if (!gxvkOk((VkResult)m_hooks.physicalDevice(m_hooks.user, m_instance, reinterpret_cast<void **>(&named)),
+		            "the host's device choice") || named == VK_NULL_HANDLE) return false;
+		devices.push_back(named);
+		count = 1;
+	} else {
+		vkEnumeratePhysicalDevices(m_instance, &count, nullptr);
+		devices.resize(count);
+		vkEnumeratePhysicalDevices(m_instance, &count, devices.data());
+	}
 
 	int bestScore = -1;
 	for (VkPhysicalDevice candidate : devices) {
@@ -813,6 +898,9 @@ bool GXVkPipeline::createDevice()
 	want11.multiview = have11.multiview; // the stereo world pass
 	m_multiview = have11.multiview != VK_FALSE;
 	VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &want11};
+	// The host's text panels are read at a slant.
+	want.features.samplerAnisotropy = have.features.samplerAnisotropy;
+	m_anisotropy = have.features.samplerAnisotropy ? std::min(props.limits.maxSamplerAnisotropy, 16.0f) : 1.0f;
 
 	const float priority = 1.0f;
 	VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -826,7 +914,11 @@ bool GXVkPipeline::createDevice()
 	info.pQueueCreateInfos = &queue;
 	info.enabledExtensionCount = 2;
 	info.ppEnabledExtensionNames = extensions;
-	if (!gxvkOk(vkCreateDevice(m_physical, &info, nullptr, &m_device), "vkCreateDevice")) return false;
+	const VkResult created = m_hooks.createDevice ?
+		(VkResult)m_hooks.createDevice(m_hooks.user, reinterpret_cast<void *>(vkGetInstanceProcAddr), m_physical, &info,
+		                               reinterpret_cast<void **>(&m_device)) :
+		vkCreateDevice(m_physical, &info, nullptr, &m_device);
+	if (!gxvkOk(created, m_hooks.createDevice ? "the host's device creation" : "vkCreateDevice")) return false;
 	if (const char *missing = gxvkLoadDeviceFunctions(m_device)) {
 		gxvkLog("the Vulkan device has no %s", missing);
 		return false;
@@ -855,7 +947,8 @@ bool GXVkPipeline::createDevice()
 	m_eyeCmd = buffers[2];
 
 	VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	return gxvkOk(vkCreateFence(m_device, &fence, nullptr, &m_fence), "vkCreateFence");
+	m_deviceReady = gxvkOk(vkCreateFence(m_device, &fence, nullptr, &m_fence), "vkCreateFence");
+	return m_deviceReady;
 }
 
 bool GXVkPipeline::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wanted, uint32_t &index) const
@@ -966,7 +1059,7 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 	if (m_ready) return true;
 	if (backbufferWidth <= 0 || backbufferHeight <= 0) return false;
 	m_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
-	m_ready = createInstance() && pickPhysicalDevice() && createDevice() &&
+	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
 	gxvkLog("initContext %dx%d: %s", backbufferWidth, backbufferHeight, m_ready ? "ready" : "FAILED");
 	return m_ready;
@@ -1632,9 +1725,19 @@ void GXVkPipeline::drawXRHandShadow(const float *xyz, int count, const float *ca
 
 bool GXVkPipeline::readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height)
 {
-	if (!m_ready) return false;
-	GXVkImage *image = nullptr;
 	uint32_t layer = 0;
+	GXVkImage *image = const_cast<GXVkImage *>(xrImage(which, eye, &layer));
+	if (!image) return false;
+	width = (int)image->width;
+	height = (int)image->height;
+	return readImage(*image, rgba, layer);
+}
+
+const GXVkImage *GXVkPipeline::xrImage(GXImage which, int eye, uint32_t *layer) const
+{
+	if (!m_ready) return nullptr;
+	const GXVkImage *image = nullptr;
+	if (layer) *layer = 0;
 	switch (which) {
 	case GXImage::Composed: image = m_xrElision.composedComplete ? &m_backColor : nullptr; break;
 	case GXImage::World:
@@ -1643,14 +1746,11 @@ bool GXVkPipeline::readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgb
 	case GXImage::UI: image = &m_xrUILayer; break;
 	case GXImage::Stereo:
 		image = m_xrStereoReady && (eye == 0 || eye == 1) ? &m_eyeColor : nullptr;
-		layer = (uint32_t)eye;
+		if (layer) *layer = (uint32_t)eye;
 		break;
 	default: break;
 	}
-	if (!image || !image->image) return false;
-	width = (int)image->width;
-	height = (int)image->height;
-	return readImage(*image, rgba, layer);
+	return image && image->image ? image : nullptr;
 }
 
 // Blocks until the GPU has finished everything recorded so far.
@@ -2900,16 +3000,27 @@ bool GXVkPipeline::readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &h
 
 void GXVkPipeline::writeCapture()
 {
+	// The frame as the game composed it, then whatever else it produced for
+	// the headset; the eyes as the host finishes them follow (hostEndEye).
 	std::vector<uint8_t> rgba;
 	int width = 0, height = 0;
-	if (!readBackbuffer(rgba, width, height) || width <= 0 || height <= 0) return;
+	if (readBackbuffer(rgba, width, height)) writePPM("gxvk_capture", rgba, width, height);
+	if (readXRImage(GXImage::Stereo, 0, rgba, width, height)) writePPM("gxvk_capture_world0", rgba, width, height);
+	if (readXRImage(GXImage::Stereo, 1, rgba, width, height)) writePPM("gxvk_capture_world1", rgba, width, height);
+	if (m_xrSplitReady && readXRImage(GXImage::UI, 0, rgba, width, height)) writePPM("gxvk_capture_ui", rgba, width, height);
+	m_hostCaptureDue = 2;
+}
+
+void GXVkPipeline::writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height)
+{
+	if (width <= 0 || height <= 0 || rgba.size() < (size_t)width * height * 4) return;
 	// The app's own folder, never the game data's.
 	std::string folder = ".";
 #if defined(__ANDROID__)
 	if (const char *own = SDL_GetAndroidExternalStoragePath()) folder = own;
 #endif
 	// Written under another name first: whoever fetches it never sees half a file.
-	const std::string path = folder + "/gxvk_capture.ppm", partial = path + ".part";
+	const std::string path = folder + "/" + name + ".ppm", partial = path + ".part";
 	FILE *file = fopen(partial.c_str(), "wb");
 	if (!file) {
 		static bool s_warned = false;
@@ -2929,6 +3040,8 @@ void GXVkPipeline::writeCapture()
 	rename(partial.c_str(), path.c_str());
 	gxvkLog("capture: frame %u (%dx%d) written to %s", m_frame, width, height, path.c_str());
 }
+
+#include "vk_host.cpp"
 
 // C entry points for the test rig (scripts/qa/vk-rig-test.cpp).
 extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int *width, int *height)

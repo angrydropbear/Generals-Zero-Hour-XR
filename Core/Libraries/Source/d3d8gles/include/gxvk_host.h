@@ -1,0 +1,120 @@
+// GeneralsX @feature Vulkan 04/12/2026 What the XR host needs from the native
+// Vulkan backend (vk_pipeline.cpp) to show its frames in a headset:
+//
+//  1. the Vulkan device, made before the game boots and, if the host says
+//     so, made by the OpenXR runtime (XR_KHR_vulkan_enable2);
+//  2. the host's own drawing - the quads, panels, hands and keyboard it puts
+//     around the game image - into the images the runtime hands out.
+//
+// Plain C types only: the host needs no Vulkan header for the second part.
+// Every call does nothing (and returns 0 or false) unless the Vulkan backend
+// is the one in use (d3d8gles_UseNativeVulkan). One thread only: the one the
+// game renders on.
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- 1. The device ---------------------------------------------------------
+
+// Each hook returns a VkResult. A null hook means the backend calls Vulkan
+// itself. The pointers are Vulkan's own types, passed as void * so that this
+// header stands alone:
+//   getInstanceProcAddr  PFN_vkGetInstanceProcAddr
+//   createInfo           const VkInstanceCreateInfo * / const VkDeviceCreateInfo *
+//   instance, physicalDevice, device   the handles themselves
+typedef struct GXVkDeviceHooks {
+	void *user;
+	int (*createInstance)(void *user, void *getInstanceProcAddr, const void *createInfo, void **instance);
+	int (*physicalDevice)(void *user, void *instance, void **physicalDevice);
+	int (*createDevice)(void *user, void *getInstanceProcAddr, void *physicalDevice, const void *createInfo,
+	                    void **device);
+} GXVkDeviceHooks;
+
+typedef struct GXVkDeviceInfo {
+	void *instance, *physicalDevice, *device;
+	uint32_t queueFamily, queueIndex;
+} GXVkDeviceInfo;
+
+// Creates the instance and device now instead of when the game first asks for
+// a Direct3D device, which then adopts them. hooks may be null. False if no
+// usable device came of it; the reason is in the log.
+bool gxvk_CreateDevice(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info);
+
+// ---- 2. The host's drawing -------------------------------------------------
+
+// A shader pair in Vulkan GLSL (#version 450), compiled here. Conventions:
+//  - vertex inputs are float vectors at locations 0, 1, ... in the order of
+//    attributeFloats (their sizes: 2, 3 or 4), tightly packed in the vertex;
+//  - clip space is OpenGL's (the host's matrices are): the vertex shader ends
+//    with  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;
+//    +y is up on screen, as in OpenGL;
+//  - constants arrive as one push-constant block of at most 128 bytes;
+//  - at most one texture, at set 0 binding 0.
+// Returns 0 if it does not compile.
+unsigned gxvk_HostProgram(const char *vertexGLSL, const char *fragmentGLSL, const int *attributeFloats,
+                          int attributeCount);
+
+// An RGBA8 texture of the host's own; row 0 of the data is v = 0. Pass the
+// name of an existing one to replace its contents (0 makes a new one). With
+// mipmaps it is sampled trilinearly, without them bilinearly; edges clamp.
+unsigned gxvk_HostTexture(unsigned texture, int width, int height, const unsigned char *rgba, int mipmaps);
+void gxvk_HostDeleteTexture(unsigned texture);
+
+// The game's own images as textures. Unlike the OpenGL ES backend's, their
+// row 0 is the TOP of the picture: sample them at (u, 1 - v). The stereo
+// image is one two-layer array, layer = eye. 0 while an image is not valid.
+// (These are also what d3d8gles_GetGameTexture and friends return.)
+#define GXVK_HOST_IMAGE_COMPOSED 0x40000001u
+#define GXVK_HOST_IMAGE_WORLD 0x40000002u
+#define GXVK_HOST_IMAGE_UI 0x40000003u
+#define GXVK_HOST_IMAGE_STEREO 0x40000004u
+
+// Vertices that stay put, and optionally 32-bit indices. Pass the name of an
+// existing mesh to replace it (0 makes a new one).
+unsigned gxvk_HostMesh(unsigned mesh, const void *vertices, int vertexBytes, const uint32_t *indices, int indexCount);
+void gxvk_HostDeleteMesh(unsigned mesh);
+
+enum { GXVK_HOST_BLEND_OFF = 0, GXVK_HOST_BLEND_OVER /* ONE, 1 - srcAlpha */, GXVK_HOST_BLEND_CUT /* ZERO, 1 - srcAlpha */ };
+enum { GXVK_HOST_DEPTH_OFF = 0, GXVK_HOST_DEPTH_LEQUAL, GXVK_HOST_DEPTH_LESS, GXVK_HOST_DEPTH_EQUAL };
+
+typedef struct GXVkHostDraw {
+	unsigned program;
+	unsigned mesh;        // 0: the vertices below, copied for this one draw
+	const void *vertices; // only read when mesh is 0
+	int vertexBytes;
+	int first, count;     // vertices, or indices if the mesh has them
+	unsigned texture;     // a host texture, a GXVK_HOST_IMAGE_*, or 0
+	const void *constants; // the push-constant block
+	int constantBytes;
+	int blend;            // GXVK_HOST_BLEND_*
+	int depthTest;        // GXVK_HOST_DEPTH_*
+	int depthWrite;
+	int colorWrite;
+} GXVkHostDraw;
+
+// One eye: everything between begin and end is drawn into `image`, a VkImage
+// from an OpenXR swapchain (2D, one layer, in COLOR_ATTACHMENT_OPTIMAL layout
+// as the runtime hands it out, and left so). format is its VkFormat. The
+// image starts as the clear colour, with a depth buffer of its own at 1.0.
+// End submits the eye and waits for it: after it the image may be released.
+bool gxvk_HostBeginEye(void *image, int format, int width, int height, const float *clearRGBA);
+void gxvk_HostDraw(const GXVkHostDraw *draw);
+void gxvk_HostClearDepth(void);
+void gxvk_HostEndEye(void);
+// Forgets every swapchain image seen so far; call before destroying them.
+void gxvk_HostForgetImages(void);
+
+// ---- Checking --------------------------------------------------------------
+
+// An image like the ones a runtime hands out, for the desktop rig.
+void *gxvk_TestEyeImage(int format, int width, int height);
+// The contents of an image given to gxvk_HostBeginEye, as stored (RGBA8, top
+// row first). False if it does not fit or is not known.
+bool gxvk_ReadEyeImage(void *image, unsigned char *rgba, int capacityBytes, int *width, int *height);
+
+#ifdef __cplusplus
+}
+#endif
