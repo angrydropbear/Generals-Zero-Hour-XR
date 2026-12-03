@@ -47,6 +47,7 @@
 #include "gx_fixedfunction.h"
 #include "XRWorldElision.h"
 #include "XRStereoPolicy.h"
+#include "XRHandShadowShader.h" // GX_XR_HAND_SHADOW_CAPSULES
 
 #include <cmath>
 #include <cstdarg>
@@ -177,6 +178,25 @@ struct GXVkDraw {
 	GXVkTexture *textures[3] = {nullptr, nullptr, nullptr};
 	VkSampler samplers[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 };
+
+// The hand shadow's own uniform block (set 0, binding 3): the hand as up to
+// 24 capsules in board-local units, xyz and radius.
+static const char *const kGxvkHandBlock =
+	"layout(std140, set=0, binding=3) uniform HandBlock {\n"
+	"  vec4 capA[24];\n"
+	"  vec4 capB[24];\n"
+	"  float metre;\n"
+	"  float strength;\n"
+	"  int capCount;\n"
+	"};\n";
+struct GXVkHandBlock {
+	float capA[24][4];
+	float capB[24][4];
+	float metre, strength;
+	int32_t capCount;
+	int32_t pad;
+};
+static_assert(GX_XR_HAND_SHADOW_CAPSULES == 24 && sizeof(GXVkHandBlock) == 784, "HandBlock must match its std140 layout");
 
 // Direct3D state that Vulkan takes as dynamic state, in Direct3D's own terms.
 struct GXVkDynamicState {
@@ -391,8 +411,10 @@ public:
 	void endXRStereo() override;
 	bool xrStereoMultiview() const override { return m_eyeColor.image != VK_NULL_HANDLE; }
 	bool xrStereoAtlas() const override { return false; }
-	void drawXRDecorations(const float *, int) override {}
-	void drawXRHandShadow(const float *, int, const float *, const float *, int, float, float) override {}
+	// The backend's own draws into the eye images, after the world is in them.
+	void drawXRDecorations(const float *vertices, int count) override;
+	void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB, int capCount, float metre,
+	                      float strength) override;
 	// Nothing shares this backend's state, so there is nothing to forget.
 	void invalidateCachedGLState() override {}
 
@@ -463,8 +485,16 @@ private:
 	struct Bound;
 	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, bool eyes = false,
 	                       bool eyeShadow = false);
+	VkPipeline buildPipeline(VkShaderModule vs, VkShaderModule fs, unsigned topologyClass,
+	                         const VkPipelineColorBlendAttachmentState &blend, uint32_t colorCount,
+	                         const VkFormat *colorFormats, uint32_t viewMask);
 	void applyDynamicState(WebGLDevice *dev, unsigned primType, VkCommandBuffer cmd, Bound &bound, bool eyes,
 	                       bool eyeShadow);
+	void emitDynamicState(VkCommandBuffer cmd, const GXVkDynamicState &state, VkExtent2D target);
+	VkPipeline eyeOverlayPipeline(VkPipeline &cached, bool &failed, const char *name, const std::string &vertex,
+	                              const std::string &fragment, const VkPipelineColorBlendAttachmentState &blend);
+	void drawEyeOverlay(VkPipeline pipeline, const float *vertices, uint32_t count, uint32_t floatsPerVertex,
+	                    bool depthWrite, bool pulledForward, const struct GXVkHandBlock *hand = nullptr);
 	void updateBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc); // into the streaming buffer, if changed
 	void bindBlocks(VkCommandBuffer cmd, Bound &bound);
 	void applyVertexInput(const gxff::FVFLayout &layout, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound);
@@ -547,6 +577,7 @@ private:
 	struct Blocks {
 		bool sceneValid = false, objectValid = false, stereoValid = false;
 		uint32_t sceneAt = 0, objectAt = 0, stereoAt = 0;
+		uint32_t handAt = 0; // the hand shadow's block, written when one is drawn
 		gxff::SceneBlock scene;
 		gxff::ObjectBlock object;
 	} m_blocks;
@@ -564,7 +595,7 @@ private:
 		VkImageView textureView[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 		VkSampler textureSampler[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 		bool blocksBound = false;
-		uint32_t sceneAt = 0, objectAt = 0, stereoAt = 0;
+		uint32_t sceneAt = 0, objectAt = 0, stereoAt = 0, handAt = 0;
 	} m_bound, m_eyeBound;
 
 	VkInstance m_instance = VK_NULL_HANDLE;
@@ -611,6 +642,8 @@ private:
 	unsigned m_xrStereoProbeWait = 0;
 	unsigned m_xrStereoDraws = 0, m_xrStereoPasses = 0;
 	int m_captureEvery = 0; // debug.gxvk.capture
+	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
+	bool m_decorFailed = false, m_handFailed = false;
 
 	// The texture draws go to; null for the backbuffer.
 	GXVkTexture *m_target = nullptr;
@@ -1005,6 +1038,7 @@ bool GXVkPipeline::submitAndWait()
 	m_bound = Bound{};
 	m_eyeBound = Bound{};
 	m_blocks.sceneValid = m_blocks.objectValid = m_blocks.stereoValid = false;
+	m_blocks.handAt = 0;
 	m_submitSerial++;
 	for (GXVkBuffer *buffer : m_retired) {
 		destroyBuffer(*buffer);
@@ -1392,6 +1426,210 @@ void GXVkPipeline::endXRStereo()
 		        m_xrStereoReady ? "shown" : "not shown");
 }
 
+// ---------------------------------------------------------------------------
+// XR frame: the backend's own draws into the eye images
+// ---------------------------------------------------------------------------
+
+// The GLES backend's two programs (XRDecorationShader.h, XRHandShadowShader.h)
+// in this backend's dialect: both eyes at once, blocks in place of loose
+// uniforms. What they compute is the same, line for line.
+static const char *const kGxvkEyeVertexHead =
+	"#version 450\n"
+	"#extension GL_EXT_multiview : require\n"
+	"precision highp float;\n"
+	"layout(location=0) in vec3 p;\n";
+static const char *const kGxvkEyeVertexBody =
+	"layout(location=1) out highp vec3 local;\n"
+	"void main() {\n"
+	"  gl_Position = uXrEyes[gl_ViewIndex] * vec4(p, 1.0);\n"
+	"  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n" // OpenGL's depth range to Vulkan's
+	"  local = (uXrBoard * vec4(p, 1.0)).xyz;\n";
+static const char *const kGxvkBoardEdges =
+	"abs(local.x) > 0.5 || abs(local.y) > uXrAspect * 0.5 || local.z < -0.15 || local.z > "
+	GX_XR_BOARD_CEILING_GLSL("uXrBoard");
+
+// The board's frame and cut faces, and the feedback drawn on it (rings, the
+// landing dot). They share the world's depth in each eye. Only feedback
+// (alpha 1) is cut off at the board's edges; the frame (alpha 0) reaches below.
+static std::string gxvkDecorationVertex()
+{
+	return std::string(kGxvkEyeVertexHead) + "layout(location=1) in vec4 c;\n" + gxff::kStereoBlock +
+	       "layout(location=0) out vec4 color;\n" + kGxvkEyeVertexBody + "  color = c;\n}\n";
+}
+static std::string gxvkDecorationFragment()
+{
+	return std::string("#version 450\nprecision mediump float;\n") + gxff::kStereoBlock +
+	       "layout(location=0) in vec4 color;\n"
+	       "layout(location=1) in highp vec3 local;\n"
+	       "layout(location=0) out vec4 frag;\n"
+	       "void main() {\n"
+	       "  if (color.a > 0.5 && (" + kGxvkBoardEdges + ")) discard;\n"
+	       "  frag = vec4(color.rgb, 1.0);\n"
+	       "}\n";
+}
+
+// A soft shadow of the hand, cast straight down onto the terrain: a patch
+// draped on the ground, darkened where a capsule of the hand is above it.
+static std::string gxvkHandShadowVertex()
+{
+	return std::string(kGxvkEyeVertexHead) + gxff::kStereoBlock + kGxvkEyeVertexBody + "}\n";
+}
+static std::string gxvkHandShadowFragment()
+{
+	return std::string("#version 450\nprecision highp float;\n") + gxff::kStereoBlock + kGxvkHandBlock +
+	       "layout(location=1) in highp vec3 local;\n"
+	       "layout(location=0) out vec4 frag;\n"
+	       "void main() {\n"
+	       "  if (" + kGxvkBoardEdges + ") discard;\n"
+	       "  float shade = 0.0;\n"
+	       "  for (int i = 0; i < 24; ++i) {\n"
+	       "    if (i >= capCount) break;\n"
+	       "    vec2 pa = local.xy - capA[i].xy, ba = capB[i].xy - capA[i].xy;\n"
+	       "    float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-9), 0.0, 1.0);\n"
+	       "    float d = length(pa - ba * t) - capA[i].w;\n"
+	       // Height of this piece of hand above THIS fragment, in metres: hills
+	       // catch a tighter, darker shadow than the valley beside them.
+	       "    float h = (mix(capA[i].z, capB[i].z, t) - local.z) / metre;\n"
+	       "    if (h < -0.015) continue;\n"
+	       "    h = max(h, 0.0);\n"
+	       "    float pen = (0.0025 + 0.16 * min(h, 0.35)) * metre;\n"
+	       "    float dark = mix(0.66, 0.14, smoothstep(0.0, 0.35, h)) * (1.0 - smoothstep(0.35, 0.50, h));\n"
+	       "    shade = max(shade, (1.0 - smoothstep(-0.35 * pen, pen, d)) * dark);\n"
+	       "  }\n"
+	       "  shade *= strength;\n"
+	       "  if (shade < 0.004) discard;\n"
+	       "  frag = vec4(0.0, 0.0, 0.0, shade);\n"
+	       "}\n";
+}
+
+VkPipeline GXVkPipeline::eyeOverlayPipeline(VkPipeline &cached, bool &failed, const char *name, const std::string &vertex,
+                                            const std::string &fragment, const VkPipelineColorBlendAttachmentState &blend)
+{
+	if (cached != VK_NULL_HANDLE || failed) return cached;
+	std::vector<uint32_t> vertexSpirv, fragmentSpirv;
+	VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+	if (gxvkCompileGLSL(false, vertex, vertexSpirv) && gxvkCompileGLSL(true, fragment, fragmentSpirv)) {
+		VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+		info.codeSize = vertexSpirv.size() * 4;
+		info.pCode = vertexSpirv.data();
+		gxvkOk(vkCreateShaderModule(m_device, &info, nullptr, &vs), "vkCreateShaderModule(vertex)");
+		info.codeSize = fragmentSpirv.size() * 4;
+		info.pCode = fragmentSpirv.data();
+		gxvkOk(vkCreateShaderModule(m_device, &info, nullptr, &fs), "vkCreateShaderModule(fragment)");
+	}
+	// Built for the eye images' formats, which never change: it outlives them.
+	const VkFormat format = m_backColor.format;
+	if (vs && fs) cached = buildPipeline(vs, fs, gxvkTopologyClass(D3DPT_TRIANGLELIST), blend, 1, &format, 3);
+	if (vs) vkDestroyShaderModule(m_device, vs, nullptr);
+	if (fs) vkDestroyShaderModule(m_device, fs, nullptr);
+	if (cached == VK_NULL_HANDLE) {
+		failed = true;
+		gxvkLog("the %s pipeline could not be built: it is not drawn", name);
+	}
+	return cached;
+}
+
+// A triangle list of the backend's own, in world coordinates, into both eyes.
+void GXVkPipeline::drawEyeOverlay(VkPipeline pipeline, const float *vertices, uint32_t count, uint32_t floatsPerVertex,
+                                  bool depthWrite, bool pulledForward, const GXVkHandBlock *hand)
+{
+	const VkDeviceSize bytes = (VkDeviceSize)count * floatsPerVertex * sizeof(float);
+	if (!reserveRing(bytes + sizeof(GXVkHandBlock) + m_uniformAlign + 64) || !beginEyePass()) return;
+	if (hand) {
+		m_blocks.handAt = (uint32_t)ringAlloc(sizeof(*hand), m_uniformAlign);
+		memcpy(m_ring.mapped + m_blocks.handAt, hand, sizeof(*hand));
+	}
+	const VkDeviceSize at = ringAlloc(bytes, 4);
+	memcpy(m_ring.mapped + at, vertices, (size_t)bytes);
+
+	const VkCommandBuffer cmd = m_eyeCmd;
+	Bound &bound = m_eyeBound;
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	bound.pipeline = pipeline;
+
+	GXVkDynamicState state{};
+	state.zEnable = TRUE;
+	state.zWrite = depthWrite ? TRUE : FALSE;
+	state.zFunc = D3DCMP_LESSEQUAL;
+	state.cullMode = D3DCULL_NONE;
+	state.stencilFunc = D3DCMP_ALWAYS;
+	state.stencilFail = state.stencilZFail = state.stencilPass = D3DSTENCILOP_KEEP;
+	state.vpW = m_eyeColor.width;
+	state.vpH = m_eyeColor.height;
+	state.vpMaxZ = 1.0f;
+	state.topology = D3DPT_TRIANGLELIST;
+	emitDynamicState(cmd, state, {m_eyeColor.width, m_eyeColor.height});
+	if (pulledForward) {
+		// The GLES backend's glPolygonOffset(-2, -2): a patch lying on the
+		// terrain must win against the terrain it lies on.
+		vkCmdSetDepthBiasEnable(cmd, VK_TRUE);
+		vkCmdSetDepthBias(cmd, -2.0f, 0.0f, -2.0f);
+	}
+	bound.dynamicValid = false; // not a state Direct3D could have asked for
+	bindBlocks(cmd, bound);
+
+	VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+	binding.stride = floatsPerVertex * sizeof(float);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	binding.divisor = 1;
+	VkVertexInputAttributeDescription2EXT attributes[2]{};
+	attributes[0].sType = attributes[1].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+	attributes[0].location = 0;
+	attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attributes[1].location = 1;
+	attributes[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+	attributes[1].offset = 3 * sizeof(float);
+	m_setVertexInput(cmd, 1, &binding, floatsPerVertex >= 7 ? 2 : 1, attributes);
+	bound.vertexInput = ~0ull;
+
+	vkCmdBindVertexBuffers(cmd, 0, 1, &m_ring.buffer, &at);
+	bound.vertexBuffer = m_ring.buffer;
+	bound.vertexOffset = at;
+	vkCmdDraw(cmd, count, 1, 0, 0);
+}
+
+// Seven floats a vertex: position, then colour with alpha saying whether the
+// board's edges cut it off.
+void GXVkPipeline::drawXRDecorations(const float *vertices, int count)
+{
+	if (!m_ready || !m_xrStereoReady || !vertices || count <= 0 || count > 200000 || count % 3) return;
+	VkPipelineColorBlendAttachmentState blend{};
+	blend.colorWriteMask = 0xF;
+	const VkPipeline pipeline =
+		eyeOverlayPipeline(m_decorPipeline, m_decorFailed, "decoration", gxvkDecorationVertex(), gxvkDecorationFragment(), blend);
+	if (pipeline != VK_NULL_HANDLE) drawEyeOverlay(pipeline, vertices, (uint32_t)count, 7, true, false);
+}
+
+// The world already in the eye images is multiplied by (1 - shade). Alpha is
+// left alone, so what shows of the room is exactly what the world left
+// showing. Depth is tested but not written: the patch must not hide the
+// feedback drawn after it.
+void GXVkPipeline::drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB, int capCount,
+                                    float metre, float strength)
+{
+	if (!m_ready || !m_xrStereoReady || !xyz || !capA || !capB || count <= 0 || count > 60000 || count % 3 ||
+	    capCount <= 0 || capCount > GX_XR_HAND_SHADOW_CAPSULES || !(metre > 0) || !(strength > 0)) return;
+	VkPipelineColorBlendAttachmentState blend{};
+	blend.blendEnable = VK_TRUE;
+	blend.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+	blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+	blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
+	blend.colorWriteMask = 0xF;
+	const VkPipeline pipeline =
+		eyeOverlayPipeline(m_handPipeline, m_handFailed, "hand shadow", gxvkHandShadowVertex(), gxvkHandShadowFragment(), blend);
+	if (pipeline == VK_NULL_HANDLE) return;
+
+	GXVkHandBlock block{};
+	memcpy(block.capA, capA, (size_t)capCount * 4 * sizeof(float));
+	memcpy(block.capB, capB, (size_t)capCount * 4 * sizeof(float));
+	block.metre = metre;
+	block.strength = strength > 1 ? 1.0f : strength;
+	block.capCount = capCount;
+	drawEyeOverlay(pipeline, xyz, (uint32_t)count, 3, false, true, &block);
+}
+
 bool GXVkPipeline::readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height)
 {
 	if (!m_ready) return false;
@@ -1563,17 +1801,17 @@ void GXVkPipeline::destroyBuffer(GXVkBuffer &buffer)
 
 bool GXVkPipeline::createDrawResources()
 {
-	// Set 0: the scene, object and stereo uniform blocks, each read from the
-	// streaming buffer at an offset given when the set is bound.
-	VkDescriptorSetLayoutBinding blocks[3]{};
-	for (uint32_t i = 0; i < 3; i++) {
+	// Set 0: the scene, object, stereo and hand-shadow uniform blocks, each
+	// read from the streaming buffer at an offset given when the set is bound.
+	VkDescriptorSetLayoutBinding blocks[4]{};
+	for (uint32_t i = 0; i < 4; i++) {
 		blocks[i].binding = i;
 		blocks[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		blocks[i].descriptorCount = 1;
 		blocks[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo blockLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-	blockLayout.bindingCount = 3;
+	blockLayout.bindingCount = 4;
 	blockLayout.pBindings = blocks;
 	if (!gxvkOk(vkCreateDescriptorSetLayout(m_device, &blockLayout, nullptr, &m_blockSetLayout), "block set layout")) return false;
 
@@ -1603,7 +1841,7 @@ bool GXVkPipeline::createDrawResources()
 	if (!createBuffer(m_ring, kRingSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
 	                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
 
-	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3};
+	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4};
 	VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
 	pool.maxSets = 1;
 	pool.poolSizeCount = 1;
@@ -1615,11 +1853,12 @@ bool GXVkPipeline::createDrawResources()
 	alloc.pSetLayouts = &m_blockSetLayout;
 	if (!gxvkOk(vkAllocateDescriptorSets(m_device, &alloc, &m_blockSet), "vkAllocateDescriptorSets")) return false;
 
-	const VkDescriptorBufferInfo ranges[3] = {{m_ring.buffer, 0, sizeof(gxff::SceneBlock)},
+	const VkDescriptorBufferInfo ranges[4] = {{m_ring.buffer, 0, sizeof(gxff::SceneBlock)},
 	                                          {m_ring.buffer, 0, sizeof(gxff::ObjectBlock)},
-	                                          {m_ring.buffer, 0, sizeof(gxff::StereoBlock)}};
-	VkWriteDescriptorSet writes[3]{};
-	for (uint32_t i = 0; i < 3; i++) {
+	                                          {m_ring.buffer, 0, sizeof(gxff::StereoBlock)},
+	                                          {m_ring.buffer, 0, sizeof(GXVkHandBlock)}};
+	VkWriteDescriptorSet writes[4]{};
+	for (uint32_t i = 0; i < 4; i++) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[i].dstSet = m_blockSet;
 		writes[i].dstBinding = i;
@@ -1627,7 +1866,7 @@ bool GXVkPipeline::createDrawResources()
 		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		writes[i].pBufferInfo = &ranges[i];
 	}
-	vkUpdateDescriptorSets(m_device, 3, writes, 0, nullptr);
+	vkUpdateDescriptorSets(m_device, 4, writes, 0, nullptr);
 	return true;
 }
 
@@ -1751,12 +1990,39 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	const auto found = m_pipelines.find(key);
 	if (found != m_pipelines.end()) return found->second;
 
+	VkPipelineColorBlendAttachmentState attachment{};
+	attachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
+	attachment.srcColorBlendFactor = attachment.srcAlphaBlendFactor = gxvkBlendFactor(src);
+	attachment.dstColorBlendFactor = attachment.dstAlphaBlendFactor = gxvkBlendFactor(dst);
+	attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	attachment.colorWriteMask = mask; // D3DCOLORWRITEENABLE_* and VK_COLOR_COMPONENT_* are the same bits
+	if (ui || eyes) {
+		// Colour blends as Direct3D asked, on both outputs. Alpha records
+		// coverage instead, so the UI layer (and each eye image) comes out
+		// premultiplied over its transparent clear (the GLES backend's
+		// glBlendFuncSeparate).
+		attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	}
+	const VkFormat colorFormats[2] = {colorFormat, m_xrUILayer.format};
+	const VkPipeline pipeline =
+		buildPipeline(program->vs, program->fs, topologyClass, attachment, ui ? 2 : 1, colorFormats, eyes ? 3 : 0);
+	m_pipelines[key] = pipeline; // null on failure: logged once, draws skipped
+	return pipeline;
+}
+
+// Everything about a pipeline that does not depend on Direct3D's state. Every
+// colour attachment blends the same way.
+VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, unsigned topologyClass,
+                                       const VkPipelineColorBlendAttachmentState &blend, uint32_t colorCount,
+                                       const VkFormat *colorFormats, uint32_t viewMask)
+{
 	VkPipelineShaderStageCreateInfo stages[2]{};
 	stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = program->vs;
+	stages[0].module = vs;
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = program->fs;
+	stages[1].module = fs;
 	stages[0].pName = stages[1].pName = "main";
 
 	VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1781,24 +2047,9 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
 	depthStencil.maxDepthBounds = 1.0f;
 
-	VkPipelineColorBlendAttachmentState attachment{};
-	attachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
-	attachment.srcColorBlendFactor = attachment.srcAlphaBlendFactor = gxvkBlendFactor(src);
-	attachment.dstColorBlendFactor = attachment.dstAlphaBlendFactor = gxvkBlendFactor(dst);
-	attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-	attachment.colorWriteMask = mask; // D3DCOLORWRITEENABLE_* and VK_COLOR_COMPONENT_* are the same bits
-	if (ui || eyes) {
-		// Colour blends as Direct3D asked, on both outputs. Alpha records
-		// coverage instead, so the UI layer (and each eye image) comes out
-		// premultiplied over its transparent clear (the GLES backend's
-		// glBlendFuncSeparate).
-		attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-	}
-	const VkPipelineColorBlendAttachmentState attachments[2] = {attachment, attachment};
-	const VkFormat colorFormats[2] = {colorFormat, m_xrUILayer.format};
+	const VkPipelineColorBlendAttachmentState attachments[2] = {blend, blend};
 	VkPipelineColorBlendStateCreateInfo colorBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-	colorBlend.attachmentCount = ui ? 2 : 1;
+	colorBlend.attachmentCount = colorCount;
 	colorBlend.pAttachments = attachments;
 
 	const VkDynamicState dynamicStates[] = {
@@ -1813,8 +2064,8 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	dynamic.pDynamicStates = dynamicStates;
 
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-	rendering.viewMask = eyes ? 3 : 0;
-	rendering.colorAttachmentCount = ui ? 2 : 1;
+	rendering.viewMask = viewMask;
+	rendering.colorAttachmentCount = colorCount;
 	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_backDepth.format;
 
@@ -1832,7 +2083,6 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	info.layout = m_layout;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	gxvkOk(vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
-	m_pipelines[key] = pipeline; // null on failure: logged once, draws skipped
 	return pipeline;
 }
 
@@ -2243,7 +2493,11 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkComm
 	if (bound.dynamicValid && s == bound.dynamic) return;
 	bound.dynamic = s;
 	bound.dynamicValid = true;
+	emitDynamicState(cmd, s, target);
+}
 
+void GXVkPipeline::emitDynamicState(VkCommandBuffer cmd, const GXVkDynamicState &s, VkExtent2D target)
+{
 	// Direct3D's viewport, with the height negated so +Y in clip space is up
 	// as Direct3D has it. The image comes out top row first on every target.
 	const VkViewport viewport{(float)s.vpX, (float)(s.vpY + s.vpH), (float)s.vpW, -(float)s.vpH, s.vpMinZ, s.vpMaxZ};
@@ -2253,7 +2507,7 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkComm
 
 	vkCmdSetCullMode(cmd, s.cullMode == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT :
 	                        s.cullMode == D3DCULL_CCW ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
-	vkCmdSetPrimitiveTopology(cmd, gxvkTopology(primType));
+	vkCmdSetPrimitiveTopology(cmd, gxvkTopology(s.topology));
 
 	vkCmdSetDepthTestEnable(cmd, s.zEnable ? VK_TRUE : VK_FALSE);
 	vkCmdSetDepthWriteEnable(cmd, s.zWrite ? VK_TRUE : VK_FALSE);
@@ -2347,13 +2601,14 @@ void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
 {
 	const uint32_t stereoAt = m_blocks.stereoValid ? m_blocks.stereoAt : 0;
 	if (bound.blocksBound && bound.sceneAt == m_blocks.sceneAt && bound.objectAt == m_blocks.objectAt &&
-	    bound.stereoAt == stereoAt) return;
-	const uint32_t offsets[3] = {m_blocks.sceneAt, m_blocks.objectAt, stereoAt};
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 3, offsets);
+	    bound.stereoAt == stereoAt && bound.handAt == m_blocks.handAt) return;
+	const uint32_t offsets[4] = {m_blocks.sceneAt, m_blocks.objectAt, stereoAt, m_blocks.handAt};
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 4, offsets);
 	bound.blocksBound = true;
 	bound.sceneAt = m_blocks.sceneAt;
 	bound.objectAt = m_blocks.objectAt;
 	bound.stereoAt = stereoAt;
+	bound.handAt = m_blocks.handAt;
 }
 
 void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound)

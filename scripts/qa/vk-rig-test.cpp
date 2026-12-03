@@ -1070,6 +1070,25 @@ static void caseXRStereo(IDirect3DDevice8 *dev)
 	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
 
 	d3d8gles_EndXRStereo();
+
+	// The backend's own draws into the eyes, as the XR host adds them once the
+	// world is in. Decorations: feedback (alpha 1) is cut off at the board's
+	// edge, the frame (alpha 0) is not, and both are hidden by nearer world.
+	auto decoration = [](std::vector<float> &out, float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
+		const float corners[6][2] = {{x0, y1}, {x1, y1}, {x0, y0}, {x1, y1}, {x1, y0}, {x0, y0}};
+		for (const float *c : corners) out.insert(out.end(), {c[0], c[1], z, r, g, b, a});
+	};
+	std::vector<float> decor;
+	decoration(decor, -60, -24, -40, -21, -1, 1, 1, 0, 1); // yellow feedback across the board's left edge
+	decoration(decor, -70, -24, -62, -21, -1, 0, 1, 1, 0); // cyan frame, outside the board
+	decoration(decor, 0, 12, 10, 18, 10, 1, 0, 1, 0);      // magenta, behind the green
+	d3d8gles_DrawXRDecorations(decor.data(), (int)(decor.size() / 7));
+	// The hand shadow: a patch on the green, under one capsule of the hand
+	// (board-local units: a hundredth of the world's).
+	const float patch[6][3] = {{-30, -12, 0}, {-20, -12, 0}, {-30, -18, 0}, {-20, -12, 0}, {-20, -18, 0}, {-30, -18, 0}};
+	const float capA[4] = {-0.25f, -0.15f, 0.0f, 0.2f}, capB[4] = {-0.25f, -0.15f, 0.0f, 0.2f};
+	d3d8gles_DrawXRHandShadow(&patch[0][0], 6, capA, capB, 1, 1.0f, 1.0f);
+
 	check(d3d8gles_BeginXRUI(true), "%s: BeginXRUI", n);
 	const Frame flat = endFrame(dev, n);
 	check(d3d8gles_XRStereoMultiview(), "%s: both eyes in one image", n);
@@ -1101,6 +1120,11 @@ static void caseXRStereo(IDirect3DDevice8 *dev)
 	expectPixel(l, ln, 212, 128, 0x008000FF);         // shadow on the green (the volume is columns 204.8..243.2)
 	expectPixel(l, ln, 190, 128, 0xFF0000FF);         // no shadow outside the volume
 	expectPixel(l, ln, 230, 128, 0x00000000);         // shadow on nothing stays nothing: shadows never add coverage
+	expectPixel(l, ln, 97, 157, 0xFFFF00FF);          // feedback on the board
+	expectPixel(l, ln, 84, 157, 0x00000000);          // feedback beyond the board's edge (column 89.6)
+	expectPixel(l, ln, 70, 157, 0x00FFFFFF);          // the frame is not cut off
+	expectPixelNear(l, ln, 121, 147, 0x005700FF, 2);  // the hand's shadow: green times 0.34, coverage untouched
+	expectPixel(l, ln, 135, 147, 0x00FF00FF);         // and none beside the patch
 	// Right eye: column = 128 * (0.8 + x / 100).
 	const char *rn = "xr-stereo-right";
 	expectPixel(r, rn, 70, 128, 0x00FF00FF);
@@ -1109,6 +1133,8 @@ static void caseXRStereo(IDirect3DDevice8 *dev)
 	expectPixel(r, rn, 161, 128, 0x008000FF); // shadow: columns 153.6..192, green ends at 166.4
 	expectPixel(r, rn, 180, 128, 0x00000000);
 	expectPixel(r, rn, 30, 128, 0x00000000);
+	expectPixelNear(r, rn, 70, 147, 0x005700FF, 2);
+	expectPixel(r, rn, 46, 157, 0xFFFF00FF);
 
 	// ---- Frame 2: the eyes are proven, so the flat world may be left out ----
 	d3d8gles_BeginXRFrame(true, true);
