@@ -44,9 +44,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+
+#include "XRStereoShader.h" // the board-edge test, shared with the GLES backend
 
 namespace gxff {
 
@@ -266,6 +269,14 @@ struct ProgramDesc {
 	bool fog = false;
 	bool shroud = false;       // shroud folded into this draw
 	bool uiLayer = false;      // a second colour output: the UI alone (XR split)
+	// The same draw again for the two eyes of the stereo world pass (0: not
+	// that). 1: world geometry, placed by each eye's matrix and cut off at the
+	// edges of the board. 2: drawn exactly as on screen (the shadow fill).
+	// 3: placed by each eye's matrix, not cut off (shadow volumes: cutting one
+	// face would unbalance the stencil count).
+	int stereo = 0;
+	bool stereoOpaque = false;    // alpha is coverage: an opaque draw writes 1
+	bool stereoViewSpace = false; // positions arrive in view space (particles): back to the world first
 	bool alphaTest = false;
 	unsigned alphaFunc = D3DCMP_ALWAYS;
 	StageKey stage[2];
@@ -274,6 +285,8 @@ struct ProgramDesc {
 	bool readsSpecular = false;                  // some stage takes D3DTA_SPECULAR
 	uint64_t key = 0;
 };
+
+inline void keyProgram(ProgramDesc *desc);
 
 inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, ProgramDesc *out, bool uiLayer = false)
 {
@@ -310,7 +323,17 @@ inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, Pro
 			channelReadsSource(sk.alphaOp, sk.alphaArg0, sk.alphaArg1, sk.alphaArg2, D3DTA_SPECULAR);
 	}
 
-	// FNV-1a over every field the shader text depends on.
+	keyProgram(&d);
+	*out = d;
+	return true;
+}
+
+// Sets desc->key from every field the shader text depends on (FNV-1a). Call
+// it again after changing any of them.
+inline void keyProgram(ProgramDesc *desc)
+{
+	ProgramDesc &d = *desc;
+	const FVFLayout &l = d.layout;
 	uint64_t key = 0xcbf29ce484222325ull;
 	auto put = [&](uint64_t v) {
 		key ^= v + 0x9E37;
@@ -328,6 +351,9 @@ inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, Pro
 	put(d.fog);
 	put(d.shroud);
 	put(d.uiLayer);
+	put((uint64_t)d.stereo);
+	put(d.stereoOpaque);
+	put(d.stereoViewSpace);
 	put(d.alphaTest);
 	put(d.alphaFunc);
 	put((uint64_t)d.stagesUsed);
@@ -346,8 +372,6 @@ inline bool describeProgram(WebGLDevice *dev, unsigned fvf, bool shroudFold, Pro
 		put(sk.xform);
 	}
 	d.key = key;
-	*out = d;
-	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +418,24 @@ static const char *const kObjectBlock =
 	"  int uNumLights;\n"
 	"  float uAlphaRef;\n"
 	"};\n";
+
+// Set once per stereo world pass: where each eye is, and where the board is.
+// The eye matrices are the XR host's, in OpenGL's clip space (depth -w..w).
+static const char *const kStereoBlock =
+	"layout(std140, set=0, binding=2) uniform StereoBlock {\n"
+	"  mat4 uXrEyes[2];\n"
+	"  mat4 uXrBoard;\n"   // world to board-local: x, y across the board (its width is 1), z up
+	"  mat4 uXrCamera;\n"  // the head-centred camera, for draws that arrive in view space
+	"  float uXrAspect;\n" // board depth over width; negative: the observer's horizon radius
+	"};\n";
+struct StereoBlock {
+	float eyes[2][16];
+	float board[16];
+	float camera[16];
+	float aspect;
+	float pad[3];
+};
+static_assert(sizeof(StereoBlock) == 272, "StereoBlock must match its std140 layout");
 
 // std140 mirrors of the two blocks. vec3 arrays have a 16-byte stride.
 struct SceneBlock {
@@ -524,12 +566,15 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 		add(d.stageReadsTexture[1], 3, "vec2", "vUV1");
 		add(d.fog, 4, "float", "vFogDepth");
 		add(d.shroud, 5, "highp vec2", "vShroudUV");
+		add(d.stereo == 1, 6, "highp vec3", "vXrBoard");
 		return v;
 	};
 
 	// ---------------- vertex shader ----------------
 	std::string vs;
+	const bool eyes = (d.stereo == 1 || d.stereo == 3) && !l.xyzrhw;
 	vs += "#version 450\n";
+	if (eyes) vs += "#extension GL_EXT_multiview : require\n";
 	vs += "precision highp float;\n";
 	vs += l.xyzrhw ? "layout(location=0) in vec4 aPos;\n" : "layout(location=0) in vec3 aPos;\n";
 	if (l.hasNormal) vs += "layout(location=1) in vec3 aNormal;\n";
@@ -542,6 +587,7 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 	vs += kDrawBlock;
 	vs += kSceneBlock;
 	vs += kObjectBlock;
+	if (eyes) vs += kStereoBlock;
 	vs += varyings("out");
 	vs += "void main() {\n";
 	if (l.xyzrhw) {
@@ -557,6 +603,14 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 		vs += "  gl_Position = uProj * vpos;\n";
 		if (d.fog) vs += "  vFogDepth = -vpos.z;\n";
 		if (d.shroud) vs += "  vShroudUV = (wpos.xy + uShroudST.zw) * uShroudST.xy;\n";
+		if (eyes) {
+			// Fog, shroud and lighting stay the central camera's, as above:
+			// only where the vertex lands differs per eye.
+			vs += d.stereoViewSpace ? "  vec4 xp = uXrCamera * wpos;\n" : "  vec4 xp = wpos;\n";
+			vs += "  gl_Position = uXrEyes[gl_ViewIndex] * xp;\n";
+			vs += "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n"; // OpenGL's depth range to Vulkan's
+			if (d.stereo == 1) vs += "  vXrBoard = (uXrBoard * xp).xyz;\n";
+		}
 	}
 	// Diffuse colour: lighting / vertex colour (stored BGRA) / white.
 	if (d.lighting) {
@@ -624,10 +678,14 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 		snprintf(b, sizeof(b), "layout(set=1, binding=%d) uniform sampler2D uShroudTex;\n", kBindShroud);
 		fs += b;
 	}
+	if (d.stereo == 1) fs += kStereoBlock;
 	fs += varyings("in");
 	fs += "layout(location=0) out vec4 fragColor;\n";
 	if (d.uiLayer) fs += "layout(location=1) out vec4 xrUI;\n";
+	// The board's edges, in the very words the GLES backend uses.
+	if (d.stereo == 1) fs += "const int uXrActive = 1;\n";
 	fs += "void main() {\n";
+	if (d.stereo == 1) fs += GX_XR_STEREO_FRAGMENT_BODY;
 	fs += "  vec4 cur = vCol;\n";
 	for (int s = 0; s < d.stagesUsed; s++) {
 		char texv[32], texa[32];
@@ -668,6 +726,8 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 	}
 	// The original second pass multiplied the finished pixel by the shroud texel.
 	if (d.shroud) fs += "  cur.rgb *= texture(uShroudTex, vShroudUV).rgb;\n";
+	// In an eye image alpha says "the game drew here", whatever the material's alpha.
+	if (d.stereo && d.stereoOpaque) fs += "  cur.a = 1.0;\n";
 	fs += "  fragColor = cur;\n";
 	if (d.uiLayer) fs += "  xrUI = cur;\n"; // the same pixel, on a transparent background
 	fs += "}\n";

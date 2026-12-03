@@ -151,7 +151,8 @@ static Frame capture(const char *name)
 	return frame;
 }
 
-// One of the images the XR host is given: 0 composed, 1 world, 2 UI alone.
+// One of the images the XR host is given: 0 composed, 1 world, 2 UI alone,
+// 3 and 4 the left and right eye of the stereo world pass.
 static Frame captureXR(int which, const char *name)
 {
 	Frame frame;
@@ -941,6 +942,219 @@ static void caseXRSplit(IDirect3DDevice8 *dev)
 	expectPixel(after, "xr-split-after", 400, 150, 0x303030FF);
 }
 
+struct WorldVertex {
+	float x, y, z;
+	D3DCOLOR color;
+};
+static const DWORD kWorldFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+
+// The stereo world pass: every draw of the world is recorded a second time
+// for the two eyes, placed by each eye's own matrix. Covers what is and is not
+// repeated, the board's edges, the eyes' own depth buffer, alpha as coverage,
+// particles that arrive in view space, the stencil shadow sequence, and
+// leaving the world out of the flat frame once the eyes are known to work.
+static void caseXRStereo(IDirect3DDevice8 *dev)
+{
+	const char *n = "xr-stereo";
+	const int kEye = 256;
+	// A rectangle in the plane z, clockwise as the camera sees it.
+	auto quad = [&](float x0, float y0, float x1, float y1, float z, D3DCOLOR color) {
+		const WorldVertex v[4] = {{x0, y1, z, color}, {x1, y1, z, color}, {x0, y0, z, color}, {x1, y0, z, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(WorldVertex));
+	};
+	auto screenQuad = [&](float x0, float y0, float x1, float y1, D3DCOLOR color) {
+		const ScreenVertex v[4] = {{x0, y0, 0.5f, 1, color}, {x1, y0, 0.5f, 1, color}, {x0, y1, 0.5f, 1, color}, {x1, y1, 0.5f, 1, color}};
+		dev->SetVertexShader(kScreenFVF);
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ScreenVertex));
+		dev->SetVertexShader(kWorldFVF);
+	};
+
+	// The game's own camera: 200 units back from the origin, looking along +Z.
+	D3DMATRIX world = identity(), view = identity(), proj{};
+	view._43 = 200.0f;
+	proj._11 = 2.0f;
+	proj._22 = 2.0f;
+	proj._33 = 1000.0f / 999.0f;
+	proj._34 = 1.0f;
+	proj._43 = -1000.0f / 999.0f;
+	// The eyes, as the XR host gives them: OpenGL clip space, column-major.
+	// 100 world units fill half the image; the left eye sees the world shifted
+	// right, the right eye shifted left; smaller z is nearer.
+	float left[16] = {}, right[16] = {}, board[16] = {}, camera[16] = {};
+	left[0] = left[5] = left[10] = 0.01f;
+	left[15] = 1.0f;
+	memcpy(right, left, sizeof(left));
+	left[12] = 0.2f;
+	right[12] = -0.2f;
+	// The board: 100 units wide (x -50..50), half as deep (y -25..25).
+	board[0] = board[5] = board[10] = 0.01f;
+	board[15] = 1.0f;
+	// Takes view space back to the world: the inverse of `view`.
+	camera[0] = camera[5] = camera[10] = camera[15] = 1.0f;
+	camera[14] = -200.0f;
+
+	auto setup = [&]() {
+		dev->SetTransform(D3DTS_WORLD, &world);
+		dev->SetTransform(D3DTS_VIEW, &view);
+		dev->SetTransform(D3DTS_PROJECTION, &proj);
+		dev->SetTexture(0, nullptr);
+		dev->SetVertexShader(kWorldFVF);
+		dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+		dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+		dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+		dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+		dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	};
+
+	// ---- Frame 1: everything, in both the flat frame and the eyes ----------
+	d3d8gles_BeginXRFrame(true, false);
+	beginFrame(dev, 0xFF102040);
+	setup();
+	check(d3d8gles_BeginXRStereo(kEye, kEye, left, right, board, 0.5f, camera, false, true), "%s: BeginXRStereo", n);
+
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+	quad(-10, -10, 30, 10, -10, 0x80FF0000);  // red, nearer, drawn first; its alpha is not coverage
+	quad(-80, -20, 80, 20, 0, 0xFF00FF00);    // green, wider than the board
+	// Half-transparent white over the green's top edge and the board's far edge.
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	quad(35, 15, 45, 30, -5, 0x80FFFFFF);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+
+	// A particle: already in view space, the view matrix left at identity.
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_SORTED);
+	const D3DMATRIX none = identity();
+	dev->SetTransform(D3DTS_VIEW, &none);
+	quad(-45, -5, -35, 5, 195, 0xFF0000FF); // blue; in the world that is z = -5
+	dev->SetTransform(D3DTS_VIEW, &view);
+
+	// The interface is not part of the world.
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_2D);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	screenQuad(0, 0, 640, 40, 0xFFFF00FF);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+
+	// A stencil shadow: a volume that writes no colour and reaches past the
+	// board's edge, then a fill over the whole screen that halves the colour
+	// wherever the volume was counted.
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_SHADOWS);
+	dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+	dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+	dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+	dev->SetRenderState(D3DRS_STENCILREF, 0);
+	dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+	dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+	dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+	dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+	dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_INCR);
+	quad(40, -5, 70, 5, -5, 0xFFFFFFFF);
+	dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+	dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+	dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+	screenQuad(0, 0, 640, 360, 0x80808080);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+
+	d3d8gles_EndXRStereo();
+	check(d3d8gles_BeginXRUI(true), "%s: BeginXRUI", n);
+	const Frame flat = endFrame(dev, n);
+	check(d3d8gles_XRStereoMultiview(), "%s: both eyes in one image", n);
+	check(d3d8gles_XROrdinarySkipped() == 0, "%s: nothing left out of the flat frame", n);
+	const Frame l = captureXR(3, "xr-stereo-left");
+	const Frame r = captureXR(4, "xr-stereo-right");
+	check(l.width == kEye && l.height == kEye && r.width == kEye && r.height == kEye, "%s: eye images %dx%d", n, kEye, kEye);
+
+	// The flat frame, through the game's camera: x by 2/(z+200), 320 pixels a unit.
+	expectPixel(flat, n, 100, 180, 0x00FF00FF);
+	expectPixel(flat, n, 320, 180, 0xFF000080); // red in front; its own alpha, as Direct3D writes it
+	expectPixel(flat, n, 190, 180, 0x0000FFFF); // the particle
+	expectPixel(flat, n, 320, 20, 0xFF00FFFF);  // the interface
+	expectPixel(flat, n, 320, 100, 0x102040FF);
+	expectPixel(flat, n, 500, 180, 0x00800080); // green in the shadow (columns 451..549); Direct3D halves alpha too
+
+	// Left eye: column = 128 * (1.2 + x / 100), row = 128 * (1 - y / 100).
+	const char *ln = "xr-stereo-left";
+	expectPixel(l, ln, 120, 128, 0x00FF00FF); // green, alpha is coverage
+	expectPixel(l, ln, 160, 128, 0xFF0000FF); // red in front: the eyes have their own depth; opaque is full coverage
+	expectPixel(l, ln, 160, 105, 0x00FF00FF);
+	expectPixel(l, ln, 160, 95, 0x00000000);  // above the green: nothing, transparent
+	expectPixel(l, ln, 80, 128, 0x00000000);  // the green beyond the board's left edge (column 89.6) is cut off
+	expectPixel(l, ln, 102, 128, 0x0000FFFF); // the particle, back in the world
+	expectPixelNear(l, ln, 201, 105, 0x80FF80FF, 1); // white over green
+	expectPixelNear(l, ln, 201, 99, 0x80808080, 1);  // white over nothing: premultiplied, half covered
+	expectPixel(l, ln, 201, 92, 0x00000000);          // white beyond the board's far edge (row 96)
+	expectPixel(l, ln, 128, 10, 0x00000000);          // no interface in the eyes
+	expectPixel(l, ln, 212, 128, 0x008000FF);         // shadow on the green (the volume is columns 204.8..243.2)
+	expectPixel(l, ln, 190, 128, 0xFF0000FF);         // no shadow outside the volume
+	expectPixel(l, ln, 230, 128, 0x00000000);         // shadow on nothing stays nothing: shadows never add coverage
+	// Right eye: column = 128 * (0.8 + x / 100).
+	const char *rn = "xr-stereo-right";
+	expectPixel(r, rn, 70, 128, 0x00FF00FF);
+	expectPixel(r, rn, 120, 128, 0xFF0000FF);
+	expectPixel(r, rn, 51, 128, 0x0000FFFF);
+	expectPixel(r, rn, 161, 128, 0x008000FF); // shadow: columns 153.6..192, green ends at 166.4
+	expectPixel(r, rn, 180, 128, 0x00000000);
+	expectPixel(r, rn, 30, 128, 0x00000000);
+
+	// ---- Frame 2: the eyes are proven, so the flat world may be left out ----
+	d3d8gles_BeginXRFrame(true, true);
+	beginFrame(dev, 0xFF102040);
+	setup();
+	check(d3d8gles_BeginXRStereo(kEye, kEye, left, right, board, 0.5f, camera, false, true), "%s: BeginXRStereo again", n);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+	quad(-80, -20, 80, 20, 0, 0xFF00FF00);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+	d3d8gles_EndXRStereo();
+	check(d3d8gles_BeginXRUI(true), "%s: BeginXRUI again", n);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_2D);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	screenQuad(0, 0, 640, 40, 0xFFFF00FF);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+	const Frame without = endFrame(dev, "xr-stereo-elided");
+	check(d3d8gles_XROrdinarySkipped() == 1, "%s: one world draw left out of the flat frame (%u)", n, d3d8gles_XROrdinarySkipped());
+	check(d3d8gles_XRSplitReady(), "%s: split ready", n);
+	expectPixel(without, "xr-stereo-elided", 100, 180, 0x102040FF); // no green in the flat frame
+	expectPixel(without, "xr-stereo-elided", 320, 20, 0xFF00FFFF);  // the interface is still there
+	int w = 0, h = 0;
+	check(!gxvk_ReadXRImage(0, nullptr, 0, &w, &h) && w == 0, "%s: an incomplete flat frame is not offered to the host", n);
+	const Frame l2 = captureXR(3, "xr-stereo-left-2");
+	expectPixel(l2, "xr-stereo-left-2", 120, 128, 0x00FF00FF);
+	expectPixel(l2, "xr-stereo-left-2", 160, 128, 0x00FF00FF); // last frame's red is gone: the eyes start empty
+	expectPixel(l2, "xr-stereo-left-2", 160, 95, 0x00000000);
+	const Frame ui = captureXR(2, "xr-stereo-ui");
+	expectPixel(ui, "xr-stereo-ui", 320, 20, 0xFF00FFFF);
+	expectPixel(ui, "xr-stereo-ui", 100, 180, 0x00000000);
+
+	// ---- Frame 3: back to one flat frame ------------------------------------
+	d3d8gles_BeginXRFrame(false, false);
+	beginFrame(dev, 0xFF303030);
+	setup();
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+	quad(-80, -20, 80, 20, 0, 0xFF00FF00);
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	const Frame after = endFrame(dev, "xr-stereo-after");
+	expectPixel(after, "xr-stereo-after", 100, 180, 0x00FF00FF);
+	check(d3d8gles_XROrdinarySkipped() == 0, "%s: nothing left out once the eyes are off", n);
+	check(gxvk_ReadXRImage(0, nullptr, 0, &w, &h) == false && w == kWidth, "%s: the flat frame is offered again", n);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -973,6 +1187,7 @@ int main(int argc, char **argv)
 	caseRenderTargets(dev);
 	caseShroud(dev);
 	caseXRSplit(dev);
+	caseXRStereo(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

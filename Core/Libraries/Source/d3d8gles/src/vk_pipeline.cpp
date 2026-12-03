@@ -46,7 +46,9 @@
 
 #include "gx_fixedfunction.h"
 #include "XRWorldElision.h"
+#include "XRStereoPolicy.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +101,29 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL gxvkDebugCallback(VkDebugUtilsMessageSever
 	return VK_FALSE;
 }
 
+#if defined(GX_NO_GLES)
+// Which part of the engine is drawing (d3d8gles_SetDrawCategory). This lives
+// in the GLES backend's file; a build without that backend (the desktop rig)
+// gets the same thing here.
+enum GeneralsXDrawCategory {
+	GX_DRAWCAT_OTHER = 0,
+	GX_DRAWCAT_MODELS,
+	GX_DRAWCAT_SORTED,
+	GX_DRAWCAT_2D,
+	GX_DRAWCAT_TERRAIN,
+	GX_DRAWCAT_SHADOWS,
+	GX_DRAWCAT_SKIN,
+	GX_DRAWCAT_COUNT
+};
+static int s_gxDrawCategory = GX_DRAWCAT_OTHER;
+extern "C" int d3d8gles_SetDrawCategory(int category)
+{
+	const int prev = s_gxDrawCategory;
+	s_gxDrawCategory = (category >= 0 && category < GX_DRAWCAT_COUNT) ? category : GX_DRAWCAT_OTHER;
+	return prev;
+}
+#endif
+
 // An image the backend owns, with the layout it is currently in.
 struct GXVkImage {
 	VkImage image = VK_NULL_HANDLE;
@@ -109,6 +134,7 @@ struct GXVkImage {
 	VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	uint32_t width = 0, height = 0;
 	uint32_t levels = 1;
+	uint32_t layers = 1;
 };
 
 // The image behind a Direct3D texture.
@@ -138,6 +164,18 @@ struct GXVkProgram {
 	VkShaderModule vs = VK_NULL_HANDLE;
 	VkShaderModule fs = VK_NULL_HANDLE;
 	uint32_t id = 0;
+};
+
+// One draw as Direct3D asked for it, with its buffers and textures resolved.
+// Recorded once for the frame and, in the stereo world pass, again for the eyes.
+struct GXVkDraw {
+	unsigned primType = 0, primCount = 0, fvf = 0, stride = 0;
+	VkBuffer vertexBuffer = VK_NULL_HANDLE, indexBuffer = VK_NULL_HANDLE;
+	VkDeviceSize vertexOffset = 0, indexOffset = 0;
+	unsigned indexFormat = 0, first = 0;
+	int baseVertex = 0;
+	GXVkTexture *textures[3] = {nullptr, nullptr, nullptr};
+	VkSampler samplers[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 };
 
 // Direct3D state that Vulkan takes as dynamic state, in Direct3D's own terms.
@@ -345,13 +383,13 @@ public:
 	void setShroudFold(bool active) override { m_shroudFold = active; }
 	bool shroudFoldAvailable() override { return !m_shroudFoldDisabled; }
 	void configureXRMultiview(void *(*)(const char *)) override {}
-	bool beginXRStereo(int, int, const float *, const float *, const float *, float, const float *, bool, bool) override
-	{
-		notYet("beginXRStereo");
-		return false;
-	}
-	void endXRStereo() override {}
-	bool xrStereoMultiview() const override { return false; }
+	// The stereo world pass: from begin to end, every world draw is recorded
+	// a second time for the two eyes. Here that is always one pass over a
+	// two-layer image (multiview), whichever arrangement the caller asks for.
+	bool beginXRStereo(int width, int height, const float *leftClip, const float *rightClip, const float *board,
+	                   float aspect, const float *camera, bool atlas, bool multiview) override;
+	void endXRStereo() override;
+	bool xrStereoMultiview() const override { return m_eyeColor.image != VK_NULL_HANDLE; }
 	bool xrStereoAtlas() const override { return false; }
 	void drawXRDecorations(const float *, int) override {}
 	void drawXRHandShadow(const float *, int, const float *, const float *, int, float, float) override {}
@@ -365,7 +403,7 @@ public:
 	void writeCapture();
 	// One of the images the XR host is given, as RGBA8, top row first. False
 	// if that image is not available now (the same rule the host will see).
-	bool readXRImage(GXImage which, std::vector<uint8_t> &rgba, int &width, int &height);
+	bool readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
 	unsigned programCount() const { return (unsigned)m_programs.size(); }
 	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
@@ -381,7 +419,7 @@ private:
 	void destroyBackbuffer();
 	bool createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,
 	                 VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels = 1,
-	                 const VkComponentMapping *swizzle = nullptr);
+	                 const VkComponentMapping *swizzle = nullptr, uint32_t layers = 1);
 
 	// Textures.
 	bool beginUpload(); // start recording the upload command buffer if it is not open
@@ -393,7 +431,7 @@ private:
 	GXVkImage &targetColor() { return m_target ? m_target->image : m_backColor; }
 	GXVkImage *targetDepth();
 	// Copies level 0 of a colour image out as it is stored, top row first.
-	bool readImage(GXVkImage &image, std::vector<uint8_t> &bytes);
+	bool readImage(GXVkImage &image, std::vector<uint8_t> &bytes, uint32_t layer = 0);
 	VkSampler getSampler(WebGLDevice *dev, unsigned stage, bool hasMips);
 	bool formatSupports(VkFormat format, VkFormatFeatureFlags features) const;
 	void destroyImage(GXVkImage &image);
@@ -404,7 +442,12 @@ private:
 	bool submitAndWait();          // end the pass and the buffer, submit, block until the GPU is done
 	void beginPass();              // open a rendering pass on the current target, keeping its contents
 	void endPass();
-	void transition(GXVkImage &image, VkImageLayout to);
+	void transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to);
+	void transition(GXVkImage &image, VkImageLayout to) { transition(m_cmd, image, to); }
+	// The eyes' pass, in its own command buffer (see m_eyeCmd).
+	bool beginEyePass();
+	void endEyePass();
+	void destroyEyes();
 
 	// Draw path.
 	bool createDrawResources();
@@ -417,10 +460,16 @@ private:
 	VkDeviceSize ringAlloc(VkDeviceSize bytes, VkDeviceSize align);
 	GXVkBuffer *ensureBuffer(GLBufferState &state, const std::vector<BYTE> &bits);
 	GXVkProgram *getProgram(const gxff::ProgramDesc &desc);
-	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType);
-	void applyDynamicState(WebGLDevice *dev, unsigned primType);
-	void applyBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc);
-	void applyVertexInput(const gxff::FVFLayout &layout, unsigned fvf, unsigned stride);
+	struct Bound;
+	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, bool eyes = false,
+	                       bool eyeShadow = false);
+	void applyDynamicState(WebGLDevice *dev, unsigned primType, VkCommandBuffer cmd, Bound &bound, bool eyes,
+	                       bool eyeShadow);
+	void updateBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc); // into the streaming buffer, if changed
+	void bindBlocks(VkCommandBuffer cmd, Bound &bound);
+	void applyVertexInput(const gxff::FVFLayout &layout, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound);
+	void recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &bound, const gxff::ProgramDesc &desc,
+	                VkPipeline pipeline, const GXVkDraw &draw, bool eyes, bool eyeShadow);
 	void drawCommon(WebGLDevice *dev, unsigned primType, unsigned primCount, unsigned fvf, unsigned stride,
 	                VkBuffer vertexBuffer, VkDeviceSize vertexOffset, VkBuffer indexBuffer, VkDeviceSize indexOffset,
 	                unsigned indexFormat, unsigned first, int baseVertex);
@@ -491,8 +540,19 @@ private:
 	gxff::SceneBlock m_scene{};
 	gxff::ObjectBlock m_object{};
 
-	// What the command buffer being recorded has bound. Forgotten whenever a
-	// new one begins.
+	gxff::StereoBlock m_stereo{};
+
+	// The blocks as last written to the streaming buffer, and where. Forgotten
+	// at every submit, which empties that buffer.
+	struct Blocks {
+		bool sceneValid = false, objectValid = false, stereoValid = false;
+		uint32_t sceneAt = 0, objectAt = 0, stereoAt = 0;
+		gxff::SceneBlock scene;
+		gxff::ObjectBlock object;
+	} m_blocks;
+
+	// What a command buffer being recorded has bound. Forgotten whenever a new
+	// one begins. One for the frame's commands, one for the eyes'.
 	struct Bound {
 		bool dynamicValid = false;
 		GXVkDynamicState dynamic{};
@@ -503,11 +563,9 @@ private:
 		VkIndexType indexType = VK_INDEX_TYPE_UINT16;
 		VkImageView textureView[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 		VkSampler textureSampler[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-		bool sceneValid = false, objectValid = false, blocksBound = false;
-		uint32_t sceneAt = 0, objectAt = 0;
-		gxff::SceneBlock scene;
-		gxff::ObjectBlock object;
-	} m_bound;
+		bool blocksBound = false;
+		uint32_t sceneAt = 0, objectAt = 0, stereoAt = 0;
+	} m_bound, m_eyeBound;
 
 	VkInstance m_instance = VK_NULL_HANDLE;
 	VkDebugUtilsMessengerEXT m_messenger = VK_NULL_HANDLE;
@@ -530,9 +588,29 @@ private:
 	// it was just before the UI.
 	bool uiPass() const { return m_xrUI && !m_target; }
 	bool m_xrSplitRequested = false, m_xrUI = false, m_xrSplitReady = false, m_xrWorldValid = false;
-	bool m_xrStereoReady = false; // the stereo world pass, when it exists
 	GXWorldElision m_xrElision;
 	GXVkImage m_xrWorld, m_xrUILayer;
+
+	// Stereo world pass. The eyes' draws go into a command buffer of their
+	// own, as one pass that stays open while the frame's own passes come and
+	// go: on a tile-based GPU every pass that is closed and reopened costs a
+	// full store and reload of its images. It is submitted after the frame's
+	// commands, so a texture the frame drew into is finished before an eye
+	// draw samples it. Both eyes are the two layers of one image.
+	bool m_multiview = false; // the device can do it
+	VkCommandBuffer m_eyeCmd = VK_NULL_HANDLE;
+	bool m_eyeRecording = false, m_eyeInPass = false;
+	bool m_eyeClear = false; // the next pass on the eye images starts them empty
+	GXVkImage m_eyeColor, m_eyeDepth;
+	bool m_xrStereoActive = false; // between beginXRStereo and endXRStereo
+	bool m_xrStereoReady = false;  // the eye images hold this frame's world
+	bool m_xrStereoSeen = false;   // beginXRStereo was called this frame
+	// Whether the eye images have been seen to really hold something: read
+	// back once, then trusted; while they do not, read again every 120 passes.
+	bool m_xrStereoCoverage = false;
+	unsigned m_xrStereoProbeWait = 0;
+	unsigned m_xrStereoDraws = 0, m_xrStereoPasses = 0;
+	int m_captureEvery = 0; // debug.gxvk.capture
 
 	// The texture draws go to; null for the backbuffer.
 	GXVkTexture *m_target = nullptr;
@@ -700,6 +778,7 @@ bool GXVkPipeline::createDevice()
 	want13.shaderDemoteToHelperInvocation = VK_TRUE; // what `discard` compiles to; required of every 1.3 device
 	VkPhysicalDeviceVulkan11Features want11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &want13};
 	want11.multiview = have11.multiview; // the stereo world pass
+	m_multiview = have11.multiview != VK_FALSE;
 	VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &want11};
 
 	const float priority = 1.0f;
@@ -735,11 +814,12 @@ bool GXVkPipeline::createDevice()
 	VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 	alloc.commandPool = m_pool;
 	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	alloc.commandBufferCount = 2;
-	VkCommandBuffer buffers[2];
+	alloc.commandBufferCount = 3;
+	VkCommandBuffer buffers[3];
 	if (!gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, buffers), "vkAllocateCommandBuffers")) return false;
 	m_cmd = buffers[0];
 	m_uploadCmd = buffers[1];
+	m_eyeCmd = buffers[2];
 
 	VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	return gxvkOk(vkCreateFence(m_device, &fence, nullptr, &m_fence), "vkCreateFence");
@@ -771,7 +851,7 @@ VkFormat GXVkPipeline::pickDepthStencilFormat() const
 
 bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,
                                VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels,
-                               const VkComponentMapping *swizzle)
+                               const VkComponentMapping *swizzle, uint32_t layers)
 {
 	out = GXVkImage{};
 	out.format = format;
@@ -779,13 +859,14 @@ bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, 
 	out.width = width;
 	out.height = height;
 	out.levels = levels;
+	out.layers = layers;
 
 	VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	info.imageType = VK_IMAGE_TYPE_2D;
 	info.format = format;
 	info.extent = {width, height, 1};
 	info.mipLevels = levels;
-	info.arrayLayers = 1;
+	info.arrayLayers = layers;
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
 	info.usage = usage;
@@ -806,10 +887,10 @@ bool GXVkPipeline::createImage(GXVkImage &out, uint32_t width, uint32_t height, 
 
 	VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 	view.image = out.image;
-	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	view.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 	view.format = format;
 	if (swizzle) view.components = *swizzle;
-	view.subresourceRange = {aspect, 0, levels, 0, 1};
+	view.subresourceRange = {aspect, 0, levels, 0, layers};
 	return gxvkOk(vkCreateImageView(m_device, &view, nullptr, &out.view), "vkCreateImageView");
 }
 
@@ -851,6 +932,7 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 {
 	if (m_ready) return true;
 	if (backbufferWidth <= 0 || backbufferHeight <= 0) return false;
+	m_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
 	m_ready = createInstance() && pickPhysicalDevice() && createDevice() &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
 	gxvkLog("initContext %dx%d: %s", backbufferWidth, backbufferHeight, m_ready ? "ready" : "FAILED");
@@ -883,10 +965,12 @@ bool GXVkPipeline::beginCommands()
 
 bool GXVkPipeline::submitAndWait()
 {
-	if (!m_recording && !m_uploading) return true;
+	if (!m_recording && !m_uploading && !m_eyeRecording) return true;
 	endPass();
+	endEyePass();
 	// Uploads first: every draw recorded here expects its textures filled.
-	VkCommandBuffer buffers[2];
+	// The eyes last: their draws sample what the frame's passes drew.
+	VkCommandBuffer buffers[3];
 	uint32_t count = 0;
 	bool ok = true;
 	if (m_uploading) {
@@ -898,6 +982,11 @@ bool GXVkPipeline::submitAndWait()
 		m_recording = false;
 		ok = gxvkOk(vkEndCommandBuffer(m_cmd), "vkEndCommandBuffer") && ok;
 		buffers[count++] = m_cmd;
+	}
+	if (m_eyeRecording) {
+		m_eyeRecording = false;
+		ok = gxvkOk(vkEndCommandBuffer(m_eyeCmd), "vkEndCommandBuffer(eyes)") && ok;
+		buffers[count++] = m_eyeCmd;
 	}
 	if (!ok) return false;
 
@@ -914,6 +1003,8 @@ bool GXVkPipeline::submitAndWait()
 	// replaced or released while commands still named it can go.
 	m_ringHead = 0;
 	m_bound = Bound{};
+	m_eyeBound = Bound{};
+	m_blocks.sceneValid = m_blocks.objectValid = m_blocks.stereoValid = false;
 	m_submitSerial++;
 	for (GXVkBuffer *buffer : m_retired) {
 		destroyBuffer(*buffer);
@@ -935,7 +1026,7 @@ bool GXVkPipeline::submitAndWait()
 	return done;
 }
 
-void GXVkPipeline::transition(GXVkImage &image, VkImageLayout to)
+void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to)
 {
 	if (image.layout == to) return;
 	// Stage and access for each layout this backend uses.
@@ -967,8 +1058,8 @@ void GXVkPipeline::transition(GXVkImage &image, VkImageLayout to)
 	barrier.newLayout = to;
 	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = image.image;
-	barrier.subresourceRange = {image.aspect, 0, image.levels, 0, 1};
-	vkCmdPipelineBarrier(m_cmd, from.stage, dest.stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+	barrier.subresourceRange = {image.aspect, 0, image.levels, 0, image.layers};
+	vkCmdPipelineBarrier(cmd, from.stage, dest.stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 	image.layout = to;
 }
 
@@ -1091,7 +1182,13 @@ void GXVkPipeline::beginXRFrame(bool split, bool elideOrdinaryWorld)
 	m_xrSplitRequested = split;
 	if (m_xrUI) endPass(); // a frame that never reached Present: back to one output
 	m_xrUI = false;
-	m_xrStereoReady = false;
+	// A frame that went by without a stereo pass: the next one proves itself again.
+	if (!m_xrStereoSeen) {
+		m_xrStereoCoverage = false;
+		m_xrStereoProbeWait = 0;
+	}
+	m_xrStereoSeen = false;
+	m_xrStereoActive = m_xrStereoReady = false;
 	// A skipped render keeps the last published pair; only asking for the
 	// composed image alone withdraws it.
 	if (!split) m_xrSplitReady = false;
@@ -1152,27 +1249,178 @@ bool GXVkPipeline::beginXRUI(bool elideWorldCopy)
 	return true;
 }
 
-bool GXVkPipeline::readXRImage(GXImage which, std::vector<uint8_t> &rgba, int &width, int &height)
+// ---------------------------------------------------------------------------
+// XR frame: the world again, once for each eye
+// ---------------------------------------------------------------------------
+
+void GXVkPipeline::destroyEyes()
+{
+	destroyImage(m_eyeColor);
+	destroyImage(m_eyeDepth);
+	m_eyeInPass = false;
+	m_xrStereoActive = m_xrStereoReady = m_xrStereoCoverage = false;
+	m_xrStereoProbeWait = 0;
+}
+
+bool GXVkPipeline::beginEyePass()
+{
+	if (m_eyeInPass) return true;
+	if (!m_eyeColor.image || !m_eyeDepth.image) return false;
+	if (!m_eyeRecording) {
+		VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		if (!gxvkOk(vkBeginCommandBuffer(m_eyeCmd, &begin), "vkBeginCommandBuffer(eyes)")) return false;
+		m_eyeRecording = true;
+		m_eyeBound = Bound{};
+	}
+	if (!m_blocks.stereoValid) {
+		m_blocks.stereoAt = (uint32_t)ringAlloc(sizeof(m_stereo), m_uniformAlign);
+		memcpy(m_ring.mapped + m_blocks.stereoAt, &m_stereo, sizeof(m_stereo));
+		m_blocks.stereoValid = true;
+	}
+	transition(m_eyeCmd, m_eyeColor, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	transition(m_eyeCmd, m_eyeDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+	// Empty means transparent: alpha in an eye image is "the game drew here".
+	VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+	color.imageView = m_eyeColor.view;
+	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = m_eyeClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingAttachmentInfo depth = color;
+	depth.imageView = m_eyeDepth.view;
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	depth.clearValue.depthStencil = {1.0f, 0};
+
+	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+	info.renderArea = {{0, 0}, {m_eyeColor.width, m_eyeColor.height}};
+	info.layerCount = 1;
+	info.viewMask = 3; // both layers, one draw each
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	info.pDepthAttachment = &depth;
+	info.pStencilAttachment = &depth;
+	vkCmdBeginRendering(m_eyeCmd, &info);
+	m_eyeInPass = true;
+	m_eyeClear = false;
+	return true;
+}
+
+void GXVkPipeline::endEyePass()
+{
+	if (!m_eyeInPass) return;
+	vkCmdEndRendering(m_eyeCmd);
+	m_eyeInPass = false;
+	transition(m_eyeCmd, m_eyeColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); // as the XR host samples it
+}
+
+bool GXVkPipeline::beginXRStereo(int width, int height, const float *left, const float *right, const float *board,
+                                 float aspect, const float *camera, bool /*atlas*/, bool /*multiview*/)
+{
+	m_xrStereoActive = m_xrStereoReady = false;
+	m_xrStereoDraws = 0;
+	if (!m_ready || !m_multiview || !m_xrSplitRequested || m_target || width < 64 || height < 64 || width > 2560 ||
+	    height > 2560 || !left || !right || !board || !camera || !gxXrStereoAspectValid(aspect)) return false;
+	for (int i = 0; i < 16; i++) {
+		if (!std::isfinite(left[i]) || !std::isfinite(right[i]) || !std::isfinite(board[i]) || !std::isfinite(camera[i]))
+			return false;
+	}
+	if ((uint32_t)width != m_eyeColor.width || (uint32_t)height != m_eyeColor.height) {
+		submitAndWait(); // nothing recorded may still name the old images
+		destroyEyes();
+		const bool ok =
+			createImage(m_eyeColor, (uint32_t)width, (uint32_t)height, m_backColor.format,
+			            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+			            VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, 2) &&
+			createImage(m_eyeDepth, (uint32_t)width, (uint32_t)height, m_backDepth.format,
+			            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+			            1, nullptr, 2);
+		if (!ok) {
+			destroyEyes();
+			gxvkLog("stereo world pass: no %dx%d eye images, the flat board stays", width, height);
+			return false;
+		}
+		gxvkLog("stereo world pass: %dx%d for each eye, both eyes in one pass", width, height);
+	}
+	memcpy(m_stereo.eyes[0], left, sizeof(m_stereo.eyes[0]));
+	memcpy(m_stereo.eyes[1], right, sizeof(m_stereo.eyes[1]));
+	memcpy(m_stereo.board, board, sizeof(m_stereo.board));
+	memcpy(m_stereo.camera, camera, sizeof(m_stereo.camera));
+	m_stereo.aspect = aspect;
+	m_blocks.stereoValid = false;
+
+	// Opened now, so the images are emptied even if nothing is drawn into them.
+	endEyePass();
+	m_eyeClear = true;
+	if (!reserveRing(0) || !beginEyePass()) return false;
+	m_xrStereoActive = m_xrStereoSeen = true;
+	return true;
+}
+
+void GXVkPipeline::endXRStereo()
+{
+	if (!m_xrStereoActive) return;
+	m_xrStereoActive = false;
+	// Draws were recorded, but every one of them may have landed off the board
+	// or outside both eyes. The host hides the flat board only for eye images
+	// that were seen to hold something: looked at once when a pass first has
+	// draws, and again every 120 passes while they stay empty. A pass that is
+	// looked at costs a wait for the GPU; one that is trusted costs nothing.
+	if (m_xrStereoDraws && !m_xrStereoCoverage && m_xrStereoProbeWait == 0) {
+		bool covered = true;
+		std::vector<uint8_t> pixels;
+		for (uint32_t eye = 0; eye < 2; eye++) {
+			unsigned alpha = 0, rgb = 0;
+			const bool read = readImage(m_eyeColor, pixels, eye);
+			for (size_t i = 0; read && i + 3 < pixels.size(); i += 4) {
+				alpha += pixels[i + 3] > 0;
+				rgb += (pixels[i] | pixels[i + 1] | pixels[i + 2]) != 0;
+			}
+			const bool valid = read && alpha >= 64;
+			covered = covered && valid;
+			gxvkLog("stereo world pass: eye %u has %u covered pixels, %u with colour: %s", eye, alpha, rgb,
+			        valid ? "visible" : "EMPTY, the flat board stays");
+		}
+		m_xrStereoCoverage = covered;
+		m_xrStereoProbeWait = 120;
+	} else if (m_xrStereoProbeWait) {
+		m_xrStereoProbeWait--;
+	}
+	m_xrStereoReady = m_xrStereoDraws > 0 && m_xrStereoCoverage;
+	if ((m_xrStereoPasses++ % 600) == 0)
+		gxvkLog("stereo world pass %u: %u draws for both eyes, %s", m_xrStereoPasses, m_xrStereoDraws,
+		        m_xrStereoReady ? "shown" : "not shown");
+}
+
+bool GXVkPipeline::readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height)
 {
 	if (!m_ready) return false;
 	GXVkImage *image = nullptr;
+	uint32_t layer = 0;
 	switch (which) {
 	case GXImage::Composed: image = m_xrElision.composedComplete ? &m_backColor : nullptr; break;
 	case GXImage::World:
 		image = m_xrWorldValid && !m_xrElision.pendingMissing && m_xrElision.composedComplete ? &m_xrWorld : nullptr;
 		break;
 	case GXImage::UI: image = &m_xrUILayer; break;
+	case GXImage::Stereo:
+		image = m_xrStereoReady && (eye == 0 || eye == 1) ? &m_eyeColor : nullptr;
+		layer = (uint32_t)eye;
+		break;
 	default: break;
 	}
 	if (!image || !image->image) return false;
 	width = (int)image->width;
 	height = (int)image->height;
-	return readImage(*image, rgba);
+	return readImage(*image, rgba, layer);
 }
 
 // Blocks until the GPU has finished everything recorded so far.
-bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes)
+bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes, uint32_t layer)
 {
+	// The eyes' commands run after the frame's. A copy recorded now would run
+	// ahead of them, so whatever is recorded for the eyes is run first.
+	if (m_eyeRecording && !submitAndWait()) return false;
 	const VkDeviceSize size = (VkDeviceSize)image.width * image.height * 4;
 	GXVkBuffer buffer;
 	if (!createBuffer(buffer, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
@@ -1182,7 +1430,7 @@ bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes)
 		const VkImageLayout before = image.layout;
 		transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		VkBufferImageCopy region{};
-		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
 		region.imageExtent = {image.width, image.height, 1};
 		vkCmdCopyImageToBuffer(m_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &region);
 		if (before != VK_IMAGE_LAYOUT_UNDEFINED) transition(image, before);
@@ -1267,8 +1515,7 @@ void GXVkPipeline::present()
 	}
 	// debug.gxvk.capture = N (GXVK_CAPTURE elsewhere): every Nth frame is
 	// written out, so a session with nobody looking can still be checked.
-	static const int s_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
-	if (s_captureEvery > 0 && m_frame % (unsigned)s_captureEvery == 0) writeCapture();
+	if (m_captureEvery > 0 && m_frame % (unsigned)m_captureEvery == 0) writeCapture();
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,17 +1563,17 @@ void GXVkPipeline::destroyBuffer(GXVkBuffer &buffer)
 
 bool GXVkPipeline::createDrawResources()
 {
-	// Set 0: the scene and object uniform blocks, both read from the streaming
-	// buffer at an offset given when the set is bound.
-	VkDescriptorSetLayoutBinding blocks[2]{};
-	for (uint32_t i = 0; i < 2; i++) {
+	// Set 0: the scene, object and stereo uniform blocks, each read from the
+	// streaming buffer at an offset given when the set is bound.
+	VkDescriptorSetLayoutBinding blocks[3]{};
+	for (uint32_t i = 0; i < 3; i++) {
 		blocks[i].binding = i;
 		blocks[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		blocks[i].descriptorCount = 1;
 		blocks[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo blockLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-	blockLayout.bindingCount = 2;
+	blockLayout.bindingCount = 3;
 	blockLayout.pBindings = blocks;
 	if (!gxvkOk(vkCreateDescriptorSetLayout(m_device, &blockLayout, nullptr, &m_blockSetLayout), "block set layout")) return false;
 
@@ -1356,7 +1603,7 @@ bool GXVkPipeline::createDrawResources()
 	if (!createBuffer(m_ring, kRingSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
 	                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
 
-	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2};
+	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3};
 	VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
 	pool.maxSets = 1;
 	pool.poolSizeCount = 1;
@@ -1368,10 +1615,11 @@ bool GXVkPipeline::createDrawResources()
 	alloc.pSetLayouts = &m_blockSetLayout;
 	if (!gxvkOk(vkAllocateDescriptorSets(m_device, &alloc, &m_blockSet), "vkAllocateDescriptorSets")) return false;
 
-	const VkDescriptorBufferInfo ranges[2] = {{m_ring.buffer, 0, sizeof(gxff::SceneBlock)},
-	                                          {m_ring.buffer, 0, sizeof(gxff::ObjectBlock)}};
-	VkWriteDescriptorSet writes[2]{};
-	for (uint32_t i = 0; i < 2; i++) {
+	const VkDescriptorBufferInfo ranges[3] = {{m_ring.buffer, 0, sizeof(gxff::SceneBlock)},
+	                                          {m_ring.buffer, 0, sizeof(gxff::ObjectBlock)},
+	                                          {m_ring.buffer, 0, sizeof(gxff::StereoBlock)}};
+	VkWriteDescriptorSet writes[3]{};
+	for (uint32_t i = 0; i < 3; i++) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[i].dstSet = m_blockSet;
 		writes[i].dstBinding = i;
@@ -1379,14 +1627,15 @@ bool GXVkPipeline::createDrawResources()
 		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		writes[i].pBufferInfo = &ranges[i];
 	}
-	vkUpdateDescriptorSets(m_device, 2, writes, 0, nullptr);
+	vkUpdateDescriptorSets(m_device, 3, writes, 0, nullptr);
 	return true;
 }
 
 bool GXVkPipeline::reserveRing(VkDeviceSize bytes)
 {
-	// Every draw may also upload both uniform blocks.
-	const VkDeviceSize need = bytes + sizeof(gxff::SceneBlock) + sizeof(gxff::ObjectBlock) + 2 * m_uniformAlign + 64;
+	// Every draw may also upload the uniform blocks.
+	const VkDeviceSize need = bytes + sizeof(gxff::SceneBlock) + sizeof(gxff::ObjectBlock) + sizeof(gxff::StereoBlock) +
+	                          3 * m_uniformAlign + 64;
 	if (need > kRingSize) return false;
 	if (m_ringHead + need > kRingSize) submitAndWait(); // empties the ring; the pass reopens with its contents kept
 	return true;
@@ -1477,22 +1726,27 @@ GXVkProgram *GXVkPipeline::getProgram(const gxff::ProgramDesc &desc)
 // A pipeline is the shader pair plus the state Vulkan cannot change on the
 // fly on this hardware: blending, the colour write mask and the kind of
 // primitive. Everything else is dynamic state (applyDynamicState).
-VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType)
+//
+// In the eyes' pass (eyes) alpha is coverage: it is written whatever the
+// game's colour mask says, except by shadows, which only darken what is there.
+VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, bool eyes, bool eyeShadow)
 {
 	const bool blend = dev->getRenderState(D3DRS_ALPHABLENDENABLE) != 0;
 	DWORD src = blend ? dev->getRenderState(D3DRS_SRCBLEND) : 0;
 	DWORD dst = blend ? dev->getRenderState(D3DRS_DESTBLEND) : 0;
 	if (blend && !src) src = D3DBLEND_ONE;
 	if (blend && !dst) dst = D3DBLEND_ZERO;
-	const uint32_t mask = dev->getRenderState(D3DRS_COLORWRITEENABLE) & 0xF;
+	uint32_t mask = dev->getRenderState(D3DRS_COLORWRITEENABLE) & 0xF;
+	if (eyes) mask = (mask & 7) | (eyeShadow ? 0 : 8);
 	const unsigned topologyClass = gxvkTopologyClass(primType);
 	// A pipeline is built for one attachment format: the backbuffer's (0) or
-	// a texture target's (1; they are all B8G8R8A8).
-	const VkFormat colorFormat = targetColor().format;
+	// a texture target's (1; they are all B8G8R8A8). The eye images have the
+	// backbuffer's.
+	const VkFormat colorFormat = eyes ? m_eyeColor.format : targetColor().format;
 	const unsigned formatSlot = colorFormat == m_backColor.format ? 0 : 1;
-	const bool ui = uiPass();
-	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)(ui ? 1 : 0) << 21) |
-	                     ((uint64_t)formatSlot << 20) | ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) |
+	const bool ui = !eyes && uiPass();
+	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)(eyes ? 1 : 0) << 22) |
+	                     ((uint64_t)(ui ? 1 : 0) << 21) | ((uint64_t)formatSlot << 20) | ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) |
 	                     ((uint64_t)(src & 0x1F) << 8) | (uint64_t)(dst & 0x1F);
 	const auto found = m_pipelines.find(key);
 	if (found != m_pipelines.end()) return found->second;
@@ -1533,10 +1787,11 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	attachment.dstColorBlendFactor = attachment.dstAlphaBlendFactor = gxvkBlendFactor(dst);
 	attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_ADD;
 	attachment.colorWriteMask = mask; // D3DCOLORWRITEENABLE_* and VK_COLOR_COMPONENT_* are the same bits
-	if (ui) {
+	if (ui || eyes) {
 		// Colour blends as Direct3D asked, on both outputs. Alpha records
-		// coverage instead, so the UI layer comes out premultiplied over its
-		// transparent clear (the GLES backend's glBlendFuncSeparate).
+		// coverage instead, so the UI layer (and each eye image) comes out
+		// premultiplied over its transparent clear (the GLES backend's
+		// glBlendFuncSeparate).
 		attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 		attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 	}
@@ -1558,6 +1813,7 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	dynamic.pDynamicStates = dynamicStates;
 
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+	rendering.viewMask = eyes ? 3 : 0;
 	rendering.colorAttachmentCount = ui ? 2 : 1;
 	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_backDepth.format;
@@ -1946,7 +2202,8 @@ VkSampler GXVkPipeline::getSampler(WebGLDevice *dev, unsigned stage, bool hasMip
 // Draw path: per-draw state
 // ---------------------------------------------------------------------------
 
-void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType)
+void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkCommandBuffer cmd, Bound &bound, bool eyes,
+                                     bool eyeShadow)
 {
 	const D3DVIEWPORT8 &vp = dev->getViewport();
 	GXVkDynamicState s{};
@@ -1970,40 +2227,53 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType)
 	s.vpMinZ = vp.MinZ;
 	s.vpMaxZ = vp.MaxZ;
 	s.topology = primType;
-	if (m_bound.dynamicValid && s == m_bound.dynamic) return;
-	m_bound.dynamic = s;
-	m_bound.dynamicValid = true;
+	VkExtent2D target{targetColor().width, targetColor().height};
+	if (eyes) {
+		// An eye image is filled whole, whatever the game's viewport is. The
+		// stencil tags that models leave for the central camera stay out of
+		// it: there only shadows use the stencil.
+		target = {m_eyeColor.width, m_eyeColor.height};
+		s.vpX = s.vpY = 0;
+		s.vpW = target.width;
+		s.vpH = target.height;
+		s.vpMinZ = 0.0f;
+		s.vpMaxZ = 1.0f;
+		if (!eyeShadow) s.stencilEnable = 0;
+	}
+	if (bound.dynamicValid && s == bound.dynamic) return;
+	bound.dynamic = s;
+	bound.dynamicValid = true;
 
 	// Direct3D's viewport, with the height negated so +Y in clip space is up
 	// as Direct3D has it. The image comes out top row first on every target.
-	const VkViewport viewport{(float)vp.X, (float)(vp.Y + vp.Height), (float)vp.Width, -(float)vp.Height, vp.MinZ, vp.MaxZ};
-	vkCmdSetViewport(m_cmd, 0, 1, &viewport);
-	const VkRect2D scissor{{0, 0}, {targetColor().width, targetColor().height}}; // Direct3D 8 has no scissor
-	vkCmdSetScissor(m_cmd, 0, 1, &scissor);
+	const VkViewport viewport{(float)s.vpX, (float)(s.vpY + s.vpH), (float)s.vpW, -(float)s.vpH, s.vpMinZ, s.vpMaxZ};
+	vkCmdSetViewport(cmd, 0, 1, &viewport);
+	const VkRect2D scissor{{0, 0}, target}; // Direct3D 8 has no scissor
+	vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-	vkCmdSetCullMode(m_cmd, s.cullMode == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT :
+	vkCmdSetCullMode(cmd, s.cullMode == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT :
 	                        s.cullMode == D3DCULL_CCW ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
-	vkCmdSetPrimitiveTopology(m_cmd, gxvkTopology(primType));
+	vkCmdSetPrimitiveTopology(cmd, gxvkTopology(primType));
 
-	vkCmdSetDepthTestEnable(m_cmd, s.zEnable ? VK_TRUE : VK_FALSE);
-	vkCmdSetDepthWriteEnable(m_cmd, s.zWrite ? VK_TRUE : VK_FALSE);
-	vkCmdSetDepthCompareOp(m_cmd, gxvkCompareOp(s.zFunc ? s.zFunc : D3DCMP_LESSEQUAL));
+	vkCmdSetDepthTestEnable(cmd, s.zEnable ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthWriteEnable(cmd, s.zWrite ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthCompareOp(cmd, gxvkCompareOp(s.zFunc ? s.zFunc : D3DCMP_LESSEQUAL));
 	// Direct3D 8 ZBIAS 0..16 pulls towards the viewer (same numbers as the
 	// GLES backend's glPolygonOffset(-1, -2 * zbias)).
-	vkCmdSetDepthBiasEnable(m_cmd, s.zBias ? VK_TRUE : VK_FALSE);
-	vkCmdSetDepthBias(m_cmd, -(float)s.zBias * 2.0f, 0.0f, -1.0f);
+	vkCmdSetDepthBiasEnable(cmd, s.zBias ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthBias(cmd, -(float)s.zBias * 2.0f, 0.0f, -1.0f);
 
 	// Reference and masks pass through as Direct3D gave them (low 8 bits of
 	// the reference; a mask of 0 is a real value meaning "compare no bits").
-	vkCmdSetStencilTestEnable(m_cmd, s.stencilEnable ? VK_TRUE : VK_FALSE);
-	vkCmdSetStencilOp(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, gxvkStencilOp(s.stencilFail), gxvkStencilOp(s.stencilPass),
+	vkCmdSetStencilTestEnable(cmd, s.stencilEnable ? VK_TRUE : VK_FALSE);
+	vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, gxvkStencilOp(s.stencilFail), gxvkStencilOp(s.stencilPass),
 	                  gxvkStencilOp(s.stencilZFail), gxvkCompareOp(s.stencilFunc));
-	vkCmdSetStencilCompareMask(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilMask);
-	vkCmdSetStencilWriteMask(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilWriteMask);
-	vkCmdSetStencilReference(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilRef & 0xFFu);
+	vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilMask);
+	vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilWriteMask);
+	vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilRef & 0xFFu);
 }
 
-void GXVkPipeline::applyBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc)
+void GXVkPipeline::updateBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc)
 {
 	// Only what this program reads is refreshed; the rest keeps its last
 	// value, so a run of 2D draws never re-uploads because a light changed.
@@ -2056,31 +2326,41 @@ void GXVkPipeline::applyBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc)
 		m_object.numLights = n;
 	}
 
-	bool rebind = !m_bound.blocksBound;
-	if (!m_bound.sceneValid || memcmp(&m_scene, &m_bound.scene, sizeof(m_scene)) != 0) {
-		m_bound.sceneAt = (uint32_t)ringAlloc(sizeof(m_scene), m_uniformAlign);
-		memcpy(m_ring.mapped + m_bound.sceneAt, &m_scene, sizeof(m_scene));
-		m_bound.scene = m_scene;
-		m_bound.sceneValid = rebind = true;
+	if (!m_blocks.sceneValid || memcmp(&m_scene, &m_blocks.scene, sizeof(m_scene)) != 0) {
+		m_blocks.sceneAt = (uint32_t)ringAlloc(sizeof(m_scene), m_uniformAlign);
+		memcpy(m_ring.mapped + m_blocks.sceneAt, &m_scene, sizeof(m_scene));
+		m_blocks.scene = m_scene;
+		m_blocks.sceneValid = true;
 	}
-	if (!m_bound.objectValid || memcmp(&m_object, &m_bound.object, sizeof(m_object)) != 0) {
-		m_bound.objectAt = (uint32_t)ringAlloc(sizeof(m_object), m_uniformAlign);
-		memcpy(m_ring.mapped + m_bound.objectAt, &m_object, sizeof(m_object));
-		m_bound.object = m_object;
-		m_bound.objectValid = rebind = true;
-	}
-	if (rebind) {
-		const uint32_t offsets[2] = {m_bound.sceneAt, m_bound.objectAt};
-		vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 2, offsets);
-		m_bound.blocksBound = true;
+	if (!m_blocks.objectValid || memcmp(&m_object, &m_blocks.object, sizeof(m_object)) != 0) {
+		m_blocks.objectAt = (uint32_t)ringAlloc(sizeof(m_object), m_uniformAlign);
+		memcpy(m_ring.mapped + m_blocks.objectAt, &m_object, sizeof(m_object));
+		m_blocks.object = m_object;
+		m_blocks.objectValid = true;
 	}
 }
 
-void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride)
+// Points a command buffer at the blocks as they now stand in the streaming
+// buffer. The stereo block's place only means something in the eyes' pass;
+// elsewhere no shader reads it.
+void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
+{
+	const uint32_t stereoAt = m_blocks.stereoValid ? m_blocks.stereoAt : 0;
+	if (bound.blocksBound && bound.sceneAt == m_blocks.sceneAt && bound.objectAt == m_blocks.objectAt &&
+	    bound.stereoAt == stereoAt) return;
+	const uint32_t offsets[3] = {m_blocks.sceneAt, m_blocks.objectAt, stereoAt};
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 3, offsets);
+	bound.blocksBound = true;
+	bound.sceneAt = m_blocks.sceneAt;
+	bound.objectAt = m_blocks.objectAt;
+	bound.stereoAt = stereoAt;
+}
+
+void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound)
 {
 	const uint64_t key = ((uint64_t)fvf << 32) | stride;
-	if (m_bound.vertexInput == key) return;
-	m_bound.vertexInput = key;
+	if (bound.vertexInput == key) return;
+	bound.vertexInput = key;
 
 	VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
 	binding.stride = stride;
@@ -2104,7 +2384,7 @@ void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsi
 	static const VkFormat floats[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
 	                                   VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
 	for (int i = 0; i < l.texCount && i < 2; i++) add(gxff::kLocUV0 + i, floats[l.texSize[i]], l.texOffset[i]);
-	m_setVertexInput(m_cmd, 1, &binding, count, attributes);
+	m_setVertexInput(cmd, 1, &binding, count, attributes);
 }
 
 void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned primCount, unsigned fvf, unsigned stride,
@@ -2119,8 +2399,20 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		return;
 	}
 	if (stride == 0) stride = (unsigned)desc.layout.stride;
-	GXVkTexture *textures[3] = {nullptr, nullptr, nullptr};
-	VkSampler samplers[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+	GXVkDraw call;
+	call.primType = primType;
+	call.primCount = primCount;
+	call.fvf = fvf;
+	call.stride = stride;
+	call.vertexBuffer = vertexBuffer;
+	call.vertexOffset = vertexOffset;
+	call.indexBuffer = indexBuffer;
+	call.indexOffset = indexOffset;
+	call.indexFormat = indexFormat;
+	call.first = first;
+	call.baseVertex = baseVertex;
+	GXVkTexture **textures = call.textures;
+	VkSampler *samplers = call.samplers;
 	if (desc.shroud) {
 		// Its own sampler, so a stage's filter settings never change the shroud.
 		if (!m_shroudSampler) {
@@ -2154,63 +2446,124 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 			return;
 		}
 	}
-	GXVkProgram *program = getProgram(desc);
-	if (!program->vs) return;
-	const VkPipeline pipeline = getPipeline(dev, program, primType);
-	if (pipeline == VK_NULL_HANDLE) return;
-
-	beginPass();
-	if (!m_inPass) return;
-	if (m_bound.pipeline != pipeline) {
-		vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-		m_bound.pipeline = pipeline;
+	// Is this a draw of the world that the eyes must see too? The same test as
+	// the GLES backend's: everything the engine draws in 3D with the depth
+	// buffer on, plus the whole stencil shadow sequence; never the 2D
+	// interface, and never a draw that writes no colour for any other reason.
+	const int category = s_gxDrawCategory;
+	const bool shadow = category == GX_DRAWCAT_SHADOWS;
+	const bool effect = category == GX_DRAWCAT_SORTED || category == GX_DRAWCAT_OTHER;
+	const DWORD colorWrite = dev->getRenderState(D3DRS_COLORWRITEENABLE);
+	const bool blend = dev->getRenderState(D3DRS_ALPHABLENDENABLE) != 0;
+	bool stereoDraw = false, shadowFill = false;
+	if (m_xrStereoActive && !m_target) {
+		const bool eligible = shadow || effect || category == GX_DRAWCAT_MODELS || category == GX_DRAWCAT_TERRAIN ||
+		                      category == GX_DRAWCAT_SKIN;
+		const bool stencil = dev->getRenderState(D3DRS_STENCILENABLE) != 0;
+		const bool colorPass = gxXrWorldColorPass(colorWrite, stencil, dev->getRenderState(D3DRS_STENCILFUNC) == D3DCMP_ALWAYS);
+		const bool perspective = fabsf(((const float *)&dev->getTransform(D3DTS_PROJECTION))[15]) < .001f;
+		const bool worldDraw = !desc.layout.xyzrhw && perspective && dev->getRenderState(D3DRS_ZENABLE);
+		shadowFill = shadow && desc.layout.xyzrhw && stencil;
+		stereoDraw = eligible && (worldDraw || shadowFill) && (colorPass || shadow);
 	}
-	applyDynamicState(dev, primType);
-	applyBlocks(dev, desc);
-	applyVertexInput(desc.layout, fvf, stride);
+
+	updateBlocks(dev, desc);
+
+	// When the host shows the eyes' world and not the flat one, the flat one
+	// need not be drawn at all (the caller asks for that in beginXRFrame). Only
+	// once the eye images are proven, and never into a frame that is captured.
+	const bool omit = m_xrElision.canOmit(stereoDraw && !m_xrUI && m_captureEvery <= 0, m_xrStereoCoverage,
+	                                      m_xrUILayer.image != VK_NULL_HANDLE, true);
+	if (omit) {
+		m_xrElision.omit();
+	} else {
+		GXVkProgram *program = getProgram(desc);
+		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType) : VK_NULL_HANDLE;
+		if (pipeline != VK_NULL_HANDLE) {
+			beginPass();
+			if (m_inPass) recordDraw(dev, m_cmd, m_bound, desc, pipeline, call, false, false);
+		}
+	}
+
+	if (stereoDraw) {
+		gxff::ProgramDesc eyeDesc = desc;
+		// A draw that adds nothing to the colour (shadow volumes) is placed
+		// like the world but not cut off at the board's edges.
+		const bool colorless = !(colorWrite & 7) || (blend && dev->getRenderState(D3DRS_SRCBLEND) == D3DBLEND_ZERO &&
+		                                              dev->getRenderState(D3DRS_DESTBLEND) == D3DBLEND_ONE);
+		eyeDesc.uiLayer = false;
+		eyeDesc.stereo = shadowFill ? 2 : shadow && colorless ? 3 : 1;
+		eyeDesc.stereoOpaque = !shadow && !blend;
+		// Particles arrive already in view space, with the view matrix left at
+		// identity: the head-centred camera takes them back to the world.
+		const float *view = (const float *)&dev->getTransform(D3DTS_VIEW);
+		bool identity = true;
+		for (int i = 0; i < 16; i++) identity = identity && fabsf(view[i] - (i % 5 == 0 ? 1.0f : 0.0f)) < .00001f;
+		eyeDesc.stereoViewSpace = effect && identity && eyeDesc.stereo != 2;
+		gxff::keyProgram(&eyeDesc);
+
+		GXVkProgram *program = getProgram(eyeDesc);
+		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType, true, shadow) : VK_NULL_HANDLE;
+		if (pipeline != VK_NULL_HANDLE && beginEyePass()) {
+			recordDraw(dev, m_eyeCmd, m_eyeBound, eyeDesc, pipeline, call, true, shadow);
+			m_xrStereoDraws++;
+		}
+	}
+	m_draws++;
+}
+
+void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &bound, const gxff::ProgramDesc &desc,
+                              VkPipeline pipeline, const GXVkDraw &d, bool eyes, bool eyeShadow)
+{
+	if (bound.pipeline != pipeline) {
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		bound.pipeline = pipeline;
+	}
+	applyDynamicState(dev, d.primType, cmd, bound, eyes, eyeShadow);
+	bindBlocks(cmd, bound);
+	applyVertexInput(desc.layout, d.fvf, d.stride, cmd, bound);
 	for (int s = 0; s < 3; s++) {
-		if (!textures[s]) continue;
-		const VkImageView view = textures[s]->image.view;
-		if (m_bound.textureView[s] == view && m_bound.textureSampler[s] == samplers[s]) continue;
-		const VkDescriptorImageInfo image{samplers[s], view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		if (!d.textures[s]) continue;
+		const VkImageView view = d.textures[s]->image.view;
+		if (bound.textureView[s] == view && bound.textureSampler[s] == d.samplers[s]) continue;
+		const VkDescriptorImageInfo image{d.samplers[s], view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 		VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
 		write.dstBinding = (uint32_t)(gxff::kBindTex0 + s);
 		write.descriptorCount = 1;
 		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 		write.pImageInfo = &image;
-		m_pushDescriptorSet(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 1, 1, &write);
-		m_bound.textureView[s] = view;
-		m_bound.textureSampler[s] = samplers[s];
+		m_pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 1, 1, &write);
+		bound.textureView[s] = view;
+		bound.textureSampler[s] = d.samplers[s];
 	}
 
 	// The world matrix changes on nearly every draw: a push constant.
 	if (!desc.layout.xyzrhw) {
-		vkCmdPushConstants(m_cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
+		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
 	}
 	if (desc.shroud) {
-		vkCmdPushConstants(m_cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST),
+		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST),
 		                   sizeof(m_shroudST), m_shroudST);
 	}
 
-	if (m_bound.vertexBuffer != vertexBuffer || m_bound.vertexOffset != vertexOffset) {
-		vkCmdBindVertexBuffers(m_cmd, 0, 1, &vertexBuffer, &vertexOffset);
-		m_bound.vertexBuffer = vertexBuffer;
-		m_bound.vertexOffset = vertexOffset;
+	if (bound.vertexBuffer != d.vertexBuffer || bound.vertexOffset != d.vertexOffset) {
+		vkCmdBindVertexBuffers(cmd, 0, 1, &d.vertexBuffer, &d.vertexOffset);
+		bound.vertexBuffer = d.vertexBuffer;
+		bound.vertexOffset = d.vertexOffset;
 	}
-	const uint32_t count = gxff::primVertexCount(primType, primCount);
-	if (indexFormat != 0) {
-		const VkIndexType type = indexFormat == D3DFMT_INDEX32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-		if (m_bound.indexBuffer != indexBuffer || m_bound.indexOffset != indexOffset || m_bound.indexType != type) {
-			vkCmdBindIndexBuffer(m_cmd, indexBuffer, indexOffset, type);
-			m_bound.indexBuffer = indexBuffer;
-			m_bound.indexOffset = indexOffset;
-			m_bound.indexType = type;
+	const uint32_t count = gxff::primVertexCount(d.primType, d.primCount);
+	if (d.indexFormat != 0) {
+		const VkIndexType type = d.indexFormat == D3DFMT_INDEX32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+		if (bound.indexBuffer != d.indexBuffer || bound.indexOffset != d.indexOffset || bound.indexType != type) {
+			vkCmdBindIndexBuffer(cmd, d.indexBuffer, d.indexOffset, type);
+			bound.indexBuffer = d.indexBuffer;
+			bound.indexOffset = d.indexOffset;
+			bound.indexType = type;
 		}
-		vkCmdDrawIndexed(m_cmd, count, 1, first, baseVertex, 0);
+		vkCmdDrawIndexed(cmd, count, 1, d.first, d.baseVertex, 0);
 	} else {
-		vkCmdDraw(m_cmd, count, 1, first, 0);
+		vkCmdDraw(cmd, count, 1, d.first, 0);
 	}
-	m_draws++;
 }
 
 // ---------------------------------------------------------------------------
@@ -2334,13 +2687,14 @@ extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int 
 	memcpy(rgba, pixels.data(), pixels.size());
 	return true;
 }
-// which: 0 composed, 1 world before the UI, 2 the UI alone.
+// which: 0 composed, 1 world before the UI, 2 the UI alone, 3 and 4 the left
+// and right eye of the stereo world pass.
 extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height)
 {
 	std::vector<uint8_t> pixels;
 	int w = 0, h = 0;
-	const GXImage image = which == 1 ? GXImage::World : which == 2 ? GXImage::UI : GXImage::Composed;
-	if (!GXVkPipeline::get()->readXRImage(image, pixels, w, h)) return false;
+	const GXImage image = which == 1 ? GXImage::World : which == 2 ? GXImage::UI : which >= 3 ? GXImage::Stereo : GXImage::Composed;
+	if (!GXVkPipeline::get()->readXRImage(image, which == 4 ? 1 : 0, pixels, w, h)) return false;
 	if (width) *width = w;
 	if (height) *height = h;
 	if (!rgba || capacityBytes < (int)pixels.size()) return false;
