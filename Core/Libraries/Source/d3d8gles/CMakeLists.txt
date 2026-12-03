@@ -48,4 +48,19 @@ target_include_directories(d3d8gles PRIVATE
 # calls through an app-bundled, differently-named implementation.
 target_link_libraries(d3d8gles PRIVATE d3d8lib sdl3lib log)
 
+# GeneralsX @feature Vulkan 04/12/2026 The native Vulkan backend
+# (src/vk_pipeline.cpp, included by d3d8gles.cpp under GX_VULKAN) sits beside
+# the GLES one and is chosen at launch (d3d8gles_UseNativeVulkan). It builds
+# its shaders at run time from Direct3D state, so it carries a GLSL compiler:
+# glslang, through its C interface (GXVK_GLSLANG), from vcpkg. Vulkan itself
+# is not linked: this API level's libvulkan.so exports Vulkan 1.1 only, so the
+# backend opens the library and fetches every function (src/gx_vk_loader.h).
+# The headers come from the NDK.
+find_package(glslang CONFIG REQUIRED)
+target_compile_definitions(d3d8gles PRIVATE GX_VULKAN GXVK_GLSLANG)
+target_link_libraries(d3d8gles PRIVATE glslang::glslang glslang::glslang-default-resource-limits dl)
+if(TARGET glslang::SPIRV)
+    target_link_libraries(d3d8gles PRIVATE glslang::SPIRV)
+endif()
+
 target_compile_features(d3d8gles PRIVATE cxx_std_20)

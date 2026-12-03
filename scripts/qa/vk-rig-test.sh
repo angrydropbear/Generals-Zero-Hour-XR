@@ -22,19 +22,20 @@ mkdir -p "$out"
 [ -f "$sdk/Include/vulkan/vulkan.h" ] || { echo "Vulkan SDK headers not found under $sdk" >&2; exit 2; }
 
 # The layer is one translation unit (it includes the backend at its end).
-# GX_NO_GLES: no GLES backend on the desktop. Linking straight against the
-# loader DLL avoids needing an import library built for this compiler.
+# GX_NO_GLES: no GLES backend on the desktop. Vulkan is not linked at all (the
+# backend opens it at run time); glslang is linked straight against its DLLs,
+# which avoids needing import libraries built for this compiler.
 "$cxx" -std=c++20 -O1 -g -Wall -Wno-unknown-pragmas \
-	-DGX_NO_GLES -DGX_VULKAN -DGXVK_SHADERC \
+	-DGX_NO_GLES -DGX_VULKAN -DGXVK_GLSLANG \
 	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" \
 	"$layer/src/d3d8gles.cpp" "$root/scripts/qa/vk-rig-test.cpp" \
-	"${SYSTEMROOT:-C:/Windows}/System32/vulkan-1.dll" "$sdk/Bin/shaderc_shared.dll" \
+	"$sdk/Bin/glslang.dll" "$sdk/Bin/glslang-default-resource-limits.dll" \
 	-static-libgcc -static-libstdc++ \
 	-o "$out/vk-rig-test.exe"
 
 # Validation on and fatal. Only the SDK's layers: the overlay layers that
 # game launchers and capture tools install machine-wide stay out of the run.
-export PATH="$(cygpath -u "$sdk/Bin"):$PATH" # shaderc_shared.dll, the GLSL compiler
+export PATH="$(cygpath -u "$sdk/Bin"):$PATH" # glslang.dll, the GLSL compiler
 export GXVK_VALIDATION=1
 export VK_ADD_LAYER_PATH="$sdk/Bin"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'

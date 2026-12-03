@@ -35,6 +35,10 @@
       {
         "name": "openxr-loader",
         "platform": "android"
+      },
+      {
+        "name": "glslang",
+        "platform": "android"
       }
     ],
     "overrides": [

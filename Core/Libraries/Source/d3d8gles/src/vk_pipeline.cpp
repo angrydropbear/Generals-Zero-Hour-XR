@@ -36,10 +36,12 @@
 ** each logs once when first reached.
 */
 
-#include <vulkan/vulkan.h>
-// GXVK_SHADERC: this build carries a GLSL compiler (shaderc's C interface).
-#if defined(GXVK_SHADERC)
-#include <shaderc/shaderc.h>
+#include "gx_vk_loader.h" // <vulkan/vulkan.h>, with every function fetched at run time
+// GXVK_GLSLANG: this build carries a GLSL compiler (glslang's C interface).
+// The same one on the desktop rig (the Vulkan SDK's) and on Android (vcpkg's).
+#if defined(GXVK_GLSLANG)
+#include <glslang/Include/glslang_c_interface.h>
+#include <glslang/Public/resource_limits_c.h>
 #endif
 
 #include "gx_fixedfunction.h"
@@ -62,6 +64,22 @@ static void gxvkLog(const char *fmt, ...)
 	vfprintf(stderr, fmt, args);
 	fputc('\n', stderr);
 	va_end(args);
+}
+
+// A number chosen at launch: an Android system property (adb shell setprop),
+// an environment variable elsewhere. 0 if it is not set.
+static int gxvkSetting(const char *property, const char *environment)
+{
+	char value[96] = {0};
+#if defined(__ANDROID__)
+	(void)environment;
+	__system_property_get(property, value); // PROP_VALUE_MAX is 92
+#else
+	(void)property;
+	const char *found = getenv(environment);
+	if (found) snprintf(value, sizeof(value), "%s", found);
+#endif
+	return atoi(value);
 }
 
 static bool gxvkOk(VkResult result, const char *what)
@@ -204,30 +222,52 @@ static unsigned gxvkTopologyClass(unsigned primType)
 // source) if the shader does not compile or this build has no compiler.
 static bool gxvkCompileGLSL(bool fragment, const std::string &source, std::vector<uint32_t> &spirv)
 {
-#if defined(GXVK_SHADERC)
-	static shaderc_compiler_t s_compiler = shaderc_compiler_initialize();
-	static shaderc_compile_options_t s_options = [] {
-		shaderc_compile_options_t options = shaderc_compile_options_initialize();
-		shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-		shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-		return options;
-	}();
-	shaderc_compilation_result_t result = shaderc_compile_into_spv(s_compiler, source.c_str(), source.size(),
-		fragment ? shaderc_glsl_fragment_shader : shaderc_glsl_vertex_shader,
-		fragment ? "fixed-function.frag" : "fixed-function.vert", "main", s_options);
-	const bool ok = shaderc_result_get_compilation_status(result) == shaderc_compilation_status_success;
-	if (ok) {
-		const uint32_t *words = (const uint32_t *)shaderc_result_get_bytes(result);
-		spirv.assign(words, words + shaderc_result_get_length(result) / 4);
+#if defined(GXVK_GLSLANG)
+	static const bool s_started = glslang_initialize_process() != 0;
+	if (!s_started) return false;
+	const glslang_stage_t stage = fragment ? GLSLANG_STAGE_FRAGMENT : GLSLANG_STAGE_VERTEX;
+	glslang_input_t input{};
+	input.language = GLSLANG_SOURCE_GLSL;
+	input.stage = stage;
+	input.client = GLSLANG_CLIENT_VULKAN;
+	input.client_version = GLSLANG_TARGET_VULKAN_1_3;
+	input.target_language = GLSLANG_TARGET_SPV;
+	input.target_language_version = GLSLANG_TARGET_SPV_1_6;
+	input.code = source.c_str();
+	input.default_version = 450;
+	input.default_profile = GLSLANG_NO_PROFILE;
+	input.messages = GLSLANG_MSG_DEFAULT_BIT;
+	input.resource = glslang_default_resource();
+
+	// The drivers do their own optimising; the SPIR-V goes to them as generated.
+	bool ok = false;
+	std::string log;
+	glslang_shader_t *shader = glslang_shader_create(&input);
+	glslang_program_t *program = nullptr;
+	if (!shader || !glslang_shader_preprocess(shader, &input) || !glslang_shader_parse(shader, &input)) {
+		if (shader) log = glslang_shader_get_info_log(shader);
 	} else {
-		gxvkLog("shader compile FAILED:\n%s--- source ---\n%s", shaderc_result_get_error_message(result), source.c_str());
+		program = glslang_program_create();
+		glslang_program_add_shader(program, shader);
+		if (!glslang_program_link(program, GLSLANG_MSG_SPV_RULES_BIT | GLSLANG_MSG_VULKAN_RULES_BIT)) {
+			log = glslang_program_get_info_log(program);
+		} else {
+			glslang_program_SPIRV_generate(program, stage);
+			const size_t words = glslang_program_SPIRV_get_size(program);
+			spirv.resize(words);
+			if (words) glslang_program_SPIRV_get(program, spirv.data());
+			ok = words != 0;
+			if (!ok && glslang_program_SPIRV_get_messages(program)) log = glslang_program_SPIRV_get_messages(program);
+		}
 	}
-	shaderc_result_release(result);
+	if (!ok) gxvkLog("shader compile FAILED:\n%s--- source ---\n%s", log.c_str(), source.c_str());
+	if (program) glslang_program_delete(program);
+	if (shader) glslang_shader_delete(shader);
 	return ok;
 #else
 	(void)fragment; (void)source; (void)spirv;
 	static bool s_said = false;
-	if (!s_said) gxvkLog("this build has no GLSL compiler (GXVK_SHADERC): nothing can be drawn");
+	if (!s_said) gxvkLog("this build has no GLSL compiler (GXVK_GLSLANG): nothing can be drawn");
 	s_said = true;
 	return false;
 #endif
@@ -316,6 +356,8 @@ public:
 	// ---- Test rig and diagnostics ----------------------------------------
 	// The finished backbuffer as tightly packed RGBA8, top row first.
 	bool readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &height);
+	// The finished backbuffer as gxvk_capture.ppm in the app's own files folder.
+	void writeCapture();
 	unsigned notYetCalls() const { return m_notYetCalls; }
 	unsigned programCount() const { return (unsigned)m_programs.size(); }
 	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
@@ -404,6 +446,7 @@ private:
 	unsigned m_notYetCalls = 0;
 	unsigned m_frame = 0;
 	unsigned m_draws = 0;
+	unsigned m_statsFrame = 0, m_statsDraws = 0; // as of the last statistics line
 
 	PFN_vkCmdPushDescriptorSetKHR m_pushDescriptorSet = nullptr;
 	PFN_vkCmdSetVertexInputEXT m_setVertexInput = nullptr;
@@ -489,6 +532,10 @@ bool GXVkPipeline::createInstance()
 {
 	// Validation is opt-in (GXVK_VALIDATION=1): the test rig turns it on, a
 	// headset build never pays for it by accident.
+	if (const char *missing = gxvkLoadLibrary()) {
+		gxvkLog("no usable Vulkan library: %s not found", missing);
+		return false;
+	}
 	const char *wantValidation = getenv("GXVK_VALIDATION");
 	bool validation = wantValidation && wantValidation[0] == '1';
 	bool debugUtils = false;
@@ -540,6 +587,10 @@ bool GXVkPipeline::createInstance()
 		}
 	}
 	if (!gxvkOk(vkCreateInstance(&info, nullptr, &m_instance), "vkCreateInstance")) return false;
+	if (const char *missing = gxvkLoadInstanceFunctions(m_instance)) {
+		gxvkLog("the Vulkan instance has no %s", missing);
+		return false;
+	}
 
 	if (validation && debugUtils) {
 		auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(m_instance, "vkCreateDebugUtilsMessengerEXT");
@@ -647,6 +698,10 @@ bool GXVkPipeline::createDevice()
 	info.enabledExtensionCount = 2;
 	info.ppEnabledExtensionNames = extensions;
 	if (!gxvkOk(vkCreateDevice(m_physical, &info, nullptr, &m_device), "vkCreateDevice")) return false;
+	if (const char *missing = gxvkLoadDeviceFunctions(m_device)) {
+		gxvkLog("the Vulkan device has no %s", missing);
+		return false;
+	}
 	vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
 	m_pushDescriptorSet = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(m_device, "vkCmdPushDescriptorSetKHR");
 	m_setVertexInput = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(m_device, "vkCmdSetVertexInputEXT");
@@ -1073,6 +1128,19 @@ void GXVkPipeline::present()
 	if (!m_ready) return;
 	submitAndWait();
 	m_frame++;
+
+	// What the backend is doing, for the log: early on, then every 600 frames.
+	if (m_frame == 1 || m_frame == 60 || m_frame % 600 == 0) {
+		const unsigned frames = m_frame - m_statsFrame;
+		gxvkLog("frame %u: %u draws a frame, %u shader programs, %u pipelines, %u calls into parts not written yet", m_frame,
+		        (m_draws - m_statsDraws) / (frames ? frames : 1), programCount(), pipelineCount(), m_notYetCalls);
+		m_statsFrame = m_frame;
+		m_statsDraws = m_draws;
+	}
+	// debug.gxvk.capture = N (GXVK_CAPTURE elsewhere): every Nth frame is
+	// written out, so a session with nobody looking can still be checked.
+	static const int s_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
+	if (s_captureEvery > 0 && m_frame % (unsigned)s_captureEvery == 0) writeCapture();
 }
 
 // ---------------------------------------------------------------------------
@@ -2082,6 +2150,38 @@ bool GXVkPipeline::readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &h
 	width = (int)m_backColor.width;
 	height = (int)m_backColor.height;
 	return readImage(m_backColor, rgba); // the backbuffer is R8G8B8A8: already the bytes wanted
+}
+
+void GXVkPipeline::writeCapture()
+{
+	std::vector<uint8_t> rgba;
+	int width = 0, height = 0;
+	if (!readBackbuffer(rgba, width, height) || width <= 0 || height <= 0) return;
+	// The app's own folder, never the game data's.
+	std::string folder = ".";
+#if defined(__ANDROID__)
+	if (const char *own = SDL_GetAndroidExternalStoragePath()) folder = own;
+#endif
+	// Written under another name first: whoever fetches it never sees half a file.
+	const std::string path = folder + "/gxvk_capture.ppm", partial = path + ".part";
+	FILE *file = fopen(partial.c_str(), "wb");
+	if (!file) {
+		static bool s_warned = false;
+		if (!s_warned) gxvkLog("capture: cannot write %s", partial.c_str());
+		s_warned = true;
+		return;
+	}
+	fprintf(file, "P6\n%d %d\n255\n", width, height);
+	std::vector<uint8_t> row((size_t)width * 3);
+	for (int y = 0; y < height; y++) {
+		const uint8_t *from = rgba.data() + (size_t)y * width * 4;
+		for (int x = 0; x < width; x++) memcpy(&row[(size_t)x * 3], from + (size_t)x * 4, 3);
+		fwrite(row.data(), 1, row.size(), file);
+	}
+	fclose(file);
+	remove(path.c_str());
+	rename(partial.c_str(), path.c_str());
+	gxvkLog("capture: frame %u (%dx%d) written to %s", m_frame, width, height, path.c_str());
 }
 
 // C entry points for the test rig (scripts/qa/vk-rig-test.cpp).
