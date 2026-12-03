@@ -288,11 +288,110 @@ static unsigned gxvkTopologyClass(unsigned primType)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Compiled shaders, kept between runs
+// ---------------------------------------------------------------------------
+// Compiling GLSL takes long enough on the headset to be felt as a hitch the
+// first time a combination of render states is drawn. Each result is
+// therefore kept, keyed by a hash of its source, in one file that is only
+// ever added to, in the folder GXVK_CACHE_DIR names (the app's own cache
+// folder: the XR boot sets it). Until that is set nothing is kept.
+struct GXVkShaderCache {
+	struct Record {
+		uint32_t magic, words;
+		uint64_t key, check;
+	};
+	static constexpr uint32_t kMagic = 0x53584747; // "GGXS"
+
+	std::unordered_map<uint64_t, std::vector<uint32_t>> known;
+	std::string path;
+	bool loaded = false;
+	unsigned compiled = 0, reused = 0;
+
+	static uint64_t hash(const void *bytes, size_t count, uint64_t h = 1469598103934665603ull)
+	{
+		const uint8_t *at = (const uint8_t *)bytes;
+		for (size_t i = 0; i < count; i++) h = (h ^ at[i]) * 1099511628211ull; // FNV-1a
+		return h;
+	}
+	static uint64_t key(bool fragment, const std::string &source)
+	{
+		// Change the tag whenever the compiler's settings below change.
+		static const char tag[] = "gxvk: glslang to SPIR-V 1.6 for Vulkan 1.3, #1";
+		const uint8_t stage = fragment ? 1 : 0;
+		return hash(source.data(), source.size(), hash(&stage, 1, hash(tag, sizeof(tag))));
+	}
+	static void write(FILE *file, uint64_t key, const std::vector<uint32_t> &spirv)
+	{
+		const Record record{kMagic, (uint32_t)spirv.size(), key, hash(spirv.data(), spirv.size() * 4)};
+		fwrite(&record, sizeof(record), 1, file);
+		fwrite(spirv.data(), 4, spirv.size(), file);
+	}
+	void load()
+	{
+		if (loaded) return;
+		const char *folder = getenv("GXVK_CACHE_DIR");
+		if (!folder || !*folder) return; // not known yet: ask again next time
+		loaded = true;
+		path = std::string(folder) + "/gxvk-shaders.bin";
+		FILE *file = fopen(path.c_str(), "rb");
+		if (!file) return;
+		// A record that does not check out ends the reading: a run that was
+		// killed while adding one leaves half a record at the end.
+		long good = 0;
+		Record record;
+		while (fread(&record, sizeof(record), 1, file) == 1) {
+			if (record.magic != kMagic || record.words == 0 || record.words >= (1u << 20)) break;
+			std::vector<uint32_t> spirv(record.words);
+			if (fread(spirv.data(), 4, record.words, file) != record.words ||
+			    hash(spirv.data(), spirv.size() * 4) != record.check)
+				break;
+			known[record.key] = std::move(spirv);
+			good = ftell(file);
+		}
+		fseek(file, 0, SEEK_END);
+		const bool whole = good == ftell(file);
+		fclose(file);
+		if (!whole) {
+			// Written again without the damage, so that what is added later can be read.
+			file = fopen(path.c_str(), "wb");
+			if (file) {
+				for (const auto &each : known) write(file, each.first, each.second);
+				fclose(file);
+			}
+		}
+		gxvkLog("shader cache: %u compiled shaders read from %s%s", (unsigned)known.size(), path.c_str(),
+		        whole ? "" : " (its damaged end was dropped)");
+	}
+	bool find(uint64_t key, std::vector<uint32_t> &spirv)
+	{
+		load();
+		const auto found = known.find(key);
+		if (found == known.end()) return false;
+		spirv = found->second;
+		reused++;
+		return true;
+	}
+	void add(uint64_t key, const std::vector<uint32_t> &spirv)
+	{
+		compiled++;
+		if (!loaded) return;
+		known[key] = spirv;
+		if (FILE *file = fopen(path.c_str(), "ab")) {
+			write(file, key, spirv);
+			fclose(file);
+		}
+	}
+};
+static GXVkShaderCache g_gxvkShaders;
+
 // GLSL to SPIR-V. Returns false (after logging the compiler's message and the
 // source) if the shader does not compile or this build has no compiler.
 static bool gxvkCompileGLSL(bool fragment, const std::string &source, std::vector<uint32_t> &spirv)
 {
 #if defined(GXVK_GLSLANG)
+	const uint64_t cacheKey = GXVkShaderCache::key(fragment, source);
+	if (g_gxvkShaders.find(cacheKey, spirv)) return true;
 	static const bool s_started = glslang_initialize_process() != 0;
 	if (!s_started) return false;
 	const glslang_stage_t stage = fragment ? GLSLANG_STAGE_FRAGMENT : GLSLANG_STAGE_VERTEX;
@@ -331,6 +430,7 @@ static bool gxvkCompileGLSL(bool fragment, const std::string &source, std::vecto
 		}
 	}
 	if (!ok) gxvkLog("shader compile FAILED:\n%s--- source ---\n%s", log.c_str(), source.c_str());
+	if (ok) g_gxvkShaders.add(cacheKey, spirv);
 	if (program) glslang_program_delete(program);
 	if (shader) glslang_shader_delete(shader);
 	return ok;
@@ -1984,8 +2084,8 @@ void GXVkPipeline::present()
 			held += block.space.size();
 			used += block.space.size() - block.space.freeBytes();
 		}
-		gxvkLog("frame %u: %u MB of device memory in %u allocations, %u MB of it in use", m_frame, (unsigned)(held >> 20), blocks,
-		        (unsigned)(used >> 20));
+		gxvkLog("frame %u: %u MB of device memory in %u allocations, %u MB of it in use; %u shaders compiled in this run, %u taken from the cache",
+		        m_frame, (unsigned)(held >> 20), blocks, (unsigned)(used >> 20), g_gxvkShaders.compiled, g_gxvkShaders.reused);
 		m_statsFrame = m_frame;
 		m_statsDraws = m_draws;
 	}
@@ -3210,3 +3310,15 @@ extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityByt
 extern "C" int gxvk_ValidationErrors() { return g_gxvkValidationErrors; }
 extern "C" unsigned gxvk_NotYetCalls() { return GXVkPipeline::get()->notYetCalls(); }
 extern "C" unsigned gxvk_MemoryAllocations() { return GXVkPipeline::get()->memoryAllocations(); }
+// For the rig: how many shaders this run compiled and how many it took from
+// the cache; and forgetting what is in memory, so the file is read again.
+extern "C" void gxvk_ShaderCacheCounts(unsigned *compiled, unsigned *reused)
+{
+	if (compiled) *compiled = g_gxvkShaders.compiled;
+	if (reused) *reused = g_gxvkShaders.reused;
+}
+extern "C" void gxvk_ShaderCacheForget()
+{
+	g_gxvkShaders.known.clear();
+	g_gxvkShaders.loaded = false;
+}

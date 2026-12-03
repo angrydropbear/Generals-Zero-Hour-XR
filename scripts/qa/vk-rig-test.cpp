@@ -31,6 +31,8 @@ extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityByt
 extern "C" int gxvk_ValidationErrors();
 extern "C" unsigned gxvk_NotYetCalls();
 extern "C" unsigned gxvk_MemoryAllocations();
+extern "C" void gxvk_ShaderCacheCounts(unsigned *compiled, unsigned *reused);
+extern "C" void gxvk_ShaderCacheForget();
 
 static int g_checks = 0, g_failures = 0;
 
@@ -1619,9 +1621,53 @@ static void caseMemory()
 	check(after <= before + 2, "%s: %u allocations before, %u with them, %u after they were deleted", n, before, during, after);
 }
 
+// Compiled shaders are kept in a file and found there again.
+static void caseShaderCache()
+{
+	const char *n = "shader-cache";
+	const std::string path = std::string(g_outDir) + "/gxvk-shaders.bin";
+	const auto fileSize = [&]() {
+		long size = -1;
+		if (FILE *file = fopen(path.c_str(), "rb")) {
+			fseek(file, 0, SEEK_END);
+			size = ftell(file);
+			fclose(file);
+		}
+		return size;
+	};
+	unsigned compiled = 0, reused = 0, compiledNow = 0, reusedNow = 0;
+	gxvk_ShaderCacheCounts(&compiled, &reused);
+	const long size = fileSize();
+	check(compiled > 20 && size > 0, "%s: %u shaders compiled so far and kept in a file of %ld bytes", n, compiled, size);
+
+	// The host's programs again, with nothing in memory: all of them come from the file.
+	gxvk_ShaderCacheForget();
+	XrVkHost again;
+	check(again.buildPrograms(), "%s: the host's programs build from the file", n);
+	gxvk_ShaderCacheCounts(&compiledNow, &reusedNow);
+	check(compiledNow == compiled && reusedNow >= reused + 6, "%s: nothing compiled twice (%u then %u; %u taken from the file)", n,
+	      compiled, compiledNow, reusedNow - reused);
+	check(fileSize() == size, "%s: the file did not grow", n);
+
+	// A run killed while adding a record leaves half of one: it is dropped, the rest still serves.
+	if (FILE *file = fopen(path.c_str(), "ab")) {
+		const uint32_t half[5] = {0x53584747, 9999, 1, 2, 3};
+		fwrite(half, sizeof(half), 1, file);
+		fclose(file);
+	}
+	gxvk_ShaderCacheForget();
+	XrVkHost third;
+	check(third.buildPrograms(), "%s: the host's programs build from a file with a damaged end", n);
+	gxvk_ShaderCacheCounts(&compiledNow, nullptr);
+	check(compiledNow == compiled && fileSize() == size, "%s: the damaged end was dropped and nothing compiled again", n);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
+	// Compiled shaders go beside the images, starting from none.
+	_putenv_s("GXVK_CACHE_DIR", g_outDir.c_str());
+	remove((std::string(g_outDir) + "/gxvk-shaders.bin").c_str());
 
 	// The device first, handed over the way an OpenXR runtime would make it;
 	// Direct3D then finds it there.
@@ -1668,6 +1714,7 @@ int main(int argc, char **argv)
 	caseMemory();
 	caseXRSplit(dev);
 	caseXRStereo(dev);
+	caseShaderCache();
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

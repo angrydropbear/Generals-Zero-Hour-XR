@@ -270,6 +270,9 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 	GXLOG("user data dir: %s", zhUserDataDir);
 	if (!cachePath.empty()) {
 		setenv("DXVK_STATE_CACHE_PATH", cachePath.c_str(), 0);
+		// GeneralsX @feature Vulkan 04/12/2026 Where the native Vulkan backend
+		// keeps its compiled shaders between runs (vk_pipeline.cpp).
+		setenv("GXVK_CACHE_DIR", cachePath.c_str(), 1);
 	}
 
 	// -- stderr to a pullable file (native stderr is /dev/null) ----------
