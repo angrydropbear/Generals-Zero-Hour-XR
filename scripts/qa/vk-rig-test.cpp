@@ -159,6 +159,22 @@ static void expectPixel(const Frame &frame, const char *name, int x, int y, uint
 	check(got == rgba, "%s: pixel (%d,%d) is %08X, expected %08X", name, x, y, got, rgba);
 }
 
+// For values that come out of arithmetic on the GPU: each channel within `slack`.
+static void expectPixelNear(const Frame &frame, const char *name, int x, int y, uint32_t rgba, int slack = 2)
+{
+	if (x >= frame.width || y >= frame.height) {
+		check(false, "%s: (%d,%d) is outside the %dx%d frame", name, x, y, frame.width, frame.height);
+		return;
+	}
+	const uint32_t got = frame.at(x, y);
+	bool ok = true;
+	for (int shift = 0; shift < 32; shift += 8) {
+		const int a = (int)((got >> shift) & 0xFF), b = (int)((rgba >> shift) & 0xFF);
+		ok = ok && (a > b ? a - b : b - a) <= slack;
+	}
+	check(ok, "%s: pixel (%d,%d) is %08X, expected %08X +-%d", name, x, y, got, rgba, slack);
+}
+
 // ---- Cases -----------------------------------------------------------------
 
 static const int kWidth = 640, kHeight = 360;
@@ -214,6 +230,178 @@ static void caseClear(IDirect3DDevice8 *dev)
 	expectPixel(frame, "clear-2", 0, 0, 0x336699FF);
 }
 
+static void beginFrame(IDirect3DDevice8 *dev, D3DCOLOR color)
+{
+	setViewport(dev, 0, 0, kWidth, kHeight);
+	dev->BeginScene();
+	dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, color, 1.0f, 0);
+}
+
+static Frame endFrame(IDirect3DDevice8 *dev, const char *name)
+{
+	dev->EndScene();
+	dev->Present(nullptr, nullptr, nullptr, nullptr);
+	return capture(name);
+}
+
+struct ScreenVertex {
+	float x, y, z, rhw;
+	D3DCOLOR color;
+};
+static const DWORD kScreenFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+
+// Pre-transformed, vertex-coloured geometry from user pointers: the 2D path.
+// Covers where a screen coordinate lands, winding and culling, the BGRA
+// vertex colour, and blending.
+static void caseScreenSpace(IDirect3DDevice8 *dev)
+{
+	beginFrame(dev, 0xFF202020);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetTexture(0, nullptr);
+
+	// Clockwise on screen: visible under Direct3D's default D3DCULL_CCW.
+	const ScreenVertex clockwise[3] = {
+		{100, 60, 0.5f, 1, 0xFFFF8000}, {300, 60, 0.5f, 1, 0xFFFF8000}, {100, 260, 0.5f, 1, 0xFFFF8000}};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, clockwise, sizeof(ScreenVertex));
+	// Counter-clockwise: culled by default, drawn once culling is off.
+	const ScreenVertex counter[3] = {
+		{400, 60, 0.5f, 1, 0xFF00FF00}, {400, 160, 0.5f, 1, 0xFF00FF00}, {500, 60, 0.5f, 1, 0xFF00FF00}};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, counter, sizeof(ScreenVertex));
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	ScreenVertex moved[3] = {counter[0], counter[1], counter[2]};
+	for (ScreenVertex &v : moved) v.y += 150;
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, moved, sizeof(ScreenVertex));
+
+	// Half-transparent white over the triangle and the background, as a strip
+	// with 16-bit indices.
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	const ScreenVertex quad[4] = {
+		{120, 300, 0.5f, 1, 0x80FFFFFF}, {120, 200, 0.5f, 1, 0x80FFFFFF},
+		{260, 300, 0.5f, 1, 0x80FFFFFF}, {260, 200, 0.5f, 1, 0x80FFFFFF}};
+	const WORD strip[4] = {0, 1, 2, 3};
+	dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLESTRIP, 0, 4, 2, strip, D3DFMT_INDEX16, quad, sizeof(ScreenVertex));
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+
+	const Frame frame = endFrame(dev, "screen-space");
+	expectPixel(frame, "screen-space", 150, 100, 0xFF8000FF);  // inside the clockwise triangle
+	expectPixel(frame, "screen-space", 290, 250, 0x202020FF);  // beyond its long edge
+	// Where a screen coordinate lands is the GLES backend's convention, which
+	// the game's 2D code is tuned to: x maps to x - 0.5 in framebuffer space,
+	// so the corner at (100,60) is the centre of pixel (99,59) and that pixel
+	// is the triangle's first.
+	expectPixel(frame, "screen-space", 99, 59, 0xFF8000FF);
+	expectPixel(frame, "screen-space", 98, 59, 0x202020FF);
+	expectPixel(frame, "screen-space", 99, 58, 0x202020FF);
+	expectPixel(frame, "screen-space", 420, 80, 0x202020FF);   // counter-clockwise: culled
+	expectPixel(frame, "screen-space", 420, 230, 0x00FF00FF);  // same triangle with culling off
+	// Alpha blends with the same factors as colour (as glBlendFunc does):
+	// 0.5 * 0.5 + 0.5 * 1.0 = 0.75.
+	expectPixelNear(frame, "screen-space", 240, 280, 0x909090BF);  // 50% white over the 0x20 background
+	expectPixelNear(frame, "screen-space", 130, 210, 0xFFC080BF);  // 50% white over the orange triangle
+}
+
+struct LitVertex {
+	float x, y, z;
+	float nx, ny, nz;
+};
+static const DWORD kLitFVF = D3DFVF_XYZ | D3DFVF_NORMAL;
+
+static D3DMATRIX identity()
+{
+	D3DMATRIX m{};
+	m._11 = m._22 = m._33 = m._44 = 1.0f;
+	return m;
+}
+
+// World, view and projection from vertex and index buffers, per-vertex
+// lighting, and the depth test: the 3D path.
+static void caseLitDepth(IDirect3DDevice8 *dev)
+{
+	// A unit quad facing the camera, clockwise on screen.
+	IDirect3DVertexBuffer8 *vb = nullptr;
+	IDirect3DIndexBuffer8 *ib = nullptr;
+	check(SUCCEEDED(dev->CreateVertexBuffer(4 * sizeof(LitVertex), D3DUSAGE_WRITEONLY, kLitFVF, D3DPOOL_MANAGED, &vb)) && vb,
+	      "lit-depth: CreateVertexBuffer");
+	check(SUCCEEDED(dev->CreateIndexBuffer(6 * sizeof(WORD), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib)) && ib,
+	      "lit-depth: CreateIndexBuffer");
+	if (!vb || !ib) return;
+	const LitVertex corners[4] = {{-1, 1, 0, 0, 0, -1}, {0, 1, 0, 0, 0, -1}, {0, 0, 0, 0, 0, -1}, {-1, 0, 0, 0, 0, -1}};
+	const WORD indices[6] = {0, 1, 2, 0, 2, 3};
+	BYTE *bytes = nullptr;
+	vb->Lock(0, 0, &bytes, 0);
+	memcpy(bytes, corners, sizeof(corners));
+	vb->Unlock();
+	ib->Lock(0, 0, &bytes, 0);
+	memcpy(bytes, indices, sizeof(indices));
+	ib->Unlock();
+
+	beginFrame(dev, 0xFF000000);
+	// Camera at the origin looking down +Z; an orthographic view 4 units wide
+	// and high, 0..10 deep.
+	D3DMATRIX view = identity(), proj = identity(), world = identity();
+	proj._11 = 2.0f / 4.0f;
+	proj._22 = 2.0f / 4.0f;
+	proj._33 = 1.0f / 10.0f;
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+
+	D3DLIGHT8 light{};
+	light.Type = D3DLIGHT_DIRECTIONAL;
+	light.Diffuse.r = light.Diffuse.g = light.Diffuse.b = light.Diffuse.a = 1.0f;
+	light.Direction.z = 1.0f; // shining away from the camera, straight onto the quad
+	dev->SetLight(0, &light);
+	dev->LightEnable(0, TRUE);
+	dev->SetRenderState(D3DRS_LIGHTING, TRUE);
+	dev->SetRenderState(D3DRS_AMBIENT, 0);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kLitFVF);
+	dev->SetStreamSource(0, vb, sizeof(LitVertex));
+	dev->SetIndices(ib, 0);
+
+	D3DMATERIAL8 material{};
+	material.Diffuse.r = 0.5f;
+	material.Diffuse.g = 1.0f;
+	material.Diffuse.b = 0.25f;
+	material.Diffuse.a = 1.0f;
+	dev->SetMaterial(&material);
+	world._41 = 0.5f; // x -0.5..0.5, y 0..1: above the centre of the screen
+	world._43 = 5.0f;
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 4, 0, 2);
+
+	// A second quad, farther away and shifted right, drawn afterwards: the
+	// depth test must keep the first one where they overlap.
+	material.Diffuse.r = 1.0f;
+	material.Diffuse.g = 0.0f;
+	material.Diffuse.b = 0.0f;
+	dev->SetMaterial(&material);
+	world._41 = 1.0f; // x 0..1
+	world._43 = 7.0f;
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 4, 0, 2);
+
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->LightEnable(0, FALSE);
+	dev->SetStreamSource(0, nullptr, 0);
+	dev->SetIndices(nullptr, 0);
+	const Frame frame = endFrame(dev, "lit-depth");
+	vb->Release();
+	ib->Release();
+
+	// x -0.5..0.5 is columns 240..400, y 0..1 is rows 90..180 (+Y is up).
+	expectPixelNear(frame, "lit-depth", 300, 135, 0x80FF40FF, 1); // first quad, fully lit
+	expectPixelNear(frame, "lit-depth", 380, 135, 0x80FF40FF, 1); // overlap: nearer quad wins
+	expectPixelNear(frame, "lit-depth", 440, 135, 0xFF0000FF, 1); // second quad alone
+	expectPixel(frame, "lit-depth", 300, 225, 0x000000FF);        // below the centre: nothing
+	expectPixel(frame, "lit-depth", 200, 135, 0x000000FF);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -239,6 +427,8 @@ int main(int argc, char **argv)
 	}
 
 	caseClear(dev);
+	caseScreenSpace(dev);
+	caseLitDepth(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

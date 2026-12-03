@@ -37,11 +37,19 @@
 */
 
 #include <vulkan/vulkan.h>
+// GXVK_SHADERC: this build carries a GLSL compiler (shaderc's C interface).
+#if defined(GXVK_SHADERC)
+#include <shaderc/shaderc.h>
+#endif
+
+#include "gx_fixedfunction.h"
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 static int g_gxvkValidationErrors = 0;
@@ -83,6 +91,135 @@ struct GXVkImage {
 	uint32_t width = 0, height = 0;
 };
 
+// A host-visible buffer, mapped for its whole life.
+struct GXVkBuffer {
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint8_t *mapped = nullptr;
+	VkDeviceSize size = 0;
+	unsigned usedSubmit = 0; // serial of the last submission that drew from it
+};
+
+// One generated fixed-function shader pair. vs is null if it failed to build.
+struct GXVkProgram {
+	gxff::ProgramDesc desc;
+	VkShaderModule vs = VK_NULL_HANDLE;
+	VkShaderModule fs = VK_NULL_HANDLE;
+	uint32_t id = 0;
+};
+
+// Direct3D state that Vulkan takes as dynamic state, in Direct3D's own terms.
+struct GXVkDynamicState {
+	DWORD zEnable, zWrite, zFunc, zBias, cullMode;
+	DWORD stencilEnable, stencilFunc, stencilRef, stencilMask, stencilFail, stencilZFail, stencilPass, stencilWriteMask;
+	DWORD vpX, vpY, vpW, vpH;
+	float vpMinZ, vpMaxZ;
+	unsigned topology;
+	bool operator==(const GXVkDynamicState &) const = default;
+};
+
+static VkCompareOp gxvkCompareOp(DWORD cmp)
+{
+	switch (cmp) {
+	case D3DCMP_NEVER: return VK_COMPARE_OP_NEVER;
+	case D3DCMP_LESS: return VK_COMPARE_OP_LESS;
+	case D3DCMP_EQUAL: return VK_COMPARE_OP_EQUAL;
+	case D3DCMP_LESSEQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+	case D3DCMP_GREATER: return VK_COMPARE_OP_GREATER;
+	case D3DCMP_NOTEQUAL: return VK_COMPARE_OP_NOT_EQUAL;
+	case D3DCMP_GREATEREQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+	case D3DCMP_ALWAYS: default: return VK_COMPARE_OP_ALWAYS;
+	}
+}
+
+static VkBlendFactor gxvkBlendFactor(DWORD blend)
+{
+	switch (blend) {
+	case D3DBLEND_ZERO: return VK_BLEND_FACTOR_ZERO;
+	case D3DBLEND_ONE: return VK_BLEND_FACTOR_ONE;
+	case D3DBLEND_SRCCOLOR: return VK_BLEND_FACTOR_SRC_COLOR;
+	case D3DBLEND_INVSRCCOLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+	case D3DBLEND_SRCALPHA: return VK_BLEND_FACTOR_SRC_ALPHA;
+	case D3DBLEND_INVSRCALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	case D3DBLEND_DESTALPHA: return VK_BLEND_FACTOR_DST_ALPHA;
+	case D3DBLEND_INVDESTALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+	case D3DBLEND_DESTCOLOR: return VK_BLEND_FACTOR_DST_COLOR;
+	case D3DBLEND_INVDESTCOLOR: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+	case D3DBLEND_SRCALPHASAT: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+	default: return VK_BLEND_FACTOR_ONE;
+	}
+}
+
+static VkStencilOp gxvkStencilOp(DWORD op)
+{
+	switch (op) {
+	case D3DSTENCILOP_KEEP: return VK_STENCIL_OP_KEEP;
+	case D3DSTENCILOP_ZERO: return VK_STENCIL_OP_ZERO;
+	case D3DSTENCILOP_REPLACE: return VK_STENCIL_OP_REPLACE;
+	case D3DSTENCILOP_INCRSAT: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+	case D3DSTENCILOP_DECRSAT: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+	case D3DSTENCILOP_INVERT: return VK_STENCIL_OP_INVERT;
+	case D3DSTENCILOP_INCR: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+	case D3DSTENCILOP_DECR: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+	default: return VK_STENCIL_OP_KEEP;
+	}
+}
+
+static VkPrimitiveTopology gxvkTopology(unsigned primType)
+{
+	switch (primType) {
+	case D3DPT_POINTLIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+	case D3DPT_LINELIST: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+	case D3DPT_LINESTRIP: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+	case D3DPT_TRIANGLESTRIP: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	case D3DPT_TRIANGLEFAN: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+	case D3DPT_TRIANGLELIST: default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	}
+}
+
+// Topology is dynamic within a class; the class is part of the pipeline.
+static unsigned gxvkTopologyClass(unsigned primType)
+{
+	switch (primType) {
+	case D3DPT_POINTLIST: return 0;
+	case D3DPT_LINELIST: case D3DPT_LINESTRIP: return 1;
+	default: return 2;
+	}
+}
+
+// GLSL to SPIR-V. Returns false (after logging the compiler's message and the
+// source) if the shader does not compile or this build has no compiler.
+static bool gxvkCompileGLSL(bool fragment, const std::string &source, std::vector<uint32_t> &spirv)
+{
+#if defined(GXVK_SHADERC)
+	static shaderc_compiler_t s_compiler = shaderc_compiler_initialize();
+	static shaderc_compile_options_t s_options = [] {
+		shaderc_compile_options_t options = shaderc_compile_options_initialize();
+		shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+		shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+		return options;
+	}();
+	shaderc_compilation_result_t result = shaderc_compile_into_spv(s_compiler, source.c_str(), source.size(),
+		fragment ? shaderc_glsl_fragment_shader : shaderc_glsl_vertex_shader,
+		fragment ? "fixed-function.frag" : "fixed-function.vert", "main", s_options);
+	const bool ok = shaderc_result_get_compilation_status(result) == shaderc_compilation_status_success;
+	if (ok) {
+		const uint32_t *words = (const uint32_t *)shaderc_result_get_bytes(result);
+		spirv.assign(words, words + shaderc_result_get_length(result) / 4);
+	} else {
+		gxvkLog("shader compile FAILED:\n%s--- source ---\n%s", shaderc_result_get_error_message(result), source.c_str());
+	}
+	shaderc_result_release(result);
+	return ok;
+#else
+	(void)fragment; (void)source; (void)spirv;
+	static bool s_said = false;
+	if (!s_said) gxvkLog("this build has no GLSL compiler (GXVK_SHADERC): nothing can be drawn");
+	s_said = true;
+	return false;
+#endif
+}
+
 class GXVkPipeline final : public GXPipeline {
 public:
 	static GXVkPipeline *get()
@@ -96,17 +233,25 @@ public:
 	bool initContext(int backbufferWidth, int backbufferHeight, SDL_Window *window) override;
 	void resize(int backbufferWidth, int backbufferHeight) override;
 	void clear(WebGLDevice *dev, unsigned flags, uint32_t argbColor, float z, unsigned stencil) override;
-	void drawIndexed(WebGLDevice *, unsigned, unsigned, unsigned, unsigned, unsigned) override { notYet("drawIndexed"); }
-	void draw(WebGLDevice *, unsigned, unsigned, unsigned) override { notYet("draw"); }
-	void drawUP(WebGLDevice *, unsigned, unsigned, const void *, unsigned) override { notYet("drawUP"); }
-	void drawIndexedUP(WebGLDevice *, unsigned, unsigned, unsigned, unsigned, const void *, unsigned,
-	                   const void *, unsigned) override { notYet("drawIndexedUP"); }
+	void drawIndexed(WebGLDevice *dev, unsigned primType, unsigned minIndex, unsigned numVertices,
+	                 unsigned startIndex, unsigned primCount) override;
+	void draw(WebGLDevice *dev, unsigned primType, unsigned startVertex, unsigned primCount) override;
+	void drawUP(WebGLDevice *dev, unsigned primType, unsigned primCount, const void *vertexData, unsigned stride) override;
+	void drawIndexedUP(WebGLDevice *dev, unsigned primType, unsigned minVertexIdx, unsigned numVertices,
+	                   unsigned primCount, const void *indexData, unsigned indexFormat,
+	                   const void *vertexData, unsigned stride) override;
 	void present() override;
 	void setRenderTarget(WebGLDevice *, WebGLTexture *tex) override { if (tex) notYet("setRenderTarget(texture)"); }
 	void readbackRenderTarget(WebGLTexture *) override { notYet("readbackRenderTarget"); }
 	void debugSampleRenderTarget(WebGLTexture *, const char *) override {}
 	void releaseTexture(GLTextureState &state) override { state.backend = nullptr; state.name = state.fbo = 0; }
-	void releaseBuffer(GLBufferState &state) override { state.backend = nullptr; state.name = 0; }
+	void releaseBuffer(GLBufferState &state) override
+	{
+		// Commands already recorded may still read it: destroyed after the next submit.
+		if (state.backend) m_retired.push_back((GXVkBuffer *)state.backend);
+		state.backend = nullptr;
+		state.name = 0;
+	}
 
 	void beginXRFrame(bool, bool) override { notYet("beginXRFrame"); }
 	void requireXRFullWorld() override {}
@@ -135,6 +280,9 @@ public:
 	// The finished backbuffer as tightly packed RGBA8, top row first.
 	bool readBackbuffer(std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
+	unsigned programCount() const { return (unsigned)m_programs.size(); }
+	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
+	unsigned drawCount() const { return m_draws; }
 
 private:
 	GXVkPipeline() = default;
@@ -156,6 +304,25 @@ private:
 	void endPass();
 	void transition(GXVkImage &image, VkImageLayout to);
 
+	// Draw path.
+	bool createDrawResources();
+	bool createBuffer(GXVkBuffer &out, VkDeviceSize size, VkBufferUsageFlags usage);
+	void destroyBuffer(GXVkBuffer &buffer);
+	// Space in this submission's streaming buffer. reserveRing() makes room
+	// for a whole draw up front (submitting what is recorded if it must), so
+	// ringAlloc() never has to in the middle of one.
+	bool reserveRing(VkDeviceSize bytes);
+	VkDeviceSize ringAlloc(VkDeviceSize bytes, VkDeviceSize align);
+	GXVkBuffer *ensureBuffer(GLBufferState &state, const std::vector<BYTE> &bits);
+	GXVkProgram *getProgram(const gxff::ProgramDesc &desc);
+	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType);
+	void applyDynamicState(WebGLDevice *dev, unsigned primType);
+	void applyBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc);
+	void applyVertexInput(const gxff::FVFLayout &layout, unsigned fvf, unsigned stride);
+	void drawCommon(WebGLDevice *dev, unsigned primType, unsigned primCount, unsigned fvf, unsigned stride,
+	                VkBuffer vertexBuffer, VkDeviceSize vertexOffset, VkBuffer indexBuffer, VkDeviceSize indexOffset,
+	                unsigned indexFormat, unsigned first, int baseVertex);
+
 	void notYet(const char *what)
 	{
 		if (m_notYetCalls++ < 16) gxvkLog("not implemented yet: %s", what);
@@ -164,6 +331,48 @@ private:
 	bool m_ready = false;
 	unsigned m_notYetCalls = 0;
 	unsigned m_frame = 0;
+	unsigned m_draws = 0;
+
+	PFN_vkCmdPushDescriptorSetKHR m_pushDescriptorSet = nullptr;
+	PFN_vkCmdSetVertexInputEXT m_setVertexInput = nullptr;
+	VkDeviceSize m_uniformAlign = 256;
+
+	VkDescriptorSetLayout m_blockSetLayout = VK_NULL_HANDLE;   // set 0: the two uniform blocks
+	VkDescriptorSetLayout m_textureSetLayout = VK_NULL_HANDLE; // set 1: samplers, pushed
+	VkPipelineLayout m_layout = VK_NULL_HANDLE;
+	VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
+	VkDescriptorSet m_blockSet = VK_NULL_HANDLE;
+
+	// Uniform blocks and DrawPrimitiveUP data for the commands being recorded.
+	GXVkBuffer m_ring;
+	VkDeviceSize m_ringHead = 0;
+	static constexpr VkDeviceSize kRingSize = 16u << 20;
+
+	std::unordered_map<uint64_t, GXVkProgram *> m_programs;
+	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
+	std::vector<GXVkBuffer *> m_retired;
+	unsigned m_submitSerial = 1;
+
+	// The uniform blocks as the next draw wants them. Fields a program does
+	// not read keep their last value, so they never cause an upload.
+	gxff::SceneBlock m_scene{};
+	gxff::ObjectBlock m_object{};
+
+	// What the command buffer being recorded has bound. Forgotten whenever a
+	// new one begins.
+	struct Bound {
+		bool dynamicValid = false;
+		GXVkDynamicState dynamic{};
+		VkPipeline pipeline = VK_NULL_HANDLE;
+		uint64_t vertexInput = ~0ull;
+		VkBuffer vertexBuffer = VK_NULL_HANDLE, indexBuffer = VK_NULL_HANDLE;
+		VkDeviceSize vertexOffset = 0, indexOffset = 0;
+		VkIndexType indexType = VK_INDEX_TYPE_UINT16;
+		bool sceneValid = false, objectValid = false, blocksBound = false;
+		uint32_t sceneAt = 0, objectAt = 0;
+		gxff::SceneBlock scene;
+		gxff::ObjectBlock object;
+	} m_bound;
 
 	VkInstance m_instance = VK_NULL_HANDLE;
 	VkDebugUtilsMessengerEXT m_messenger = VK_NULL_HANDLE;
@@ -304,7 +513,31 @@ bool GXVkPipeline::createDevice()
 		return false;
 	}
 
-	VkPhysicalDeviceVulkan13Features want13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+	// Two extensions the draw path is built on; both are on the Quest 3 and on
+	// current desktop drivers. Push descriptors bind textures without
+	// descriptor-set bookkeeping; dynamic vertex input keeps the vertex format
+	// out of the pipeline key.
+	const char *extensions[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+	uint32_t extCount = 0;
+	vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, nullptr);
+	std::vector<VkExtensionProperties> available(extCount);
+	vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, available.data());
+	for (const char *name : extensions) {
+		bool found = false;
+		for (const VkExtensionProperties &ext : available) found = found || strcmp(ext.extensionName, name) == 0;
+		if (!found) {
+			gxvkLog("device lacks %s", name);
+			return false;
+		}
+	}
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(m_physical, &props);
+	m_uniformAlign = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 1;
+
+	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT wantVertexInput{
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+	wantVertexInput.vertexInputDynamicState = VK_TRUE;
+	VkPhysicalDeviceVulkan13Features want13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &wantVertexInput};
 	want13.dynamicRendering = VK_TRUE;
 	VkPhysicalDeviceVulkan11Features want11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &want13};
 	want11.multiview = have11.multiview; // the stereo world pass
@@ -320,8 +553,16 @@ bool GXVkPipeline::createDevice()
 	info.pNext = &want;
 	info.queueCreateInfoCount = 1;
 	info.pQueueCreateInfos = &queue;
+	info.enabledExtensionCount = 2;
+	info.ppEnabledExtensionNames = extensions;
 	if (!gxvkOk(vkCreateDevice(m_physical, &info, nullptr, &m_device), "vkCreateDevice")) return false;
 	vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
+	m_pushDescriptorSet = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(m_device, "vkCmdPushDescriptorSetKHR");
+	m_setVertexInput = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(m_device, "vkCmdSetVertexInputEXT");
+	if (!m_pushDescriptorSet || !m_setVertexInput) {
+		gxvkLog("extension entry points missing");
+		return false;
+	}
 
 	VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
 	pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -438,7 +679,7 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 	if (m_ready) return true;
 	if (backbufferWidth <= 0 || backbufferHeight <= 0) return false;
 	m_ready = createInstance() && pickPhysicalDevice() && createDevice() &&
-	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight);
+	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
 	gxvkLog("initContext %dx%d: %s", backbufferWidth, backbufferHeight, m_ready ? "ready" : "FAILED");
 	return m_ready;
 }
@@ -463,6 +704,7 @@ bool GXVkPipeline::beginCommands()
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	if (!gxvkOk(vkBeginCommandBuffer(m_cmd, &begin), "vkBeginCommandBuffer")) return false;
 	m_recording = true;
+	m_bound = Bound{}; // a new command buffer has nothing bound
 	return true;
 }
 
@@ -482,6 +724,16 @@ bool GXVkPipeline::submitAndWait()
 	const bool done = gxvkOk(vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, 5000000000ull), "vkWaitForFences");
 	vkResetFences(m_device, 1, &m_fence);
 	vkResetCommandBuffer(m_cmd, 0);
+	// The GPU is idle: the streaming buffer is free again and buffers that
+	// were replaced or released while commands still named them can go.
+	m_ringHead = 0;
+	m_bound = Bound{};
+	m_submitSerial++;
+	for (GXVkBuffer *buffer : m_retired) {
+		destroyBuffer(*buffer);
+		delete buffer;
+	}
+	m_retired.clear();
 	return done;
 }
 
@@ -605,6 +857,587 @@ void GXVkPipeline::present()
 	if (!m_ready) return;
 	submitAndWait();
 	m_frame++;
+}
+
+// ---------------------------------------------------------------------------
+// Test rig and diagnostics
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Draw path: resources
+// ---------------------------------------------------------------------------
+
+bool GXVkPipeline::createBuffer(GXVkBuffer &out, VkDeviceSize size, VkBufferUsageFlags usage)
+{
+	out = GXVkBuffer{};
+	VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	info.size = size;
+	info.usage = usage;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (!gxvkOk(vkCreateBuffer(m_device, &info, nullptr, &out.buffer), "vkCreateBuffer")) return false;
+	VkMemoryRequirements need{};
+	vkGetBufferMemoryRequirements(m_device, out.buffer, &need);
+	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	alloc.allocationSize = need.size;
+	void *mapped = nullptr;
+	const bool ok =
+		findMemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		               alloc.memoryTypeIndex) &&
+		gxvkOk(vkAllocateMemory(m_device, &alloc, nullptr, &out.memory), "vkAllocateMemory(buffer)") &&
+		gxvkOk(vkBindBufferMemory(m_device, out.buffer, out.memory, 0), "vkBindBufferMemory") &&
+		gxvkOk(vkMapMemory(m_device, out.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory(buffer)");
+	if (!ok) {
+		destroyBuffer(out);
+		return false;
+	}
+	out.mapped = (uint8_t *)mapped;
+	out.size = size;
+	return true;
+}
+
+void GXVkPipeline::destroyBuffer(GXVkBuffer &buffer)
+{
+	if (buffer.buffer) vkDestroyBuffer(m_device, buffer.buffer, nullptr);
+	if (buffer.memory) vkFreeMemory(m_device, buffer.memory, nullptr); // also unmaps
+	buffer = GXVkBuffer{};
+}
+
+bool GXVkPipeline::createDrawResources()
+{
+	// Set 0: the scene and object uniform blocks, both read from the streaming
+	// buffer at an offset given when the set is bound.
+	VkDescriptorSetLayoutBinding blocks[2]{};
+	for (uint32_t i = 0; i < 2; i++) {
+		blocks[i].binding = i;
+		blocks[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		blocks[i].descriptorCount = 1;
+		blocks[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo blockLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	blockLayout.bindingCount = 2;
+	blockLayout.pBindings = blocks;
+	if (!gxvkOk(vkCreateDescriptorSetLayout(m_device, &blockLayout, nullptr, &m_blockSetLayout), "block set layout")) return false;
+
+	// Set 1: the textures, pushed straight into the command buffer.
+	VkDescriptorSetLayoutBinding samplers[3]{};
+	for (uint32_t i = 0; i < 3; i++) {
+		samplers[i].binding = i; // gxff::kBindTex0, kBindTex1, kBindShroud
+		samplers[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		samplers[i].descriptorCount = 1;
+		samplers[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo textureLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	textureLayout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+	textureLayout.bindingCount = 3;
+	textureLayout.pBindings = samplers;
+	if (!gxvkOk(vkCreateDescriptorSetLayout(m_device, &textureLayout, nullptr, &m_textureSetLayout), "texture set layout")) return false;
+
+	const VkDescriptorSetLayout sets[] = {m_blockSetLayout, m_textureSetLayout};
+	VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(gxff::DrawBlock)};
+	VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	layout.setLayoutCount = 2;
+	layout.pSetLayouts = sets;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges = &push;
+	if (!gxvkOk(vkCreatePipelineLayout(m_device, &layout, nullptr, &m_layout), "vkCreatePipelineLayout")) return false;
+
+	if (!createBuffer(m_ring, kRingSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+	                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
+
+	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2};
+	VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+	pool.maxSets = 1;
+	pool.poolSizeCount = 1;
+	pool.pPoolSizes = &poolSize;
+	if (!gxvkOk(vkCreateDescriptorPool(m_device, &pool, nullptr, &m_descriptorPool), "vkCreateDescriptorPool")) return false;
+	VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+	alloc.descriptorPool = m_descriptorPool;
+	alloc.descriptorSetCount = 1;
+	alloc.pSetLayouts = &m_blockSetLayout;
+	if (!gxvkOk(vkAllocateDescriptorSets(m_device, &alloc, &m_blockSet), "vkAllocateDescriptorSets")) return false;
+
+	const VkDescriptorBufferInfo ranges[2] = {{m_ring.buffer, 0, sizeof(gxff::SceneBlock)},
+	                                          {m_ring.buffer, 0, sizeof(gxff::ObjectBlock)}};
+	VkWriteDescriptorSet writes[2]{};
+	for (uint32_t i = 0; i < 2; i++) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = m_blockSet;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		writes[i].pBufferInfo = &ranges[i];
+	}
+	vkUpdateDescriptorSets(m_device, 2, writes, 0, nullptr);
+	return true;
+}
+
+bool GXVkPipeline::reserveRing(VkDeviceSize bytes)
+{
+	// Every draw may also upload both uniform blocks.
+	const VkDeviceSize need = bytes + sizeof(gxff::SceneBlock) + sizeof(gxff::ObjectBlock) + 2 * m_uniformAlign + 64;
+	if (need > kRingSize) return false;
+	if (m_ringHead + need > kRingSize) submitAndWait(); // empties the ring; the pass reopens with its contents kept
+	return true;
+}
+
+VkDeviceSize GXVkPipeline::ringAlloc(VkDeviceSize bytes, VkDeviceSize align)
+{
+	const VkDeviceSize at = (m_ringHead + align - 1) / align * align;
+	m_ringHead = at + bytes;
+	return at;
+}
+
+// The Vulkan buffer behind a Direct3D vertex or index buffer, brought up to
+// date with its CPU bytes.
+//
+// Commands are recorded now and run at submit, so a write must never change
+// bytes an already-recorded draw will read. Direct3D's lock flags say when
+// that could happen: NOOVERWRITE promises it does not (write in place);
+// DISCARD says the caller is starting over, so if this submission already
+// drew from the buffer it gets fresh storage. The fresh storage is filled
+// with ALL the CPU bytes, not just the new range: the engine still draws
+// ranges it wrote before the discard (see the note in
+// WebGLPipeline::ensureVBUploaded).
+GXVkBuffer *GXVkPipeline::ensureBuffer(GLBufferState &state, const std::vector<BYTE> &bits)
+{
+	if (bits.empty()) return nullptr;
+	GXVkBuffer *buffer = (GXVkBuffer *)state.backend;
+	const bool inUse = buffer && buffer->usedSubmit == m_submitSerial;
+	bool fresh = false;
+	if (!buffer || buffer->size < bits.size() || (state.dirty && state.pendingDiscard && inUse)) {
+		if (buffer) m_retired.push_back(buffer);
+		buffer = new GXVkBuffer();
+		if (!createBuffer(*buffer, bits.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) {
+			delete buffer;
+			state.backend = nullptr;
+			return nullptr;
+		}
+		state.backend = buffer;
+		fresh = true;
+	}
+	if (fresh || state.dirty) {
+		const bool haveRange = state.dirtyBegin < state.dirtyEnd && state.dirtyEnd <= bits.size();
+		if (fresh || !haveRange || state.pendingDiscard) {
+			memcpy(buffer->mapped, bits.data(), bits.size());
+		} else {
+			memcpy(buffer->mapped + state.dirtyBegin, bits.data() + state.dirtyBegin, state.dirtyEnd - state.dirtyBegin);
+		}
+		state.dirty = false;
+		state.pendingDiscard = false;
+		state.allocated = true;
+		state.clearRange();
+	}
+	buffer->usedSubmit = m_submitSerial;
+	return buffer;
+}
+
+GXVkProgram *GXVkPipeline::getProgram(const gxff::ProgramDesc &desc)
+{
+	const auto found = m_programs.find(desc.key);
+	if (found != m_programs.end()) return found->second;
+
+	GXVkProgram *program = new GXVkProgram();
+	program->desc = desc;
+	program->id = (uint32_t)m_programs.size() + 1;
+	m_programs[desc.key] = program; // kept even if it fails, so a bad shader is reported once
+
+	std::string vertex, fragment;
+	gxff::generateShaders(desc, &vertex, &fragment);
+	std::vector<uint32_t> vertexSpirv, fragmentSpirv;
+	if (!gxvkCompileGLSL(false, vertex, vertexSpirv) || !gxvkCompileGLSL(true, fragment, fragmentSpirv)) return program;
+
+	VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+	info.codeSize = vertexSpirv.size() * 4;
+	info.pCode = vertexSpirv.data();
+	VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+	if (!gxvkOk(vkCreateShaderModule(m_device, &info, nullptr, &vs), "vkCreateShaderModule(vertex)")) return program;
+	info.codeSize = fragmentSpirv.size() * 4;
+	info.pCode = fragmentSpirv.data();
+	if (!gxvkOk(vkCreateShaderModule(m_device, &info, nullptr, &fs), "vkCreateShaderModule(fragment)")) {
+		vkDestroyShaderModule(m_device, vs, nullptr);
+		return program;
+	}
+	program->vs = vs;
+	program->fs = fs;
+	return program;
+}
+
+// A pipeline is the shader pair plus the state Vulkan cannot change on the
+// fly on this hardware: blending, the colour write mask and the kind of
+// primitive. Everything else is dynamic state (applyDynamicState).
+VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType)
+{
+	const bool blend = dev->getRenderState(D3DRS_ALPHABLENDENABLE) != 0;
+	DWORD src = blend ? dev->getRenderState(D3DRS_SRCBLEND) : 0;
+	DWORD dst = blend ? dev->getRenderState(D3DRS_DESTBLEND) : 0;
+	if (blend && !src) src = D3DBLEND_ONE;
+	if (blend && !dst) dst = D3DBLEND_ZERO;
+	const uint32_t mask = dev->getRenderState(D3DRS_COLORWRITEENABLE) & 0xF;
+	const unsigned topologyClass = gxvkTopologyClass(primType);
+	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)mask << 16) |
+	                     ((uint64_t)(blend ? 1 : 0) << 15) | ((uint64_t)(src & 0x1F) << 8) | (uint64_t)(dst & 0x1F);
+	const auto found = m_pipelines.find(key);
+	if (found != m_pipelines.end()) return found->second;
+
+	VkPipelineShaderStageCreateInfo stages[2]{};
+	stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = program->vs;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = program->fs;
+	stages[0].pName = stages[1].pName = "main";
+
+	VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+	assembly.topology = topologyClass == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+	                    topologyClass == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+	VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+	viewport.viewportCount = 1;
+	viewport.scissorCount = 1;
+
+	VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+	raster.polygonMode = VK_POLYGON_MODE_FILL;
+	// With the viewport flipped (applyDynamicState) a triangle has the same
+	// winding on screen as in Direct3D, so this never changes: Direct3D's
+	// D3DCULL_CW removes clockwise triangles, which are the back faces here.
+	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	raster.lineWidth = 1.0f;
+
+	VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+	depthStencil.maxDepthBounds = 1.0f;
+
+	VkPipelineColorBlendAttachmentState attachment{};
+	attachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
+	attachment.srcColorBlendFactor = attachment.srcAlphaBlendFactor = gxvkBlendFactor(src);
+	attachment.dstColorBlendFactor = attachment.dstAlphaBlendFactor = gxvkBlendFactor(dst);
+	attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	attachment.colorWriteMask = mask; // D3DCOLORWRITEENABLE_* and VK_COLOR_COMPONENT_* are the same bits
+	VkPipelineColorBlendStateCreateInfo colorBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+	colorBlend.attachmentCount = 1;
+	colorBlend.pAttachments = &attachment;
+
+	const VkDynamicState dynamicStates[] = {
+		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
+		VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+		VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+		VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
+	};
+	VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+	dynamic.dynamicStateCount = sizeof(dynamicStates) / sizeof(dynamicStates[0]);
+	dynamic.pDynamicStates = dynamicStates;
+
+	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachmentFormats = &m_backColor.format;
+	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_backDepth.format;
+
+	VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+	info.pNext = &rendering;
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pInputAssemblyState = &assembly;
+	info.pViewportState = &viewport;
+	info.pRasterizationState = &raster;
+	info.pMultisampleState = &multisample;
+	info.pDepthStencilState = &depthStencil;
+	info.pColorBlendState = &colorBlend;
+	info.pDynamicState = &dynamic;
+	info.layout = m_layout;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	gxvkOk(vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+	m_pipelines[key] = pipeline; // null on failure: logged once, draws skipped
+	return pipeline;
+}
+
+// ---------------------------------------------------------------------------
+// Draw path: per-draw state
+// ---------------------------------------------------------------------------
+
+void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType)
+{
+	const D3DVIEWPORT8 &vp = dev->getViewport();
+	GXVkDynamicState s{};
+	s.zEnable = dev->getRenderState(D3DRS_ZENABLE);
+	s.zWrite = dev->getRenderState(D3DRS_ZWRITEENABLE);
+	s.zFunc = dev->getRenderState(D3DRS_ZFUNC);
+	s.zBias = dev->getRenderState(D3DRS_ZBIAS);
+	s.cullMode = dev->getRenderState(D3DRS_CULLMODE);
+	s.stencilEnable = dev->getRenderState(D3DRS_STENCILENABLE);
+	s.stencilFunc = dev->getRenderState(D3DRS_STENCILFUNC);
+	s.stencilRef = dev->getRenderState(D3DRS_STENCILREF);
+	s.stencilMask = dev->getRenderState(D3DRS_STENCILMASK);
+	s.stencilFail = dev->getRenderState(D3DRS_STENCILFAIL);
+	s.stencilZFail = dev->getRenderState(D3DRS_STENCILZFAIL);
+	s.stencilPass = dev->getRenderState(D3DRS_STENCILPASS);
+	s.stencilWriteMask = dev->getRenderState(D3DRS_STENCILWRITEMASK);
+	s.vpX = vp.X;
+	s.vpY = vp.Y;
+	s.vpW = vp.Width;
+	s.vpH = vp.Height;
+	s.vpMinZ = vp.MinZ;
+	s.vpMaxZ = vp.MaxZ;
+	s.topology = primType;
+	if (m_bound.dynamicValid && s == m_bound.dynamic) return;
+	m_bound.dynamic = s;
+	m_bound.dynamicValid = true;
+
+	// Direct3D's viewport, with the height negated so +Y in clip space is up
+	// as Direct3D has it. The image comes out top row first on every target.
+	const VkViewport viewport{(float)vp.X, (float)(vp.Y + vp.Height), (float)vp.Width, -(float)vp.Height, vp.MinZ, vp.MaxZ};
+	vkCmdSetViewport(m_cmd, 0, 1, &viewport);
+	const VkRect2D scissor{{0, 0}, {m_backColor.width, m_backColor.height}}; // Direct3D 8 has no scissor
+	vkCmdSetScissor(m_cmd, 0, 1, &scissor);
+
+	vkCmdSetCullMode(m_cmd, s.cullMode == D3DCULL_CW ? VK_CULL_MODE_BACK_BIT :
+	                        s.cullMode == D3DCULL_CCW ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+	vkCmdSetPrimitiveTopology(m_cmd, gxvkTopology(primType));
+
+	vkCmdSetDepthTestEnable(m_cmd, s.zEnable ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthWriteEnable(m_cmd, s.zWrite ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthCompareOp(m_cmd, gxvkCompareOp(s.zFunc ? s.zFunc : D3DCMP_LESSEQUAL));
+	// Direct3D 8 ZBIAS 0..16 pulls towards the viewer (same numbers as the
+	// GLES backend's glPolygonOffset(-1, -2 * zbias)).
+	vkCmdSetDepthBiasEnable(m_cmd, s.zBias ? VK_TRUE : VK_FALSE);
+	vkCmdSetDepthBias(m_cmd, -(float)s.zBias * 2.0f, 0.0f, -1.0f);
+
+	// Reference and masks pass through as Direct3D gave them (low 8 bits of
+	// the reference; a mask of 0 is a real value meaning "compare no bits").
+	vkCmdSetStencilTestEnable(m_cmd, s.stencilEnable ? VK_TRUE : VK_FALSE);
+	vkCmdSetStencilOp(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, gxvkStencilOp(s.stencilFail), gxvkStencilOp(s.stencilPass),
+	                  gxvkStencilOp(s.stencilZFail), gxvkCompareOp(s.stencilFunc));
+	vkCmdSetStencilCompareMask(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilMask);
+	vkCmdSetStencilWriteMask(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilWriteMask);
+	vkCmdSetStencilReference(m_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s.stencilRef & 0xFFu);
+}
+
+void GXVkPipeline::applyBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc)
+{
+	// Only what this program reads is refreshed; the rest keeps its last
+	// value, so a run of 2D draws never re-uploads because a light changed.
+	const gxff::FVFLayout &l = desc.layout;
+	if (l.xyzrhw) {
+		const D3DVIEWPORT8 &vp = dev->getViewport();
+		m_scene.viewportPos[0] = (float)vp.X;
+		m_scene.viewportPos[1] = (float)vp.Y;
+		m_scene.viewportPos[2] = (float)vp.Width;
+		m_scene.viewportPos[3] = (float)vp.Height;
+	} else {
+		// Direct3D's row-major matrices, copied as they are, are the
+		// column-major matrices GLSL wants for column vectors.
+		memcpy(m_scene.view, &dev->getTransform(D3DTS_VIEW), sizeof(m_scene.view));
+		memcpy(m_scene.proj, &dev->getTransform(D3DTS_PROJECTION), sizeof(m_scene.proj));
+	}
+	if (desc.fog) {
+		gxff::argbToFloats(dev->getRenderState(D3DRS_FOGCOLOR), m_scene.fogColor);
+		m_scene.fogParams[0] = gxff::dwordToFloat(dev->getRenderState(D3DRS_FOGSTART));
+		m_scene.fogParams[1] = gxff::dwordToFloat(dev->getRenderState(D3DRS_FOGEND));
+	}
+
+	if (desc.stageReadsTexture[0] && (desc.stage[0].xform || desc.stage[0].texgen))
+		memcpy(m_object.texMat0, &dev->getTransform(D3DTS_TEXTURE0), sizeof(m_object.texMat0));
+	if (desc.stageReadsTexture[1] && (desc.stage[1].xform || desc.stage[1].texgen))
+		memcpy(m_object.texMat1, &dev->getTransform((D3DTRANSFORMSTATETYPE)(D3DTS_TEXTURE0 + 1)), sizeof(m_object.texMat1));
+	gxff::argbToFloats(dev->getRenderState(D3DRS_TEXTUREFACTOR), m_object.tFactor);
+	if (desc.alphaTest) m_object.alphaRef = (float)(dev->getRenderState(D3DRS_ALPHAREF) & 0xFF) / 255.0f;
+	if (desc.lighting) {
+		const D3DMATERIAL8 &material = dev->getMaterial();
+		memcpy(m_object.matDiffuse, &material.Diffuse, 16);
+		memcpy(m_object.matAmbient, &material.Ambient, 16);
+		memcpy(m_object.matEmissive, &material.Emissive, 16);
+		gxff::argbToFloats(dev->getRenderState(D3DRS_AMBIENT), m_object.globalAmbient);
+		int n = 0;
+		for (unsigned i = 0; i < WebGLDevice::kMaxLights && n < 4; i++) {
+			if (!dev->isLightEnabled(i)) continue;
+			const D3DLIGHT8 &light = dev->getLight(i);
+			m_object.lightType[n] = light.Type == D3DLIGHT_POINT ? 1 : 0;
+			memcpy(m_object.lightDir[n], &light.Direction, 12);
+			memcpy(m_object.lightPos[n], &light.Position, 12);
+			memcpy(m_object.lightDiffuse[n], &light.Diffuse, 16);
+			memcpy(m_object.lightAmbient[n], &light.Ambient, 16);
+			m_object.lightAtten[n][0] = light.Range;
+			m_object.lightAtten[n][1] = light.Attenuation0 > 0 ? light.Attenuation0 : 1.0f;
+			m_object.lightAtten[n][2] = light.Attenuation1;
+			m_object.lightAtten[n][3] = light.Attenuation2;
+			n++;
+		}
+		m_object.numLights = n;
+	}
+
+	bool rebind = !m_bound.blocksBound;
+	if (!m_bound.sceneValid || memcmp(&m_scene, &m_bound.scene, sizeof(m_scene)) != 0) {
+		m_bound.sceneAt = (uint32_t)ringAlloc(sizeof(m_scene), m_uniformAlign);
+		memcpy(m_ring.mapped + m_bound.sceneAt, &m_scene, sizeof(m_scene));
+		m_bound.scene = m_scene;
+		m_bound.sceneValid = rebind = true;
+	}
+	if (!m_bound.objectValid || memcmp(&m_object, &m_bound.object, sizeof(m_object)) != 0) {
+		m_bound.objectAt = (uint32_t)ringAlloc(sizeof(m_object), m_uniformAlign);
+		memcpy(m_ring.mapped + m_bound.objectAt, &m_object, sizeof(m_object));
+		m_bound.object = m_object;
+		m_bound.objectValid = rebind = true;
+	}
+	if (rebind) {
+		const uint32_t offsets[2] = {m_bound.sceneAt, m_bound.objectAt};
+		vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 2, offsets);
+		m_bound.blocksBound = true;
+	}
+}
+
+void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride)
+{
+	const uint64_t key = ((uint64_t)fvf << 32) | stride;
+	if (m_bound.vertexInput == key) return;
+	m_bound.vertexInput = key;
+
+	VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+	binding.stride = stride;
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	binding.divisor = 1;
+
+	VkVertexInputAttributeDescription2EXT attributes[6];
+	uint32_t count = 0;
+	auto add = [&](uint32_t location, VkFormat format, int offset) {
+		VkVertexInputAttributeDescription2EXT &a = attributes[count++];
+		a = VkVertexInputAttributeDescription2EXT{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+		a.location = location;
+		a.format = format;
+		a.offset = (uint32_t)offset;
+	};
+	add(gxff::kLocPos, l.xyzrhw ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32G32B32_SFLOAT, l.posOffset);
+	if (l.hasNormal) add(gxff::kLocNormal, VK_FORMAT_R32G32B32_SFLOAT, l.normalOffset);
+	// D3DCOLOR is BGRA in memory; read as RGBA here, the shader swaps (.zyxw).
+	if (l.hasDiffuse) add(gxff::kLocColor0, VK_FORMAT_R8G8B8A8_UNORM, l.diffuseOffset);
+	if (l.hasSpecular) add(gxff::kLocColor1, VK_FORMAT_R8G8B8A8_UNORM, l.specularOffset);
+	static const VkFormat floats[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+	                                   VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+	for (int i = 0; i < l.texCount && i < 2; i++) add(gxff::kLocUV0 + i, floats[l.texSize[i]], l.texOffset[i]);
+	m_setVertexInput(m_cmd, 1, &binding, count, attributes);
+}
+
+void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned primCount, unsigned fvf, unsigned stride,
+                              VkBuffer vertexBuffer, VkDeviceSize vertexOffset, VkBuffer indexBuffer,
+                              VkDeviceSize indexOffset, unsigned indexFormat, unsigned first, int baseVertex)
+{
+	gxff::ProgramDesc desc;
+	if (!gxff::describeProgram(dev, fvf, false, &desc)) {
+		static bool s_warned = false;
+		if (!s_warned) gxvkLog("unsupported FVF 0x%x", fvf);
+		s_warned = true;
+		return;
+	}
+	if (stride == 0) stride = (unsigned)desc.layout.stride;
+	if (desc.stageReadsTexture[0] || desc.stageReadsTexture[1]) {
+		notYet("textured draw");
+		return;
+	}
+	GXVkProgram *program = getProgram(desc);
+	if (!program->vs) return;
+	const VkPipeline pipeline = getPipeline(dev, program, primType);
+	if (pipeline == VK_NULL_HANDLE) return;
+
+	beginPass();
+	if (!m_inPass) return;
+	if (m_bound.pipeline != pipeline) {
+		vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		m_bound.pipeline = pipeline;
+	}
+	applyDynamicState(dev, primType);
+	applyBlocks(dev, desc);
+	applyVertexInput(desc.layout, fvf, stride);
+
+	// The world matrix changes on nearly every draw: a push constant.
+	if (!desc.layout.xyzrhw) {
+		vkCmdPushConstants(m_cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
+	}
+
+	if (m_bound.vertexBuffer != vertexBuffer || m_bound.vertexOffset != vertexOffset) {
+		vkCmdBindVertexBuffers(m_cmd, 0, 1, &vertexBuffer, &vertexOffset);
+		m_bound.vertexBuffer = vertexBuffer;
+		m_bound.vertexOffset = vertexOffset;
+	}
+	const uint32_t count = gxff::primVertexCount(primType, primCount);
+	if (indexFormat != 0) {
+		const VkIndexType type = indexFormat == D3DFMT_INDEX32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+		if (m_bound.indexBuffer != indexBuffer || m_bound.indexOffset != indexOffset || m_bound.indexType != type) {
+			vkCmdBindIndexBuffer(m_cmd, indexBuffer, indexOffset, type);
+			m_bound.indexBuffer = indexBuffer;
+			m_bound.indexOffset = indexOffset;
+			m_bound.indexType = type;
+		}
+		vkCmdDrawIndexed(m_cmd, count, 1, first, baseVertex, 0);
+	} else {
+		vkCmdDraw(m_cmd, count, 1, first, 0);
+	}
+	m_draws++;
+}
+
+// ---------------------------------------------------------------------------
+// Draw path: Direct3D entry points
+// ---------------------------------------------------------------------------
+
+void GXVkPipeline::drawIndexed(WebGLDevice *dev, unsigned primType, unsigned /*minIndex*/, unsigned /*numVertices*/,
+                               unsigned startIndex, unsigned primCount)
+{
+	if (!m_ready) return;
+	WebGLVertexBuffer *vb = dev->getStream0();
+	WebGLIndexBuffer *ib = dev->getIndices();
+	if (!vb || !ib || !reserveRing(0)) return;
+	GXVkBuffer *vertices = ensureBuffer(vb->m_gl, vb->m_bits);
+	GXVkBuffer *indices = ensureBuffer(ib->m_gl, ib->m_bits);
+	if (!vertices || !indices) return;
+	const unsigned fvf = dev->getFVF() ? dev->getFVF() : vb->m_fvf;
+	drawCommon(dev, primType, primCount, fvf, dev->getStream0Stride(), vertices->buffer, 0, indices->buffer, 0,
+	           ib->m_format, startIndex, (int)dev->getBaseVertexIndex());
+}
+
+void GXVkPipeline::draw(WebGLDevice *dev, unsigned primType, unsigned startVertex, unsigned primCount)
+{
+	if (!m_ready) return;
+	WebGLVertexBuffer *vb = dev->getStream0();
+	if (!vb || !reserveRing(0)) return;
+	GXVkBuffer *vertices = ensureBuffer(vb->m_gl, vb->m_bits);
+	if (!vertices) return;
+	const unsigned fvf = dev->getFVF() ? dev->getFVF() : vb->m_fvf;
+	drawCommon(dev, primType, primCount, fvf, dev->getStream0Stride(), vertices->buffer, 0, VK_NULL_HANDLE, 0, 0,
+	           startVertex, 0);
+}
+
+void GXVkPipeline::drawUP(WebGLDevice *dev, unsigned primType, unsigned primCount, const void *vertexData, unsigned stride)
+{
+	if (!m_ready || !vertexData) return;
+	const unsigned fvf = dev->getFVF();
+	gxff::FVFLayout l;
+	if (!gxff::parseFVF(fvf, &l)) return;
+	if (stride == 0) stride = (unsigned)l.stride;
+	const VkDeviceSize bytes = (VkDeviceSize)gxff::primVertexCount(primType, primCount) * stride;
+	if (!reserveRing(bytes + 16)) return;
+	const VkDeviceSize at = ringAlloc(bytes, 4);
+	memcpy(m_ring.mapped + at, vertexData, (size_t)bytes);
+	drawCommon(dev, primType, primCount, fvf, stride, m_ring.buffer, at, VK_NULL_HANDLE, 0, 0, 0, 0);
+}
+
+void GXVkPipeline::drawIndexedUP(WebGLDevice *dev, unsigned primType, unsigned minVertexIdx, unsigned numVertices,
+                                 unsigned primCount, const void *indexData, unsigned indexFormat,
+                                 const void *vertexData, unsigned stride)
+{
+	if (!m_ready || !vertexData || !indexData) return;
+	const unsigned fvf = dev->getFVF();
+	gxff::FVFLayout l;
+	if (!gxff::parseFVF(fvf, &l)) return;
+	if (stride == 0) stride = (unsigned)l.stride;
+	const VkDeviceSize vertexBytes = (VkDeviceSize)(minVertexIdx + numVertices) * stride;
+	const VkDeviceSize indexBytes = (VkDeviceSize)gxff::primVertexCount(primType, primCount) *
+	                                (indexFormat == D3DFMT_INDEX32 ? 4 : 2);
+	if (!reserveRing(vertexBytes + indexBytes + 32)) return;
+	const VkDeviceSize vertexAt = ringAlloc(vertexBytes, 4);
+	memcpy(m_ring.mapped + vertexAt, vertexData, (size_t)vertexBytes);
+	const VkDeviceSize indexAt = ringAlloc(indexBytes, 4);
+	memcpy(m_ring.mapped + indexAt, indexData, (size_t)indexBytes);
+	drawCommon(dev, primType, primCount, fvf, stride, m_ring.buffer, vertexAt, m_ring.buffer, indexAt, indexFormat, 0, 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -25,15 +25,16 @@ mkdir -p "$out"
 # GX_NO_GLES: no GLES backend on the desktop. Linking straight against the
 # loader DLL avoids needing an import library built for this compiler.
 "$cxx" -std=c++20 -O1 -g -Wall -Wno-unknown-pragmas \
-	-DGX_NO_GLES -DGX_VULKAN \
+	-DGX_NO_GLES -DGX_VULKAN -DGXVK_SHADERC \
 	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" \
 	"$layer/src/d3d8gles.cpp" "$root/scripts/qa/vk-rig-test.cpp" \
-	"${SYSTEMROOT:-C:/Windows}/System32/vulkan-1.dll" \
+	"${SYSTEMROOT:-C:/Windows}/System32/vulkan-1.dll" "$sdk/Bin/shaderc_shared.dll" \
 	-static-libgcc -static-libstdc++ \
 	-o "$out/vk-rig-test.exe"
 
 # Validation on and fatal. Only the SDK's layers: the overlay layers that
 # game launchers and capture tools install machine-wide stay out of the run.
+export PATH="$(cygpath -u "$sdk/Bin"):$PATH" # shaderc_shared.dll, the GLSL compiler
 export GXVK_VALIDATION=1
 export VK_ADD_LAYER_PATH="$sdk/Bin"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
