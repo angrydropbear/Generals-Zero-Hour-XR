@@ -109,6 +109,12 @@ void gxvk_HostForgetImages(void);
 
 // ---- Checking --------------------------------------------------------------
 
+// Writes an RGBA8 image (top row first) as <name>.ppm where the backend's own
+// capture images go: the app's own files folder. Unlike the rest of this
+// file it works whichever backend is in use, so an OpenGL ES session can
+// leave the same evidence as a Vulkan one (debug.gxvk.capture).
+void gxvk_WriteCapture(const char *name, const unsigned char *rgba, int width, int height);
+
 // An image like the ones a runtime hands out, for the desktop rig.
 void *gxvk_TestEyeImage(int format, int width, int height);
 // The contents of an image given to gxvk_HostBeginEye, as stored (RGBA8, top

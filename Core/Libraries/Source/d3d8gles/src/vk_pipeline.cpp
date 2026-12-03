@@ -447,6 +447,8 @@ public:
 	// if that image is not available now (the same rule the host will see).
 	bool readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
+	// <name>.ppm in the app's own files folder. Needs no device.
+	void writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height);
 	// How many allocations of device memory are held (for the rig).
 	unsigned memoryAllocations() const
 	{
@@ -483,7 +485,6 @@ private:
 	// stereo image which layer is that eye's. One rule for imageHandle and
 	// readXRImage.
 	const GXVkImage *xrImage(GXImage which, int eye, uint32_t *layer) const;
-	void writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height);
 	bool createBackbuffer(uint32_t width, uint32_t height);
 	void destroyBackbuffer();
 	bool createImage(GXVkImage &out, uint32_t width, uint32_t height, VkFormat format,

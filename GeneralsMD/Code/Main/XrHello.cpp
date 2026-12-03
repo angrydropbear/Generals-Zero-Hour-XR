@@ -97,6 +97,7 @@ extern "C" bool d3d8gles_UseNativeVulkan();
 // ---------------------------------------------------------------------------
 static PFNGLCLEARCOLORPROC xr_glClearColor = nullptr;
 static PFNGLCLEARPROC xr_glClear = nullptr;
+static void (GL_APIENTRY *xr_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *) = nullptr;
 static PFNGLVIEWPORTPROC xr_glViewport = nullptr;
 static PFNGLGENFRAMEBUFFERSPROC xr_glGenFramebuffers = nullptr;
 static PFNGLBINDFRAMEBUFFERPROC xr_glBindFramebuffer = nullptr;
@@ -168,6 +169,7 @@ static bool loadGlProcs()
 #define GL_ENTRY(n) { #n, reinterpret_cast<void **>(&xr_##n) }
 	const Entry table[] = {
 		GL_ENTRY(glClearColor), GL_ENTRY(glClear), GL_ENTRY(glViewport),
+		GL_ENTRY(glReadPixels),
 		GL_ENTRY(glGenFramebuffers), GL_ENTRY(glBindFramebuffer),
 		GL_ENTRY(glFramebufferTexture2D), GL_ENTRY(glCheckFramebufferStatus),
 		GL_ENTRY(glDeleteFramebuffers), GL_ENTRY(glCreateShader),
@@ -1280,6 +1282,34 @@ static void quadRebind(XrHello &x) {
 	if(!g_xrVk.active) {xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);}
 }
 
+// GeneralsX @feature Vulkan 04/12/2026 debug.gxvk.capture=N in an OpenGL ES
+// session: every Nth frame both eye images are saved as shown, under the
+// names the Vulkan backend uses for its own (gxvk_capture_shown0/1.ppm), so
+// the two renderers can be compared with nobody in the headset. Called with
+// the eye's framebuffer still bound; a Vulkan session does this itself.
+static void captureEyeGL(XrHello &x, int eye)
+{
+	static int every = -1;
+	static unsigned frame = 0;
+	if (every < 0) {
+		char value[PROP_VALUE_MAX] = {};
+		every = __system_property_get("debug.gxvk.capture", value) > 0 ? atoi(value) : 0;
+		if (every < 0) every = 0;
+	}
+	if (every == 0) return;
+	if (eye == 0) frame++;
+	if (frame % (unsigned)every) return;
+	const int w = int(x.viewWidth), h = int(x.viewHeight);
+	std::vector<unsigned char> stored(size_t(w) * h * 4), upright(stored.size());
+	xr_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); // the game may have left one bound; its cached state is dropped after every eye anyway
+	xr_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, stored.data());
+	// OpenGL hands rows over bottom first.
+	for (int y = 0; y < h; y++)
+		memcpy(&upright[size_t(y) * w * 4], &stored[size_t(h - 1 - y) * w * 4], size_t(w) * 4);
+	gxvk_WriteCapture(eye == 0 ? "gxvk_capture_shown0" : "gxvk_capture_shown1", upright.data(), w, h);
+	if (eye == 1) XR_LOG("capture: both eyes saved at host frame %u (OpenGL ES)", frame);
+}
+
 static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fov)
 {
 	XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr };
@@ -1568,6 +1598,7 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	}
 	// The eye is submitted and finished before the runtime gets its image back.
 	if (vk) gxvk_HostEndEye();
+	else captureEyeGL(x, eye);
 
 	XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
 	r = xrReleaseSwapchainImage(x.swapchains[eye].handle, &releaseInfo);

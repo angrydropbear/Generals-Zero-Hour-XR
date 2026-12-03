@@ -566,6 +566,14 @@ static GXVkPipeline *gxvkHost()
 	return GXVkPipeline::get();
 }
 
+// Either backend: only a file is written.
+extern "C" void gxvk_WriteCapture(const char *name, const unsigned char *rgba, int width, int height)
+{
+	if (!name || !rgba || width <= 0 || height <= 0 || width > 8192 || height > 8192) return;
+	const std::vector<uint8_t> copy(rgba, rgba + (size_t)width * (size_t)height * 4);
+	GXVkPipeline::get()->writePPM(name, copy, width, height);
+}
+
 extern "C" bool gxvk_CreateDevice(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info)
 {
 	GXVkPipeline *host = gxvkHost();
