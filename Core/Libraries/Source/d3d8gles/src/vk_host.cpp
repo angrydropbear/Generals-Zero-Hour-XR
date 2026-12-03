@@ -146,9 +146,17 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 		}
 		m_hostTextures[name] = texture;
 	}
-	if (!beginUpload()) return name;
+	// A texture that could not be filled is not handed out as one: the caller
+	// gets 0, as for one that could not be made, and makes it again later.
+	const auto giveUp = [&]() -> unsigned {
+		m_retiredTextures.push_back(texture); // commands already recorded may still sample it
+		m_hostTextures.erase(name);
+		return 0;
+	};
+	if (!beginUpload()) return giveUp();
 
 	transition(m_uploadCmd, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	bool whole = true;
 	// Smaller levels are each the average of the one above, two by two: what
 	// glGenerateMipmap gives the OpenGL ES host.
 	std::vector<uint8_t> previous, current;
@@ -179,7 +187,10 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 		VkBuffer buffer = VK_NULL_HANDLE;
 		VkDeviceSize offset = 0;
 		uint8_t *staging = stagingAlloc(bytes, &buffer, &offset);
-		if (!staging) break;
+		if (!staging) {
+			whole = false;
+			break;
+		}
 		memcpy(staging, texels, (size_t)bytes);
 		VkBufferImageCopy region{};
 		region.bufferOffset = offset;
@@ -188,7 +199,7 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 		vkCmdCopyBufferToImage(m_uploadCmd, buffer, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	}
 	transition(m_uploadCmd, texture->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	return name;
+	return whole ? name : giveUp();
 }
 
 void GXVkPipeline::hostDeleteTexture(unsigned name)

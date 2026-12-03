@@ -305,7 +305,10 @@ public:
 					const uint32_t index = at(indexData, i, indexSize);
 					if (index > high) high = index;
 				}
-				draw(dev, true, primType, primCount, dev->getFVF(), stride, vertexData, high + 1, indexData, (uint32_t)count,
+				// No more than the caller said is there (what the backends take, too).
+				uint32_t vertices = high + 1;
+				if (numVertices && vertices > minVertexIdx + numVertices) vertices = minVertexIdx + numVertices;
+				draw(dev, true, primType, primCount, dev->getFVF(), stride, vertexData, vertices, indexData, (uint32_t)count,
 				     indexSize);
 			} else m_skipped++;
 		}
@@ -332,8 +335,8 @@ public:
 	void setRenderTarget(WebGLDevice *dev, WebGLTexture *tex) override
 	{
 		m_target = tex;
-		if (tex) m_everTargets.insert(idOf(tex));
 		if (m_file) target(tex);
+		if (tex) m_everTargets.insert(idOf(tex));
 		m_real->setRenderTarget(dev, tex);
 	}
 	void readbackRenderTarget(WebGLTexture *tex) override { m_real->readbackRenderTarget(tex); }
@@ -489,15 +492,18 @@ private:
 		// What earlier frames left set and this one may not set again.
 		if (m_shroud || m_haveShroudST) shroud(m_haveShroudST);
 		shroudFold();
-		if (m_target) target(m_target, true);
+		target(m_target);
 		return true;
 	}
 	void finish()
 	{
-		const bool ok = !ferror(m_file);
-		fclose(m_file);
+		// The last of it is written by the flush: only then is it known to be whole.
+		bool ok = fflush(m_file) == 0 && !ferror(m_file);
+		ok = fclose(m_file) == 0 && ok;
 		m_file = nullptr;
-		remove(m_path.c_str());
+#if defined(_WIN32)
+		if (ok) remove(m_path.c_str()); // rename does not replace a file there
+#endif
 		if (ok && rename((m_path + ".part").c_str(), m_path.c_str()) == 0) {
 			m_filesWritten++;
 			fprintf(stderr, "[d3d8gles] frame file: frame %u written to %s: %u draws, %u textures, %u MB%s\n", m_frame, m_path.c_str(),
@@ -517,12 +523,13 @@ private:
 	}
 
 	// A texture's bytes, the first time this frame uses it and again whenever
-	// the game has changed them since the backend last took them.
-	void texture(WebGLTexture *tex, bool sampled)
+	// the game has changed them since the backend last took them (both
+	// backends clear `dirty` when they take the bytes, and when the texture
+	// becomes a render target).
+	void texture(WebGLTexture *tex)
 	{
 		const uint64_t id = idOf(tex);
-		const bool known = m_written.count(id) != 0, isTarget = m_everTargets.count(id) != 0;
-		if (known && (isTarget || !tex->m_gl.dirty)) return;
+		if (m_written.count(id) && !tex->m_gl.dirty) return;
 		if (tex->m_levels.empty()) return;
 		Texture header{};
 		header.id = id;
@@ -531,9 +538,14 @@ private:
 		header.format = (uint32_t)tex->m_format;
 		header.pool = (uint32_t)tex->m_pool;
 		header.levels = (uint32_t)tex->m_levels.size();
-		// A render target drawn in an earlier frame has its picture on the GPU only.
-		if (sampled && isTarget && !m_drawnInto.count(id)) {
+		// A render target drawn in an earlier frame has its picture on the GPU
+		// only. Not if the game has written its bytes since: those are newer,
+		// and the backend is about to take them.
+		if (m_everTargets.count(id) && !m_drawnInto.count(id) && !tex->m_gl.dirty) {
 			m_real->readbackRenderTarget(tex);
+			// The OpenGL ES backend leaves another framebuffer bound than its
+			// draws expect when the backbuffer is the target in an XR session.
+			m_real->invalidateCachedGLState();
 			header.fromTarget = 1;
 		}
 		uint64_t bytes = sizeof(header);
@@ -550,12 +562,12 @@ private:
 		m_written.insert(id);
 		m_textures++;
 	}
-	// `carried`: it was the target before this frame began, so what it holds
-	// so far is part of what this frame draws on.
-	void target(WebGLTexture *tex, bool carried = false)
+	// What a target holds from earlier frames is part of what this frame
+	// draws on, so it is written like a texture about to be sampled.
+	void target(WebGLTexture *tex)
 	{
 		if (tex) {
-			texture(tex, carried);
+			texture(tex);
 			m_drawnInto.insert(idOf(tex));
 		}
 		const uint64_t id = idOf(tex);
@@ -563,7 +575,7 @@ private:
 	}
 	void shroud(bool withMatrix)
 	{
-		if (m_shroud) texture(m_shroud, true);
+		if (m_shroud) texture(m_shroud);
 		Shroud c{};
 		c.id = idOf(m_shroud);
 		c.hasMatrix = withMatrix ? 1 : 0;
@@ -580,15 +592,15 @@ private:
 	{
 		State &s = m_nextState;
 		fillState(dev, s);
-		// A stage with its colour operation off ends the cascade: nothing past it is sampled.
-		for (unsigned stage = 0; stage < 8; stage++) {
-			if (s.stageStates[stage][D3DTSS_COLOROP] == D3DTOP_DISABLE) break;
+		// Both backends take the textures of stages 0 and 1 at every draw,
+		// whether or not the stage's operation uses them, and no others.
+		for (unsigned stage = 0; stage < 2; stage++) {
 			if (WebGLTexture *tex = dev->getTexture2D(stage)) {
-				texture(tex, true);
+				texture(tex);
 				s.textures[stage] = idOf(tex);
 			}
 		}
-		if (m_shroud && m_shroudFold) texture(m_shroud, true); // its contents change while it stays set
+		if (m_shroud && m_shroudFold) texture(m_shroud); // its contents change while it stays set
 		if (m_haveState && memcmp(&s, &m_lastState, sizeof(s)) == 0) return;
 		chunk(kState, &s, sizeof(s));
 		m_lastState = s;
@@ -677,7 +689,8 @@ static void applyState(IDirect3DDevice8 *dev, const State &s, const std::unorder
 
 // Draws the frame in `path` on `dev`. Returns how many draws it made, or -1
 // if the file could not be read as a frame. The device's own state, textures,
-// buffers and render target are as they were afterwards.
+// buffers and render target are as they were afterwards; the shroud is left
+// unset (the backends do not say what it was).
 static int play(IDirect3DDevice8 *device, const char *path)
 {
 	FILE *file = fopen(path, "rb");
@@ -700,16 +713,24 @@ static int play(IDirect3DDevice8 *device, const char *path)
 	dev->GetRenderTarget(&targetBefore);
 	const int categoryBefore = s_gxDrawCategory;
 
+	fseek(file, 0, SEEK_END);
+	const uint64_t fileBytes = (uint64_t)ftell(file);
+	fseek(file, 0, SEEK_SET);
+	uint64_t readSoFar = 0;
+
 	std::unordered_map<uint64_t, WebGLTexture *> textures;
 	std::vector<uint8_t> bytes;
 	int draws = 0;
 	bool ok = true, headed = false, presented = false;
 	Chunk header;
 	while (ok && !presented && fread(&header, sizeof(header), 1, file) == 1) {
-		if (header.bytes > (1ull << 30)) {
+		readSoFar += sizeof(header);
+		// A chunk is never larger than what is left of the file.
+		if (header.bytes > (1ull << 30) || header.bytes > fileBytes - readSoFar) {
 			ok = false;
 			break;
 		}
+		readSoFar += header.bytes;
 		bytes.resize((size_t)header.bytes);
 		if (header.bytes && fread(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
 			ok = false;
@@ -763,13 +784,33 @@ static int play(IDirect3DDevice8 *device, const char *path)
 			if (!holds(sizeof(Draw))) { ok = false; break; }
 			Draw d;
 			memcpy(&d, at, sizeof(d));
+			// Counts that cannot be multiplied into nonsense, and all of it inside the chunk.
+			if (!d.vertexCount || !d.stride || d.stride > 4096 || d.vertexCount > (1u << 26) || d.indexCount > (1u << 26) ||
+			    d.primCount > (1u << 26) || (d.indexCount && d.indexSize != 2 && d.indexSize != 4)) {
+				ok = false;
+				break;
+			}
 			const size_t vertexBytes = (size_t)d.vertexCount * d.stride, indexBytes = (size_t)d.indexCount * d.indexSize;
-			if (!vertexBytes || !holds(sizeof(Draw) + vertexBytes + indexBytes) || (d.indexCount && d.indexSize != 2 && d.indexSize != 4)) {
+			if (!holds(sizeof(Draw) + vertexBytes + indexBytes)) {
 				ok = false;
 				break;
 			}
 			const uint8_t *vertices = at + sizeof(Draw), *indices = vertices + vertexBytes;
 			const D3DFORMAT indexFormat = d.indexSize == 4 ? D3DFMT_INDEX32 : D3DFMT_INDEX16;
+			// A draw that asks for more than it brought is left out, not drawn from whatever lies beyond.
+			const size_t needed = vertexCountOf(d.primType, d.primCount);
+			bool sound = needed <= (d.indexCount ? d.indexCount : d.vertexCount);
+			for (size_t i = 0; sound && i < d.indexCount; i++) {
+				uint32_t index = 0;
+				if (d.indexSize == 4) memcpy(&index, indices + i * 4, 4);
+				else {
+					uint16_t narrow = 0;
+					memcpy(&narrow, indices + i * 2, 2);
+					index = narrow;
+				}
+				sound = index < d.vertexCount;
+			}
+			if (!sound) break;
 			d3d8gles_SetDrawCategory((int)d.category);
 			dev->SetVertexShader(d.fvf);
 			if (d.immediate) {
@@ -826,11 +867,13 @@ static int play(IDirect3DDevice8 *device, const char *path)
 			if (holds(sizeof(XRFrame))) pipeline->beginXRFrame(((const XRFrame *)at)->split != 0, ((const XRFrame *)at)->elide != 0);
 			break;
 		case kXRFullWorld: pipeline->requireXRFullWorld(); break;
+		// A pass the backend refused when the frame was recorded did not take
+		// the draws that followed, so it is not begun here either.
 		case kXRUI:
-			if (holds(sizeof(XRUI))) pipeline->beginXRUI(((const XRUI *)at)->elide != 0);
+			if (holds(sizeof(XRUI)) && ((const XRUI *)at)->result) pipeline->beginXRUI(((const XRUI *)at)->elide != 0);
 			break;
 		case kXRStereo:
-			if (holds(sizeof(XRStereo))) {
+			if (holds(sizeof(XRStereo)) && ((const XRStereo *)at)->result) {
 				const XRStereo *c = (const XRStereo *)at;
 				pipeline->beginXRStereo(c->width, c->height, c->left, c->right, c->board, c->aspect, c->camera, c->atlas != 0,
 				                        c->multiview != 0);

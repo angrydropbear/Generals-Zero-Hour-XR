@@ -1849,7 +1849,11 @@ static int replayFiles(IDirect3DDevice8 *dev, int count, char **paths)
 		if (slash != std::string::npos) stem = stem.substr(slash + 1);
 		const size_t dot = stem.rfind('.');
 		if (dot != std::string::npos) stem.resize(dot);
-		const int draws = d3d8gles_ReplayFrame(dev, paths[i]);
+		// Three times, as three frames in a row: what the backend decides from
+		// the frame before (leaving the world out of the flat frame once the
+		// stereo pass has proved itself) is then as in the middle of a run.
+		int draws = -1;
+		for (int pass = 0; pass < 3; pass++) draws = d3d8gles_ReplayFrame(dev, paths[i]);
 		if (draws < 0) {
 			printf("%s: not a whole frame file\n", paths[i]);
 			failed++;
@@ -1958,6 +1962,26 @@ int main(int argc, char **argv)
 	check(d3d8gles_FramesRecorded() == 2 * recorded, "replay: drawing %d frames from files wrote %d more files", recorded,
 	      d3d8gles_FramesRecorded() - recorded);
 	caseReplay(dev, frames + "/again-", recorded, "replay-of-replay");
+
+	// A file cut short is refused, and whatever of it was drawn does no harm.
+	{
+		std::vector<uint8_t> whole;
+		if (FILE *file = fopen((frames + "/drawn-5.gxf").c_str(), "rb")) {
+			fseek(file, 0, SEEK_END);
+			whole.resize((size_t)ftell(file));
+			fseek(file, 0, SEEK_SET);
+			if (fread(whole.data(), 1, whole.size(), file) != whole.size()) whole.clear();
+			fclose(file);
+		}
+		const std::string cut = frames + "/cut-short.gxf";
+		if (FILE *file = fopen(cut.c_str(), "wb")) {
+			fwrite(whole.data(), 1, whole.size() * 2 / 3, file);
+			fclose(file);
+		}
+		check(whole.size() > 1000 && d3d8gles_ReplayFrame(dev, cut.c_str()) == -1, "replay: a frame file cut short is refused");
+		check(d3d8gles_ReplayFrame(dev, (frames + "/drawn-5.gxf").c_str()) > 0, "replay: and the whole one still draws after it");
+		remove(cut.c_str());
+	}
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

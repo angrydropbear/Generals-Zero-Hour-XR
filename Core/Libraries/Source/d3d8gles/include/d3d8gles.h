@@ -170,5 +170,8 @@ extern "C" int d3d8gles_FramesRecorded();
 extern "C" bool d3d8gles_FrameFileInfo(const char *path,int *width,int *height,int *vulkan);
 // Draws the frame in a file on this device, up to and including its Present.
 // Returns the number of draws made, or -1 if the file is not a whole frame.
-// The device's own state is put back afterwards.
+// The device's own state is put back afterwards, except the shroud, which is
+// left unset. What a backend decides from the frames before (whether the
+// stereo pass has proved itself, for one) is not in the file: draw a file a
+// few times in a row to see it as a frame in the middle of a run.
 extern "C" int d3d8gles_ReplayFrame(IDirect3DDevice8 *device,const char *path);
