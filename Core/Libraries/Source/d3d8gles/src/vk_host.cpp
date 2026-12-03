@@ -321,7 +321,8 @@ VkPipeline GXVkPipeline::hostPipeline(unsigned program, int blend, bool colorWri
 	info.pDynamicState = &dynamic;
 	info.layout = m_hostLayout;
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	gxvkOk(vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "host pipeline");
+	gxvkOk(vkCreateGraphicsPipelines(m_device, pipelineCache(), 1, &info, nullptr, &pipeline), "host pipeline");
+	m_pipelinesMade++;
 	m_hostPipelines[key] = pipeline; // null too: a failure is reported once, not every frame
 	return pipeline;
 }

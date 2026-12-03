@@ -40,6 +40,10 @@ extern "C" unsigned gxvk_NotYetCalls();
 extern "C" unsigned gxvk_MemoryAllocations();
 extern "C" void gxvk_ShaderCacheCounts(unsigned *compiled, unsigned *reused);
 extern "C" void gxvk_ShaderCacheForget();
+extern "C" unsigned gxvk_PipelineCacheSave();
+extern "C" void gxvk_PipelineCacheForget();
+extern "C" unsigned gxvk_PipelineCacheRead();
+extern "C" unsigned gxvk_PipelinesMade();
 
 static int g_checks = 0, g_failures = 0;
 
@@ -1705,6 +1709,62 @@ static void caseShaderCache()
 	check(compiledNow == compiled && fileSize() == size, "%s: the damaged end was dropped and nothing compiled again", n);
 }
 
+// The driver's compiled pipelines are written to a file, and a new run hands
+// the file back to the driver.
+static void casePipelineCache(IDirect3DDevice8 *dev)
+{
+	const char *n = "pipeline-cache";
+	const std::string path = g_outDir + "/gxvk-pipelines.bin";
+	const auto fileSize = [&]() {
+		long size = -1;
+		if (FILE *file = fopen(path.c_str(), "rb")) {
+			fseek(file, 0, SEEK_END);
+			size = ftell(file);
+			fclose(file);
+		}
+		return size;
+	};
+	const unsigned made = gxvk_PipelinesMade();
+	const unsigned written = gxvk_PipelineCacheSave();
+	check(made > 20 && written > 32 && fileSize() == (long)written, "%s: %u pipelines made so far, %u bytes of them in a file of %ld",
+	      n, made, written, fileSize());
+
+	// As a new run finds it: nothing in memory, the file handed to the driver.
+	gxvk_PipelineCacheForget();
+	const unsigned read = gxvk_PipelineCacheRead();
+	check(read == written, "%s: a new cache takes the file (%u of %u bytes)", n, read, written);
+	// A frame drawn with it, and what it then holds written out again.
+	beginFrame(dev, 0xFF102030);
+	const ScreenVertex quad[4] = {{100, 100, 0.5f, 1, 0xFF00FF00}, {200, 100, 0.5f, 1, 0xFF00FF00},
+	                              {100, 200, 0.5f, 1, 0xFF00FF00}, {200, 200, 0.5f, 1, 0xFF00FF00}};
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(ScreenVertex));
+	const Frame frame = endFrame(dev, "pipeline-cache");
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	expectPixel(frame, n, 150, 150, 0x00FF00FF);
+	const unsigned again = gxvk_PipelineCacheSave();
+	check(again > 32 && fileSize() == (long)again, "%s: written again from the new cache (%u bytes)", n, again);
+
+	// A file that is not the driver's own is ignored, not trusted.
+	if (FILE *file = fopen(path.c_str(), "wb")) {
+		const char junk[64] = "not a pipeline cache";
+		fwrite(junk, 1, sizeof(junk), file);
+		fclose(file);
+	}
+	gxvk_PipelineCacheForget();
+	gxvk_PipelineCacheRead();
+	beginFrame(dev, 0xFF102030);
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(ScreenVertex));
+	const Frame after = endFrame(dev, "pipeline-cache-junk");
+	expectPixel(after, n, 150, 150, 0x00FF00FF);
+	remove(path.c_str());
+}
+
 // What a frame file has to get right that the cases above do not happen to
 // draw: a render target drawn in an earlier frame and only sampled in this
 // one (its picture is on the GPU alone), and a draw that uses a small part of
@@ -1882,6 +1942,7 @@ int main(int argc, char **argv)
 	// Compiled shaders go beside the images, starting from none.
 	_putenv_s("GXVK_CACHE_DIR", g_outDir.c_str());
 	remove((std::string(g_outDir) + "/gxvk-shaders.bin").c_str());
+	remove((std::string(g_outDir) + "/gxvk-pipelines.bin").c_str());
 	// The frame recorder is installed, and writes when asked to.
 	_putenv_s("GXVK_RECORD", "0");
 	const bool replay = argc > 3 && strcmp(argv[2], "--replay") == 0;
@@ -1951,6 +2012,7 @@ int main(int argc, char **argv)
 	caseXRStereo(dev);
 	caseFramePaths(dev);
 	caseShaderCache();
+	casePipelineCache(dev);
 
 	// All of it once more from the files; and, recorded while that is drawn,
 	// a third time from the files of the second.

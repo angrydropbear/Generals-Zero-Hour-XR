@@ -573,6 +573,88 @@ public:
 	bool readEyeImage(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned programCount() const { return (unsigned)m_programs.size(); }
 	unsigned pipelineCount() const { return (unsigned)m_pipelines.size(); }
+
+	// ---- Pipelines the driver has compiled, kept between runs ----
+	// Making a pipeline is where the driver compiles shaders for the GPU, and
+	// on the headset that is long enough to be felt the first time a
+	// combination of states is drawn. The driver's own cache of that work is
+	// written beside the compiled shaders (GXVK_CACHE_DIR) and handed back to
+	// it in the next run. The driver checks that the data is its own (GPU and
+	// driver version) and ignores it otherwise.
+	VkPipelineCache pipelineCache()
+	{
+		if (!m_pipelineCache) {
+			VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+			if (!gxvkOk(vkCreatePipelineCache(m_device, &info, nullptr, &m_pipelineCache), "vkCreatePipelineCache"))
+				m_pipelineCache = VK_NULL_HANDLE; // pipelines are made without one
+		}
+		// The folder may be named after the first pipelines are made (the XR
+		// host draws before the game boots): what the file holds is then added.
+		if (m_pipelineCache && m_pipelineCachePath.empty()) {
+			const char *folder = getenv("GXVK_CACHE_DIR");
+			if (folder && *folder) {
+				m_pipelineCachePath = std::string(folder) + "/gxvk-pipelines.bin";
+				std::vector<uint8_t> data;
+				if (FILE *file = fopen(m_pipelineCachePath.c_str(), "rb")) {
+					fseek(file, 0, SEEK_END);
+					const long size = ftell(file);
+					fseek(file, 0, SEEK_SET);
+					if (size > 0 && size < (64 << 20)) {
+						data.resize((size_t)size);
+						if (fread(data.data(), 1, data.size(), file) != data.size()) data.clear();
+					}
+					fclose(file);
+				}
+				if (!data.empty()) {
+					VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+					info.initialDataSize = data.size();
+					info.pInitialData = data.data();
+					VkPipelineCache kept = VK_NULL_HANDLE;
+					if (vkCreatePipelineCache(m_device, &info, nullptr, &kept) == VK_SUCCESS && kept) {
+						if (vkMergePipelineCaches(m_device, m_pipelineCache, 1, &kept) == VK_SUCCESS) m_pipelineCacheRead = data.size();
+						vkDestroyPipelineCache(m_device, kept, nullptr);
+					}
+				}
+				gxvkLog("pipeline cache: %u KB read from %s", (unsigned)(m_pipelineCacheRead >> 10), m_pipelineCachePath.c_str());
+			}
+		}
+		return m_pipelineCache;
+	}
+	// Writes the driver's cache out. Returns the bytes written, 0 if none.
+	size_t savePipelineCache()
+	{
+		m_pipelinesSaved = m_pipelinesMade;
+		m_pipelineSaveFrame = m_frame;
+		if (!m_pipelineCache || m_pipelineCachePath.empty()) return 0;
+		size_t size = 0;
+		if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0) return 0;
+		std::vector<uint8_t> data(size);
+		if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS || size == 0) return 0;
+		// Written beside it and moved into place, so a run killed in the middle leaves the file before.
+		const std::string part = m_pipelineCachePath + ".part";
+		FILE *file = fopen(part.c_str(), "wb");
+		if (!file) return 0;
+		bool ok = fwrite(data.data(), 1, size, file) == size;
+		ok = fclose(file) == 0 && ok;
+#if defined(_WIN32)
+		if (ok) remove(m_pipelineCachePath.c_str()); // rename does not replace a file there
+#endif
+		if (!ok || rename(part.c_str(), m_pipelineCachePath.c_str()) != 0) {
+			remove(part.c_str());
+			return 0;
+		}
+		return size;
+	}
+	// For the rig: the cache as a new run would find it.
+	void forgetPipelineCache()
+	{
+		if (m_pipelineCache) vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
+		m_pipelineCache = VK_NULL_HANDLE;
+		m_pipelineCachePath.clear();
+		m_pipelineCacheRead = 0;
+	}
+	size_t pipelineCacheRead() const { return m_pipelineCacheRead; }
+	unsigned pipelinesMade() const { return m_pipelinesMade; }
 	unsigned drawCount() const { return m_draws; }
 
 private:
@@ -721,6 +803,10 @@ private:
 
 	std::unordered_map<uint64_t, GXVkProgram *> m_programs;
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
+	VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
+	std::string m_pipelineCachePath; // empty until the folder is known
+	size_t m_pipelineCacheRead = 0;
+	unsigned m_pipelinesMade = 0, m_pipelinesSaved = 0, m_pipelineSaveFrame = 0;
 	std::vector<GXVkBuffer *> m_retired;
 	std::vector<GXVkTexture *> m_retiredTextures;
 	unsigned m_submitSerial = 1;
@@ -2089,6 +2175,13 @@ void GXVkPipeline::present()
 		m_statsFrame = m_frame;
 		m_statsDraws = m_draws;
 	}
+	// New pipelines go to the file once the making of them has paused: not
+	// more often than every few seconds, and soon after the first frames.
+	if (m_pipelinesMade != m_pipelinesSaved && (m_frame == 120 || m_frame - m_pipelineSaveFrame >= 600)) {
+		const unsigned made = m_pipelinesMade;
+		const size_t written = savePipelineCache();
+		if (written) gxvkLog("pipeline cache: %u KB written after %u pipelines made in this run", (unsigned)(written >> 10), made);
+	}
 	// debug.gxvk.capture = N (GXVK_CAPTURE elsewhere): every Nth frame is
 	// written out, so a session with nobody looking can still be checked.
 	if (m_captureEvery > 0 && m_frame % (unsigned)m_captureEvery == 0) writeCapture();
@@ -2414,7 +2507,8 @@ VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, uns
 	info.pDynamicState = &dynamic;
 	info.layout = m_layout;
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	gxvkOk(vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+	gxvkOk(vkCreateGraphicsPipelines(m_device, pipelineCache(), 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+	m_pipelinesMade++;
 	return pipeline;
 }
 
@@ -3310,6 +3404,16 @@ extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityByt
 extern "C" int gxvk_ValidationErrors() { return g_gxvkValidationErrors; }
 extern "C" unsigned gxvk_NotYetCalls() { return GXVkPipeline::get()->notYetCalls(); }
 extern "C" unsigned gxvk_MemoryAllocations() { return GXVkPipeline::get()->memoryAllocations(); }
+// For the rig: the pipeline cache written now (bytes), forgotten so that the
+// file is read as a new run would, and how much of the file was taken.
+extern "C" unsigned gxvk_PipelineCacheSave() { return (unsigned)GXVkPipeline::get()->savePipelineCache(); }
+extern "C" void gxvk_PipelineCacheForget() { GXVkPipeline::get()->forgetPipelineCache(); }
+extern "C" unsigned gxvk_PipelineCacheRead()
+{
+	GXVkPipeline::get()->pipelineCache();
+	return (unsigned)GXVkPipeline::get()->pipelineCacheRead();
+}
+extern "C" unsigned gxvk_PipelinesMade() { return GXVkPipeline::get()->pipelinesMade(); }
 // For the rig: how many shaders this run compiled and how many it took from
 // the cache; and forgetting what is in memory, so the file is read again.
 extern "C" void gxvk_ShaderCacheCounts(unsigned *compiled, unsigned *reused)

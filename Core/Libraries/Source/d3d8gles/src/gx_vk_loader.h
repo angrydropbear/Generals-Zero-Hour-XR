@@ -107,19 +107,23 @@
 	X(vkCreateGraphicsPipelines) \
 	X(vkCreateImage) \
 	X(vkCreateImageView) \
+	X(vkCreatePipelineCache) \
 	X(vkCreatePipelineLayout) \
 	X(vkCreateSampler) \
 	X(vkCreateShaderModule) \
 	X(vkDestroyBuffer) \
 	X(vkDestroyImage) \
 	X(vkDestroyImageView) \
+	X(vkDestroyPipelineCache) \
 	X(vkDestroyShaderModule) \
 	X(vkEndCommandBuffer) \
 	X(vkFreeMemory) \
 	X(vkGetBufferMemoryRequirements) \
 	X(vkGetDeviceQueue) \
 	X(vkGetImageMemoryRequirements) \
+	X(vkGetPipelineCacheData) \
 	X(vkMapMemory) \
+	X(vkMergePipelineCaches) \
 	X(vkQueueSubmit) \
 	X(vkResetCommandBuffer) \
 	X(vkResetFences) \
