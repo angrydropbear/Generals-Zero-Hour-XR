@@ -92,3 +92,67 @@ inline bool xrHandBoardBounds(const XrSurface &board,const XrHandCapsules &hand,
 	}
 	return std::isfinite(xrLength(lo)) && std::isfinite(xrLength(hi));
 }
+
+// GeneralsX @feature Hands 03/12/2026 Camera-facing quads, one per capsule,
+// for the passthrough cutout and the ghost hands. Seven floats per vertex:
+// room position xyz, then shape {along, across, projected length, radius} in
+// metres so the fragment shader can evaluate the exact 2D capsule distance.
+// `pad` is the extra margin around the bone radius (inflate + feather).
+enum { kXrHandBillboardFloats=7, kXrHandBillboardVertices=6 };
+inline int xrHandBillboards(const XrHandCapsules &hand,XrVector3f eye,float pad,float *out) {
+	int vertices=0;
+	for(int i=0;i<hand.count && i<kXrHandMaxCapsules;++i) {
+		const auto &c=hand.capsule[i];
+		const auto mid=xrScale(xrAdd(c.a,c.b),.5f);
+		auto toEye=xrSub(eye,mid);const float distance=xrLength(toEye);
+		if(!(distance>1e-4f) || !std::isfinite(distance) || !(c.radius>0)) continue;
+		toEye=xrScale(toEye,1/distance);
+		// Bone direction with its depth component removed: what the eye sees.
+		const auto bone=xrSub(c.b,c.a);
+		auto along=xrSub(bone,xrScale(toEye,xrDot(bone,toEye)));
+		float length=xrLength(along);
+		if(length>1e-4f) along=xrScale(along,1/length);
+		else { // End-on or zero-length bone: any direction across the view will do.
+			length=0;along=xrCross(toEye,fabsf(toEye.y)<.9f ? XrVector3f{0,1,0}:XrVector3f{1,0,0});
+			along=xrScale(along,1/xrLength(along));
+		}
+		const auto across=xrCross(toEye,along);
+		const float reach=c.radius+std::max(0.0f,pad);
+		const auto corner=[&](bool far,float side) {
+			const auto base=far ? c.b:c.a;
+			const auto p=xrAdd(base,xrAdd(xrScale(along,far ? reach:-reach),xrScale(across,side*reach)));
+			float *v=out+(vertices++)*kXrHandBillboardFloats;
+			v[0]=p.x;v[1]=p.y;v[2]=p.z;v[3]=far ? length+reach:-reach;v[4]=side*reach;v[5]=length;v[6]=c.radius;
+		};
+		corner(false,-1);corner(false,1);corner(true,1);
+		corner(false,-1);corner(true,1);corner(true,-1);
+	}
+	return vertices;
+}
+
+// Passthrough video shows the real hand a few frames late, while joints are
+// predicted for display time. The cutout therefore uses the capsule set from
+// `lag` ago so the hole sits on the hand the player actually sees.
+struct XrHandTrail {
+	enum { kFrames=12 };
+	XrHandCapsules sets[kFrames][2];long long time[kFrames]={};int head=0,count=0;
+	void push(long long now,const XrHandCapsules &left,const XrHandCapsules &right) {
+		head=(head+1)%kFrames;sets[head][0]=left;sets[head][1]=right;time[head]=now;
+		if(count<kFrames) ++count;
+	}
+	// One hand's capsules from the newest entry at least `lagNanos` old (the
+	// oldest one if none is). A hand that only just appeared has no history:
+	// it shows immediately instead of staying hidden for a few frames.
+	const XrHandCapsules &delayed(int hand,long long lagNanos) const {
+		static const XrHandCapsules none;
+		if(!count || hand<0 || hand>1) return none;
+		const long long want=time[head]-std::max(0LL,lagNanos);
+		int at=head;
+		for(int i=0;i<count;++i) {
+			at=(head-i+kFrames)%kFrames;
+			if(time[at]<=want) break;
+		}
+		return sets[at][hand].count>0 ? sets[at][hand]:sets[head][hand];
+	}
+	void clear() {head=count=0;}
+};

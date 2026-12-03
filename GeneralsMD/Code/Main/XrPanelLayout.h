@@ -169,6 +169,9 @@ inline int xrMenuLayout(int page,XrPanelControl *out,int max) {
 		b.add(14,32,490,344,64,kXrRoleButton);
 		b.add(15,392,490,344,64,kXrRoleButton);
 		b.add(13,32,562,344,64,kXrRoleButton);
+		// GeneralsX @feature Hands 03/12/2026 Hand tracking on/off (25) and the
+		// hand look (19); both ids are unused on this page.
+		b.add(25,392,562,344,64,kXrRoleButton);
 		b.add(-12,32,654,704,20,kXrRoleSection); // controls & language
 		b.add(8,32,680,344,64,kXrRoleButton);
 		b.add(11,392,680,344,64,kXrRoleButton);
@@ -176,6 +179,7 @@ inline int xrMenuLayout(int page,XrPanelControl *out,int max) {
 		// GeneralsX @feature Claude 29/09/2026 PLAN-027 LAN voice chat Off/On/Muted.
 		// Id 18: 17 is the global close action (applyMenuAction), 18 is page-local.
 		b.add(18,392,752,344,64,kXrRoleButton);
+		b.add(19,32,824,344,64,kXrRoleButton);
 		b.add(7,392,824,344,64,kXrRoleButton);
 		// GeneralsX @feature Codex 17/09/2026 P25 temporary, offline-only observer.
 		b.add(16,32,906,704,72,kXrRoleImmediate);

@@ -6,6 +6,7 @@
 #include "XrLayout.h"
 #include "XrTracking.h"
 #include "XrWorld.h"
+#include "XrHandGeometry.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,13 @@ struct XrHello {
 	XrTime previousInputTime=1;int controls=0;
 	unsigned frame=0,viewWidth=1000,viewHeight=1100;
 	struct Swapchain {XrSwapchain handle=XR_NULL_HANDLE;} swapchains[2];
+	struct Keyboard {void hide(){}} keyboard;
+	struct Hands {
+		XrHandJoints joints[2];bool pinching[2]={};int locates=0;
+		void locate(XrSpace,XrTime,bool){++locates;}
+		bool anyActive() const {return joints[0].active || joints[1].active;}
+	} hands;
+	XrHandTrail handTrail;
 };
 enum class XrGameKey {Back};
 static void (*callback)(void *)=nullptr;static void *callbackContext=nullptr;
@@ -98,6 +106,16 @@ int main(){
 		check(waits==oldWaits && keys.back());x.sessionRunning=true;
 		callback(callbackContext);check(draws==oldDraws+2 && ends==begins+1);
 		check(invalidations==4 && !x.controlsArmed && !x.inputArmed);
+		// Bare hands: a pinch skips like the trigger, but only a fresh one and
+		// only while hand input is switched on.
+		check(x.hands.locates>0);
+		controller.aimValid=false;x.hands.joints[1].active=true;
+		callback(callbackContext);check(!keys.back());
+		x.hands.pinching[1]=true;callback(callbackContext);check(keys.back());
+		callback(callbackContext);x.hands.pinching[1]=false;callback(callbackContext);check(!keys.back());
+		x.layout.handInput=0;x.hands.pinching[1]=true;callback(callbackContext);check(!keys.back());
+		x.hands.pinching[1]=false;x.hands.joints[1].active=false;x.layout.handInput=1;controller.aimValid=true;
+		callback(callbackContext);
 		gameTexture=0;callback(callbackContext);check(x.recoveryVisible && recoveries==1);
 		gameTexture=1;callback(callbackContext);check(!x.recoveryVisible);
 	}

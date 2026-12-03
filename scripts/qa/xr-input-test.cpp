@@ -9,6 +9,7 @@ struct XrControllerState {
 	bool aimValid=true,select=false,secondary=false,back=false,tilt=false;
 	bool grip[2]={};
 	XrVector2f pan={},zoom={};
+	int hand=0; // 1 = bare-hand far ray: panels only
 };
 struct XrHello {
 	bool stereoWorld=true,splitVisible=true,stereoVisible=true,panelLatched=true,arranging=false;
@@ -73,5 +74,19 @@ int main(){
 	frame();frame();check(panKeys==before && wheelSeen==0);
 	x.stereoWorld=true;x.stereoVisible=true;ui=false;const int beforePicks=worldPicks;
 	frame();frame();check(!spatialActive && worldPicks==beforePicks);
+	// GeneralsX @test Hands 03/12/2026 A bare-hand far ray is for windows:
+	// it never picks the world. A fingertip on the board (hand==2) does.
+	{
+		XrHello hx;XrControllerState hc;hc.hand=1;XrTime ht=1;expanded=false;ui=false;worldAvailable=true;
+		const int farPicks=worldPicks;
+		for(int i=0;i<3;++i) updateControls(hx,hc,ht+=200000000);
+		check(worldPicks==farPicks && !hx.worldCursorVisible && hx.pointerRoute.source!=1);
+		hc.select=true;updateControls(hx,hc,ht+=200000000);hc.select=false;updateControls(hx,hc,ht+=200000000);
+		const int orders=commits;check(worldPicks==farPicks);
+		hc.hand=2;for(int i=0;i<3;++i) updateControls(hx,hc,ht+=200000000);
+		check(worldPicks>farPicks && hx.worldCursorVisible && hx.pointerRoute.source==1);
+		hc.select=true;updateControls(hx,hc,ht+=200000000);hc.select=false;updateControls(hx,hc,ht+=200000000);
+		check(commits==orders+1);
+	}
 	printf("PASS %d production input routing checks\n",checks);
 }

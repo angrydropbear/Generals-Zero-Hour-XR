@@ -324,6 +324,11 @@ static void updateMenuTextures(XrHello &x,XrTime time) {
 				label(14,std::string(xrTr("Stereo"))+"|"+xrTr(x.performance.multiviewStereo ? "Multiview":x.performance.atlasStereo ? "Kompakt":"Referenz"));
 				label(15,std::string(xrTr("Zusatzwelt"))+"|"+xrTr(x.performance.elideWorldCopy ? "Auto":"Immer"));
 				toggle(13,"Messung",x.performance.enabled);
+				// GeneralsX @feature Hands 03/12/2026 Personal build: English only.
+				label(25,std::string("Hand tracking|")+xrTr(x.layout.handInput ? "AN":"AUS"));
+				if(x.layout.handInput)mark(25,kXrStateOn);
+				label(19,std::string("Hands|")+(x.layout.handVisual==2 ? "Shadow only":x.layout.handVisual==1 ? "Ghost":"Real"));
+				if(!x.layout.handInput)mark(19,kXrStateDisabled);
 				label(-12,xrTr("Steuerung & Sprache"));
 				toggle(8,"Linkshändig",x.layout.leftHanded);
 				label(11,std::string(xrTr("Sprache"))+"|"+xrTr(x.layout.language==XrLanguage::German ? "Deutsch":"English"));

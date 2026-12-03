@@ -112,6 +112,8 @@ bool XrGameBoot_SaveCameraDefault();
 float XrGameBoot_CameraPitchDegrees();
 const char *XrGameBoot_LayoutPath();
 const char *XrGameBoot_LegacyLayoutPath();
+// GeneralsX @feature Hands 03/12/2026 Hand preferences live beside the layout.
+const char *XrGameBoot_HandSettingsPath();
 void XrGameBoot_SetSplitEnabled(bool enabled);
 bool XrGameBoot_SplitReady();
 XrGameRect XrGameBoot_WorldRect();
@@ -132,6 +134,23 @@ bool XrGameBoot_StereoAtlas();
 bool XrGameBoot_StereoMultiview();
 void XrGameBoot_ConfigureMultiview(void *(*resolver)(const char *));
 bool XrGameBoot_PickWorld(const XrSurface &board,const XrPosef &aim,XrWorldHit &hit);
+// GeneralsX @feature Hands 03/12/2026 Bare-hand board input. All points are
+// room space; none of these needs an active pointer ray.
+// Terrain (and, with `units`, model) height straight under a fingertip. With
+// snapMetres > 0 and no unit directly below, a unit within that radius wins.
+bool XrGameBoot_HandSurface(const XrSurface &board,XrVector3f point,bool units,float snapMetres,XrHandSurface &surface);
+// Attack-move the current selection to the ground under `point`.
+bool XrGameBoot_HandAttackMove(const XrSurface &board,XrVector3f point);
+// Back out of an armed order or placement, else clear the selection.
+void XrGameBoot_HandCancel();
+// Drop a held trigger press without clicking (tracking lost mid-touch).
+void XrGameBoot_CancelSpatialGesture();
+// Move the map as if dragged: content shifts by (right, away) board widths,
+// measured after this frame's zoom, and turns by yaw radians (counter-
+// clockwise seen from above). contentScale is the zoom applied this frame.
+bool XrGameBoot_HandNavigate(float shiftRight,float shiftAway,float yawRadians,float contentScale);
+// The part of a requested content scale the span limits still allow.
+float XrGameBoot_HandZoomRoom(float contentScale);
 void XrGameBoot_SpatialPointer(bool active);
 void XrGameBoot_SpatialClick(bool cancel);
 unsigned int XrGameBoot_WorldTexture();

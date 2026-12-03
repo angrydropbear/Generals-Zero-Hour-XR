@@ -18,6 +18,11 @@ struct XrLayout {
 	// GeneralsX @feature Claude 29/09/2026 PLAN-027 LAN voice chat: 0 off (default),
 	// 1 on (voice-activated), 2 muted (listen only). Stored from layout v12.
 	int voiceChat=0;
+	// GeneralsX @feature Hands 03/12/2026 Bare-hand play. handInput: 0 off,
+	// 1 automatic (hands whenever the controllers are put down). handVisual:
+	// 0 real hands through a passthrough cutout, 1 ghost hands, 2 shadow only.
+	// Kept in a side file so the versioned layout format stays untouched.
+	int handInput=1,handVisual=0;
 	int formatVersion=12;
 	XrLanguage language=XrLanguage::German;
 	// GeneralsX @feature Codex 14/09/2026 Only a fresh layout adopts the OS
@@ -91,7 +96,23 @@ struct XrLayout {
 		if(ok && version>=8) {int language=0;ok=fscanf(f," %d",&language)==1 && language>=0 && language<=1;parsed.language=static_cast<XrLanguage>(language);}
 		if(ok && version>=12) {int voice=0;ok=fscanf(f," %d",&voice)==1 && voice>=0 && voice<=2;parsed.voiceChat=voice;}
 		parsed.formatVersion=version;
+		parsed.handInput=handInput;parsed.handVisual=handVisual; // side file owns these
 		fclose(f); if(ok) *this=parsed; return ok;
+	}
+	bool loadHandSettings(const char *path) {
+		FILE *f=path && *path ? fopen(path,"r"):nullptr; if(!f) return false;
+		int version=0,input=0,visual=0;
+		const bool ok=fscanf(f,"GENERALS_XR_HANDS %d %d %d",&version,&input,&visual)==3 && version==1 &&
+			input>=0 && input<=1 && visual>=0 && visual<=2;
+		fclose(f); if(ok) {handInput=input;handVisual=visual;} return ok;
+	}
+	bool saveHandSettings(const char *path) const {
+		if(!path || !*path) return false;
+		const std::string temp=std::string(path)+".tmp";
+		FILE *f=fopen(temp.c_str(),"w"); if(!f) return false;
+		bool ok=fprintf(f,"GENERALS_XR_HANDS 1\n%d %d\n",handInput,handVisual)>0;
+		ok=fclose(f)==0 && ok;
+		return ok && rename(temp.c_str(),path)==0;
 	}
 	bool save(const char *path) const {
 		if(!path || !*path) return false;

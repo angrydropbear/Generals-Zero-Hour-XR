@@ -474,6 +474,7 @@ Bool XrGameBoot_Frame()
 
 const char *XrGameBoot_LayoutPath() { return s_layoutPath.c_str(); }
 const char *XrGameBoot_LegacyLayoutPath() { return s_legacyLayoutPath.c_str(); }
+const char *XrGameBoot_HandSettingsPath() { static std::string path; path=s_layoutPath.empty() ? std::string():s_layoutPath+".hands"; return path.c_str(); }
 
 // GeneralsX @bugfix Codex 14/09/2026 Native quit/options are not necessarily
 // modal windows. They need the entire UI canvas, not just the command band.
@@ -800,6 +801,97 @@ bool XrGameBoot_PickWorld(const XrSurface &board,const XrPosef &aim,XrWorldHit &
 	hit.distance=xrLength(xrSub(hit.room,aim.position));hit.x=float(pixel.x);hit.y=float(pixel.y);
 	s_pickStart=a;s_pickEnd=b;s_pickPixel=pixel;s_pickAim=aim;s_pickRoom=hit.room;return result(5);
 }
+// GeneralsX @feature Hands 03/12/2026 A fingertip has no ray: it comes
+// straight down the board normal. One vertical cast gives the height the
+// finger must reach to touch terrain, a roof or a unit.
+static bool xrHandColumn(float localX,float localY,bool units,float &ground,float &top,bool &unit) {
+	const auto base=xrInversePoint(s_worldMapping,{localX,localY,0});
+	if(!std::isfinite(base.x+base.y)) return false;
+	const float z=TheTerrainLogic->getGroundHeight(base.x,base.y);
+	ground=top=xrTransformPoint(s_worldMapping,{base.x,base.y,z}).z;unit=false;
+	if(!units || !W3DDisplay::m_3DScene) return true;
+	const auto high=xrInversePoint(s_worldMapping,{localX,localY,gxXrBoardCeiling(s_worldMapping)});
+	LineSegClass line;line.Set(Vector3(high.x,high.y,high.z),Vector3(base.x,base.y,z));
+	CastResultStruct result;RayCollisionTestClass model(line,&result,COLL_TYPE_ALL,false,false);
+	if(W3DDisplay::m_3DScene->castRay(model,false,PICK_TYPE_ALL_DRAWABLES)) {
+		const auto hit=model.Ray.Get_P1(); // closest hit, as in XrGameBoot_PickWorld
+		const float height=xrTransformPoint(s_worldMapping,{hit.X,hit.Y,hit.Z}).z;
+		if(std::isfinite(height) && height>ground) {top=height;unit=true;}
+	}
+	return true;
+}
+bool XrGameBoot_HandSurface(const XrSurface &board,XrVector3f point,bool units,float snapMetres,XrHandSurface &surface) {
+	surface=XrHandSurface{};
+	if(!s_mappingReady || !XrGameBoot_CanStereoWorld() || !GX_XR_SplitUIAllowed() || !TheTerrainLogic ||
+		!std::isfinite(board.width) || board.width<.01f) return false;
+	const auto local=xrRoomToBoard(board,point);
+	if(!std::isfinite(local.x+local.y+local.z) || fabsf(local.x)>.5f || fabsf(local.y)>s_worldAspect*.5f) return false;
+	setFPMode();
+	// Models are only worth a cast once the finger is down among them.
+	units=units && local.z<=gxXrBoardCeiling(s_worldMapping)+.12f/board.width;
+	float ground=0,top=0;bool unit=false;
+	if(!xrHandColumn(local.x,local.y,units,ground,top,unit)) return false;
+	surface.valid=true;surface.unit=unit;surface.ground=ground*board.width;surface.top=top*board.width;
+	if(units && !unit && snapMetres>0 && (local.z-ground)*board.width<.03f) {
+		// Tracking is good to several millimetres at best and infantry are
+		// about a centimetre wide: look once around the fingertip.
+		const float radius=snapMetres/board.width;
+		for(int i=0;i<6;++i) {
+			const float angle=i*1.04719755f,dx=cosf(angle)*radius,dy=sinf(angle)*radius;
+			float g=0,t=0;bool found=false;
+			if(fabsf(local.x+dx)>.5f || fabsf(local.y+dy)>s_worldAspect*.5f) continue;
+			if(!xrHandColumn(local.x+dx,local.y+dy,true,g,t,found) || !found) continue;
+			surface.snapped=true;surface.snapTop=t*board.width;
+			surface.snap=xrRotate(board.pose.orientation,{dx*board.width,dy*board.width,0});
+			break;
+		}
+	}
+	return true;
+}
+void XrGameBoot_CancelSpatialGesture() {
+	if(s_triggerPreview) {s_tactics.cornerKnown=false;s_triggerPreview=false;}
+	// Keep `armed`: the next touch is a fresh press, this one never clicks.
+	s_triggerGesture.active=false;s_triggerGesture.dragging=false;s_triggerGesture.held=false;
+}
+void XrGameBoot_HandCancel() {
+	XrGameBoot_CancelSpatialGesture();
+	if(!XrGameBoot_CanAdjustWorld() || !TheInGameUI) return;
+	s_groupNotice="";
+	if(s_tactics.mode!=XrOrderMode::Context || s_tactics.cornerKnown || s_tactics.queue) xrCancelTactics();
+	else TouchInput::cancelOrDeselect();
+	GXLOG("H5 hand cancel");
+}
+bool XrGameBoot_HandNavigate(float shiftRight,float shiftAway,float yawRadians,float contentScale) {
+	if(!XrGameBoot_CanAdjustWorld() || !s_mappingReady || !TheTerrainLogic || !TheTacticalView ||
+		!std::isfinite(shiftRight+shiftAway+yawRadians+contentScale) || contentScale<=0) return false;
+	bool changed=false;
+	// Turning the content counter-clockwise turns the board axes clockwise.
+	yawRadians=std::clamp(yawRadians,-.35f,.35f);
+	if(yawRadians!=0) {TheTacticalView->userSetAngle(TheTacticalView->getAngle()-yawRadians);changed=true;}
+	// A hand moves the map exactly as far as it travels, however fast: only
+	// a tracking glitch can ask for more than a third of the board per frame.
+	shiftRight=std::clamp(shiftRight,-.35f,.35f);shiftAway=std::clamp(shiftAway,-.35f,.35f);
+	if(shiftRight!=0 || shiftAway!=0) {
+		// The shift is measured on the board as it will look after this
+		// frame's zoom, so convert it with that span (same limits as
+		// xrStableWorldSpan), not the one the last frame was drawn with.
+		const float span=std::clamp(s_worldSpan/contentScale,200.0f,3000.0f);
+		const float angle=TheTacticalView->getAngle();
+		const float rx=cosf(angle),ry=sinf(angle); // board right in the world; away is its left normal
+		auto target=TheTacticalView->getPosition();
+		target.x-=(rx*shiftRight-ry*shiftAway)*span;
+		target.y-=(ry*shiftRight+rx*shiftAway)*span;
+		target.z=TheTerrainLogic->getGroundHeight(target.x,target.y);
+		changed=TheTacticalView->userLookAt(&target) || changed;
+	}
+	return changed;
+}
+// Content scale the table can still take: the span is limited to 200..3000.
+float XrGameBoot_HandZoomRoom(float contentScale) {
+	if(!s_mappingReady || !std::isfinite(contentScale) || contentScale<=0) return 1;
+	const float span=std::clamp(s_worldSpan/contentScale,200.0f,3000.0f);
+	return s_worldSpan/span;
+}
 // GeneralsX @feature Codex 17/09/2026 P25 terrain-only destination; never
 // routes through native selection or issues a simulation message.
 bool XrGameBoot_PickObserverGround(const XrSurface &board,const XrPosef &aim,XrVector3f &groundPoint,XrVector3f *roomPoint) {
@@ -932,6 +1024,27 @@ static void xrIssueMovement(XrOrderMode mode,const Coord3D &ground,bool queue) {
 	TheInGameUI->setWaypointMode(oldQueue);TheInGameUI->setForceAttackMode(oldForce);
 	TheInGameUI->setForceMoveMode(oldMove);
 	TheInGameUI->clearAttackMoveToMode();if(oldAttack)TheInGameUI->toggleAttackMoveToMode();
+}
+// GeneralsX @feature Hands 03/12/2026 Two-finger tap. A shortcut for plain
+// play only: it stands aside while any order, box, waypoint queue, special
+// power or building placement is waiting for its target.
+bool XrGameBoot_HandAttackMove(const XrSurface &board,XrVector3f point) {
+	if(!s_mappingReady || !XrGameBoot_CanAdjustWorld() || !TheInGameUI || !TheMessageStream || !TheGameClient ||
+		!TheTerrainLogic || !TheTacticalView) return false;
+	if(TouchInput::hasArmedCommand() || TheInGameUI->getPendingPlaceType() || !TouchInput::hasControllableSelection() ||
+		s_tactics.mode!=XrOrderMode::Context || s_tactics.cornerKnown || s_tactics.queue) return false;
+	const auto local=xrRoomToBoard(board,point);
+	if(!std::isfinite(local.x+local.y) || fabsf(local.x)>.5f || fabsf(local.y)>s_worldAspect*.5f) return false;
+	const auto world=xrInversePoint(s_worldMapping,{local.x,local.y,0});
+	// The table can show more than the map: never order units off its edge.
+	Region3D extent;TheTerrainLogic->getExtent(&extent);
+	if(!std::isfinite(world.x+world.y) || world.x<extent.lo.x || world.x>extent.hi.x ||
+		world.y<extent.lo.y || world.y>extent.hi.y) return false;
+	const Coord3D ground={world.x,world.y,TheTerrainLogic->getGroundHeight(world.x,world.y)};
+	setFPMode();
+	xrIssueMovement(XrOrderMode::AttackMove,ground,false);s_groupNotice="";
+	GXLOG("H5 hand attack-move to (%.0f,%.0f)",ground.x,ground.y);
+	return true;
 }
 void XrGameBoot_SpatialClick(bool cancel) {
 	if(!s_spatialActive || !XrGameBoot_CanAdjustWorld() || !TheInGameUI || !TheMessageStream || !TheGameClient) return;
@@ -1263,6 +1376,21 @@ static void drawXrHandShadows(XrBoardMesh &mesh) {
 		mesh.ring(at,radius,radius*.45f,{.03f,.05f,.06f});
 		for(size_t i=first;i<mesh.vertices.size();++i) {
 			auto &v=mesh.vertices[i].position;v.z=TheTerrainLogic->getGroundHeight(v.x,v.y)+1.0f;
+		}
+	}
+	// A ring spreads from each touch and thins out as it goes: white-cyan for
+	// a tap, red for an attack-move.
+	for(const auto &ripple:s_worldFrame.ripples) {
+		if(ripple.age<0 || ripple.age>=.45f) continue;
+		const auto local=xrRoomToBoard(board,ripple.room);
+		if(!std::isfinite(local.x+local.y) || fabsf(local.x)>.5f || fabsf(local.y)>halfDepth) continue;
+		auto at=xrInversePoint(s_worldMapping,{local.x,local.y,0});
+		const float t=ripple.age/.45f,ease=1-(1-t)*(1-t);
+		const float radius=(.006f+.030f*ease)*unitsPerMetre,thickness=.0035f*(1-t)*unitsPerMetre;
+		const auto first=mesh.vertices.size();
+		mesh.ring(at,radius,thickness,ripple.kind==1 ? XrVector3f{1,.16f,.10f}:XrVector3f{.75f,1,1});
+		for(size_t i=first;i<mesh.vertices.size();++i) {
+			auto &v=mesh.vertices[i].position;v.z=TheTerrainLogic->getGroundHeight(v.x,v.y)+1.2f;
 		}
 	}
 }

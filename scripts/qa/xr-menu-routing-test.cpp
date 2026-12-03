@@ -48,6 +48,7 @@ static void saveLayout(XrHello &){++saves;}
 static void updateControls(XrHello &,const XrControllerState &c,XrTime){check(!c.select);++releases;}
 static bool xrSceneMenuAction(XrHello &,int){return false;}
 static void XrGameBoot_CancelTarget(){}
+static const char *XrGameBoot_HandSettingsPath(){return "";}
 #include "XrMenuUI.h"
 #include "XrCommandUI.h"
 int main(){
@@ -149,6 +150,16 @@ int main(){
 	for(int action=0;action<12;++action) {applyMenuAction(x,action,views);check(tactic==action+20);}
 	applyMenuAction(x,12,views);check(tactic==12);applyMenuAction(x,13,views);check(tactic==10);
 	applyMenuAction(x,23,views);check(x.menu.page==3);
+	// Hands: 25 toggles tracking, 19 cycles real -> ghost -> shadow only.
+	// Neither closes the menu nor touches the versioned layout.
+	check(x.layout.handInput==1 && x.layout.handVisual==0);
+	const bool wasOpen=x.menu.open;
+	applyMenuAction(x,25,views);check(x.layout.handInput==0 && x.menu.open==wasOpen);
+	applyMenuAction(x,25,views);check(x.layout.handInput==1);
+	applyMenuAction(x,19,views);check(x.layout.handVisual==1);
+	applyMenuAction(x,19,views);check(x.layout.handVisual==2);
+	applyMenuAction(x,19,views);check(x.layout.handVisual==0);
+	applyMenuAction(x,26,views);check(x.menu.page==3); // still nothing above the known ids
 	// Recover from flat mode BEFORE any split capture exists. The old action
 	// required splitVisible and never cleared the override that prevented it.
 	x.splitVisible=false;x.uprightGame=true;x.stereoWorld=false;x.startViewApplied=false;

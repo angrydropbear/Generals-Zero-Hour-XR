@@ -27,6 +27,20 @@ struct XrWorldFrame {
 	XrHandCapsules hands[2];
 	XrVector3f handTip[2]={};
 	bool handTipValid[2]={},handTouch[2]={};
+	// Touch feedback: rings spreading from a room-space point. kind 0 = tap
+	// (context click), 1 = attack-move. age < 0 marks an unused slot.
+	struct Ripple {XrVector3f room={};float age=-1;int kind=0;};
+	Ripple ripples[4];
+};
+// GeneralsX @feature Hands 03/12/2026 What lies under a fingertip. Heights are
+// metres above the board plane along its normal: `top` is what the finger
+// meets first (a roof or unit directly below, else the ground). `snap` is the
+// room-space offset to a unit standing just beside the probed point; it moves
+// the click, never the height, so nothing fires before the finger arrives.
+struct XrHandSurface {
+	bool valid=false,unit=false,snapped=false;
+	float ground=0,top=0,snapTop=0; // snapTop: top of the unit that `snap` leads to
+	XrVector3f snap={};
 };
 constexpr float kXrObserverUnitsPerMetre=10.0f;
 constexpr float kXrObserverEyeHeightMetres=1.65f;

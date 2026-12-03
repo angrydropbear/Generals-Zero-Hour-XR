@@ -24,6 +24,10 @@ struct XrControllerState {
 	XrPosef physicalAim[2]={{{0,0,0,1},{0,0,0}},{{0,0,0,1},{0,0,0}}};
 	XrPosef physicalGrip[2]={{{0,0,0,1},{0,0,0}},{{0,0,0,1},{0,0,0}}};
 	bool physicalAimValid[2]={},physicalGripValid[2]={},physicalSelect[2]={};
+	// GeneralsX @feature Hands 03/12/2026 0 = controllers. 1 = bare-hand far
+	// pointer (panels only, never the world), 2 = fingertip on the board.
+	// rayHidden: the aim is valid for routing but must not be drawn.
+	int hand=0;bool rayHidden=false;
 };
 inline XrControllerState xrMapHands(const XrPhysicalHand (&hands)[2],bool leftHanded,bool menu) {
 	const auto &dominant=hands[leftHanded ? 0:1],&support=hands[leftHanded ? 1:0];

@@ -60,8 +60,10 @@ struct XrHandGestureOutput {
 	bool cancelPress=false;     // a held press was lost: abort it without a click
 	// Map navigation, incremental for this frame. The content transform about
 	// the board origin is p' = R(navYaw) * navScale * p + navShift.
+	// navMid is where the pinch (or the midpoint of two) is now, so a host
+	// that has to limit the zoom can recompute the shift for its own scale.
 	bool navActive=false,navEnded=false;
-	XrVector3f navShift={};
+	XrVector3f navShift={},navMid={};
 	float navScale=1,navYaw=0;
 };
 
@@ -96,6 +98,11 @@ struct XrHandGestures {
 		bool startedByIndex=true,dragging=false,hover=false;
 		bool pinch=false,navPinch=false,navMoved=false;
 		bool smoothed=false;
+		// usable: this frame has joints and a surface under them. primed: the
+		// fingertip has been seen clear of the surface since tracking (re)began,
+		// so a finger that is already down when hands take over, or when
+		// tracking returns, has to lift before it can press.
+		bool usable=false,primed=false;
 		float dIndex=1,dMiddle=1;
 		int below=0;
 		double contactStart=0,lostSince=-1;
@@ -154,9 +161,17 @@ private:
 		auto &h=hands[index];
 		const bool usable=f.active && f.tracked && f.surfaceValid && f.valid[kXrJointIndexTip] && f.valid[kXrJointMiddleTip];
 		// ---- Tracking loss: hold briefly, then cancel without a click. ----
+		h.usable=usable;
 		if(!usable) {
-			h.hover=false;h.smoothed=false;h.below=0;h.trailCount=0;
-			if(h.pinch && !f.active) {h.pinch=false;h.navPinch=false;}
+			h.hover=false;h.smoothed=false;h.below=0;h.trailCount=0;h.primed=false;
+			// A pinch must be able to end away from the board too, or the hand
+			// would stay "busy with the map" and never point at a window again.
+			if(h.pinch) {
+				const bool joints=f.active && f.valid[kXrJointThumbTip] && f.valid[kXrJointIndexTip];
+				if(!joints || xrLength(xrSub(f.joint[kXrJointThumbTip],f.joint[kXrJointIndexTip]))>k.pinchExit) {
+					h.pinch=false;h.navPinch=false;
+				}
+			}
 			if(h.contact!=XrHandContact::Idle) {
 				if(h.contact==XrHandContact::Release || h.contact==XrHandContact::Flush) {
 					// The press was already delivered; finish its release.
@@ -201,7 +216,8 @@ private:
 		switch(h.contact) {
 		case XrHandContact::Idle: {
 			h.pointer=tipIndex;
-			if(!over || !poseTouch || h.pinch) {h.below=0;break;}
+			if(rawIndex>=.5f*(k.touchEnter+k.touchExit)) h.primed=true;
+			if(!over || !poseTouch || h.pinch || !h.primed) {h.below=0;break;}
 			// Entry uses the unsmoothed height with a two-frame debounce, so a
 			// quick tap on a real table (the finger stops AT the surface) is not
 			// lost to filter lag; the exit uses the smoothed height and a much
@@ -300,7 +316,9 @@ private:
 
 	void updateNavigation(const XrHandFrame *,const XrHandTuning &k,XrHandGestureOutput &out) {
 		int active[2],count=0;
-		for(int i=0;i<2;++i) if(hands[i].pinch && hands[i].navPinch) active[count++]=i;
+		// A pinch whose hand has left the probed area keeps its claim on the
+		// hand but stops moving the map; coming back rebases, never jumps.
+		for(int i=0;i<2;++i) if(hands[i].pinch && hands[i].navPinch && hands[i].usable) active[count++]=i;
 		if(count!=navCount) {
 			// Rebase on every one/two-hand transition: adding or removing a
 			// pinch never jumps the map.
@@ -320,7 +338,7 @@ private:
 				if(xrLateral(h.pinchPoint,h.pinchStart)<k.pinchDead) return;
 				h.navMoved=true;navPrevMid=h.pinchPoint;return;
 			}
-			out.navActive=true;
+			out.navActive=true;out.navMid=h.pinchPoint;
 			out.navShift={h.pinchPoint.x-navPrevMid.x,h.pinchPoint.y-navPrevMid.y,0};
 			navPrevMid=h.pinchPoint;return;
 		}
@@ -340,7 +358,7 @@ private:
 		// Keep the map point under the pinch midpoint there: mid = R*s*prev + shift.
 		const float co=cosf(yaw),si=sinf(yaw);
 		const XrVector3f turned={(co*navPrevMid.x-si*navPrevMid.y)*scale,(si*navPrevMid.x+co*navPrevMid.y)*scale,0};
-		out.navActive=true;out.navScale=scale;out.navYaw=yaw;
+		out.navActive=true;out.navScale=scale;out.navYaw=yaw;out.navMid=mid;
 		out.navShift={mid.x-turned.x,mid.y-turned.y,0};
 		navPrevMid=mid;navPrevVector=vector;
 	}

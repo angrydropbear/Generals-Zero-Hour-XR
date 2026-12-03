@@ -172,6 +172,28 @@ int main() {
 		for(int i=0;i<20;++i) r.step(makeHand(Shape::Point,tipAt(kHalfWidth+.05f,0,.001f)));
 		check(r.selectRises==0 && r.last.owner<0,"touch outside the footprint is ignored");
 	}
+	// --- 10b. A finger already down when tracking begins must lift first -------
+	{
+		Run r;
+		for(int i=0;i<30;++i) r.step(makeHand(Shape::Point,tipAt(0,0,.001f)));
+		check(r.selectRises==0 && r.taps==0,"a finger found already on the board does not press");
+		for(int i=0;i<6;++i) r.step(makeHand(Shape::Point,tipAt(0,0,.03f)));
+		for(int i=0;i<12;++i) r.step(makeHand(Shape::Point,tipAt(0,0,.001f)));
+		check(r.selectRises==1,"after lifting, the next touch presses");
+	}
+	// --- 10c. A map pinch can end away from the board --------------------------
+	{
+		Run r;
+		auto pinched=makeHand(Shape::Pinch,tipAt(0,0,.05f));
+		for(int i=0;i<10;++i) r.step(pinched);
+		check(r.last.navPinch[1] || r.last.navPinch[0],"pinch low over the board claims the hand");
+		auto away=pinched;away.surfaceValid=false; // carried past the probed area, still pinching
+		for(int i=0;i<10;++i) r.step(away);
+		check((r.last.navPinch[1] || r.last.navPinch[0]) && !r.last.navActive,"still claimed, but the map holds still");
+		auto open=makeHand(Shape::Point,tipAt(0,0,.05f));open.surfaceValid=false;
+		for(int i=0;i<4;++i) r.step(open);
+		check(!r.last.navPinch[0] && !r.last.navPinch[1] && !r.last.pinch[0] && !r.last.pinch[1],"opening the hand there releases it");
+	}
 	// --- 11. Hills: the probed surface, not the board plane, defines contact ---
 	{
 		Run r;

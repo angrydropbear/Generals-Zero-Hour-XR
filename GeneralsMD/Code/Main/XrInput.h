@@ -12,7 +12,9 @@ static void updateControls(XrHello &x, const XrControllerState &c, XrTime time)
 	x.rayVisible=x.panelLatched && c.aimValid && !x.arranging;
 	x.rayHit=false;x.rayStart=c.aim.position;
 	x.rayEnd=xrAdd(c.aim.position,xrRotate(c.aim.orientation,{0,0,-2.5f}));
-	if(x.panelLatched && c.aimValid) for(int slot=x.splitVisible ? 1:0;slot<=(x.splitVisible ? 3:0);++slot) {
+	// GeneralsX @feature Hands 03/12/2026 A fingertip on the board (c.hand==2)
+	// belongs to the world alone: it never presses a window it passes behind.
+	if(x.panelLatched && c.aimValid && c.hand!=2) for(int slot=x.splitVisible ? 1:0;slot<=(x.splitVisible ? 3:0);++slot) {
 		if(surfaceRect(slot).h<=0)continue;
 		if(spatial && slot==1) continue;
 		const auto s=displayedSurface(x,slot);
@@ -27,7 +29,9 @@ static void updateControls(XrHello &x, const XrControllerState &c, XrTime time)
 		const float distance=xrLength(xrSub(point,c.aim.position));
 		if(distance<nearest) { nearest=distance; desired=slot==3 ? 2:slot; hitPiece=slot; u=tu; v=tv; x.rayEnd=point; }
 	}
-	if(spatial && !dialog && x.stereoVisible && c.aimValid && desired!=2 && !x.arranging &&
+	// GeneralsX @feature Hands 03/12/2026 A far hand ray (c.hand==1) is for
+	// windows only: bare hands reach the world by touching it.
+	if(spatial && !dialog && x.stereoVisible && c.aimValid && c.hand!=1 && desired!=2 && !x.arranging &&
 		XrGameBoot_PickWorld(x.surfaces[1],c.aim,worldHit)) {desired=1;hitPiece=1;nearest=worldHit.distance;x.rayEnd=worldHit.room;}
 	// The on-demand UI button/menu captures input before this game router.
 	const int oldRoute=x.pointerRoute.source;

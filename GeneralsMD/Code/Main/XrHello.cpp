@@ -205,6 +205,7 @@ static bool loadGlProcs()
 #include "XrMath.h"
 #include "XrControls.h"
 #include "XrHandTracking.h"
+#include "XrHandControls.h"
 #include "XrLayout.h"
 #include "XrWorkspacePlacement.h"
 #include "XrTracking.h"
@@ -294,6 +295,7 @@ static GLuint compileShader(GLenum type, const char *src)
 // intercepted gl* symbols. It renders the runtime-provided Meta model and
 // forwards runtime text events into the original Generals entry gadgets.
 #include "XrMetaKeyboard.h"
+#include "XrHandRender.h"
 
 // ---------------------------------------------------------------------------
 // Phase 1.0 game panel: a tilted quad sampling the game frame texture.
@@ -466,6 +468,12 @@ struct XrHello {
 	XrControls controls;
 	// GeneralsX @feature Hands 03/12/2026 Optional bare-hand tracking.
 	XrHands hands;
+	// Capsule history for the lagged passthrough cutout, and its renderer.
+	XrHandTrail handTrail;XrHandRenderer handRender;
+	// Source switching, gesture recognizer and board feedback.
+	XrHandInputState handInput;
+	// Quest passthrough video trails display time by roughly this much.
+	XrDuration handVideoLag=40000000;
 	bool pointerVisible = false, pointerPressed = false;
 	float pointerU = 0.5f, pointerV = 0.5f;
 	bool keyHeld[5] = {};
@@ -1045,6 +1053,7 @@ static void xrSceneMenuText(const XrHello &,std::string &,char *,size_t);
 #include "XrInteraction.h"
 #include "XrSceneUI.h"
 #include "XrVoiceChat.h"
+#include "XrHandInput.h"
 
 // GeneralsX @bugfix Codex 15/09/2026 Movies and gameplay consume origin changes
 // before rendering with current eye poses, exactly once through the same path.
@@ -1057,6 +1066,8 @@ static void applyWorkspaceReference(XrHello &x,const XrView *views,XrTime time) 
 	x.grab.cancel();x.controlsArmed=false;x.inputArmed=false;x.buildRotation={};
 	x.menu.click.cancel();x.commands.input.click.cancel();XrGameBoot_CancelTarget();
 	updateControls(x,XrControllerState{},time);
+	// The board just moved under the hands: nothing in progress survives that.
+	x.handInput.gestures.reset();
 	if(x.scene.placing){x.scene.cancel();x.menu.open=true;x.menu.page=5;}
 	if(rebase==2) {
 		x.roomPoseLost=true;x.scene.step=XrScene::Step::Choice;
@@ -1274,6 +1285,15 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		// Keyboard geometry uses a separate shader/VAO. Draw it before the
 		// pointer overlay, then restore the quad state for the visible ray.
 		if(x.keyboard.visible){x.keyboard.render(proj,view);xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);}
+		// GeneralsX @feature Hands 03/12/2026 Hands go over the board and every
+		// panel: a cutout that lets passthrough show the real hand, or ghost
+		// hands when there is no passthrough (or by preference).
+		if(x.layout.handInput && x.layout.handVisual!=2 && !observing) {
+			const bool ghost=x.layout.handVisual==1 || !x.passthroughActive;
+			const XrDuration lag=ghost ? 0:x.handVideoLag;
+			x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost);
+			xr_glUseProgram(x.quadProgram);xr_glBindVertexArray(x.quadVAO);
+		}
 		// P7.4 Always show the tracked right aim, including misses. UI is an
 		// overlay, so the pointer is drawn last and stops at its selected surface.
 		if(x.rayVisible && !observing && xrRayRibbon(model,x.rayStart,x.rayEnd,pose.position,aspect)) {
@@ -1381,7 +1401,13 @@ struct XrLoadingPresenter {
 		},[&] {
 			const bool focused=x.state==XR_SESSION_STATE_FOCUSED && state.shouldRender;
 			const auto controls=pollControls(x.controls,x.session,x.localSpace,state.predictedDisplayTime,focused,x.layout.leftHanded);
-			XrGameBoot_Key(XrGameKey::Back,frame.skip(focused && controls.aimValid,controls.back || controls.select));
+			// GeneralsX @feature Hands 03/12/2026 Keep the hands current on
+			// loading screens; a pinch skips a movie like a trigger does.
+			x.hands.locate(x.localSpace,state.predictedDisplayTime,focused);
+			x.handTrail.push(state.predictedDisplayTime,xrHandCapsules(x.hands.joints[0]),xrHandCapsules(x.hands.joints[1]));
+			const bool handPinch=x.layout.handInput && (x.hands.pinching[0] || x.hands.pinching[1]);
+			XrGameBoot_Key(XrGameKey::Back,frame.skip(focused && (controls.aimValid || (x.layout.handInput && x.hands.anyActive())),
+				controls.back || controls.select || handPinch));
 			if(!state.shouldRender || (x.state!=XR_SESSION_STATE_VISIBLE && x.state!=XR_SESSION_STATE_FOCUSED))return true;
 			if(x.passthroughActive)layers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader *>(&passthrough);
 			XrView views[2]={{XR_TYPE_VIEW,nullptr},{XR_TYPE_VIEW,nullptr}};
@@ -1479,11 +1505,16 @@ static void runLoop(XrHello &x)
 		}
 		x.lastFrameShouldRender = frameState.shouldRender;
 		x.lastViewCount = 0;
-		const XrControllerState controls = pollControls(x.controls,x.session,x.localSpace,
+		XrControllerState controls = pollControls(x.controls,x.session,x.localSpace,
 			frameState.predictedDisplayTime,x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender,x.layout.leftHanded);
 		x.lastFrameTime=frameState.predictedDisplayTime;
 		x.hands.locate(x.localSpace,frameState.predictedDisplayTime,
 			x.state==XR_SESSION_STATE_FOCUSED && frameState.shouldRender);
+		x.handTrail.push(frameState.predictedDisplayTime,xrHandCapsules(x.hands.joints[0]),xrHandCapsules(x.hands.joints[1]));
+		// GeneralsX @feature Hands 03/12/2026 From here on `controls` is whoever
+		// owns input this frame: the controllers, or bare hands in their place.
+		// Board gestures follow below, once the head pose is known to be good.
+		controls=updateHandSource(x,controls,frameState.predictedDisplayTime);
 		if(x.gameBooted) {
 			if(x.keyboard.token && XrGameBoot_FocusedTextField()!=x.keyboard.token)x.keyboard.hide();
 			if(x.keyboard.visible && controls.back)x.keyboard.hide();
@@ -1555,6 +1586,10 @@ static void runLoop(XrHello &x)
 						x.expandedUI=expanded;x.controlsArmed=false;x.inputArmed=false;x.grab.cancel();
 						x.commands.input.click.cancel();
 					}
+					// GeneralsX @feature Hands 03/12/2026 Tracked views, rebased
+					// workspace and current presentation are settled: evaluate the
+					// board gestures against exactly this frame's board.
+					controls=updateHandBoard(x,controls,frameState.predictedDisplayTime);
 					if(x.keyboard.visible) {
 						// While the runtime keyboard owns both controller rays, do not
 						// also send the same trigger to the game or movable XR panels.
@@ -1575,6 +1610,9 @@ static void runLoop(XrHello &x)
 							updateXrMenu(x,controls,views,frameState.predictedDisplayTime);
 						} else updateInteraction(x,controls,views,frameState.predictedDisplayTime);
 					}
+					// GeneralsX @feature Hands 03/12/2026 A fingertip on the board,
+					// or a hand with nothing to point at, shows no laser.
+					if(controls.rayHidden) x.rayVisible=false;
 					// GeneralsX @feature Codex 13/09/2026 Locate before rendering:
 					// captured geometry and compositor submission use the SAME eye poses.
 					XrWorldFrame world;world.enabled=x.stereoWorld;world.board=x.surfaces[1];
@@ -1593,12 +1631,22 @@ static void runLoop(XrHello &x)
 					}
 					for(int eye=0;eye<2;++eye) {world.eyes[eye]=views[eye].pose;world.fov[eye]=views[eye].fov;}
 					// GeneralsX @feature Hands 03/12/2026 Shadows only over the live tabletop.
-					world.handShadow=x.stereoWorld && !world.observer && x.hands.anyActive() ? 1.0f:0.0f;
+					world.handShadow=x.layout.handInput && x.stereoWorld && !world.observer && x.hands.anyActive() ? 1.0f:0.0f;
 					for(int hand=0;hand<2 && world.handShadow>0;++hand) {
 						const auto &joints=x.hands.joints[hand];
 						world.hands[hand]=xrHandCapsules(joints);
-						world.handTipValid[hand]=joints.active && joints.valid[kXrJointIndexTip];
-						world.handTip[hand]=joints.position[kXrJointIndexTip];
+						// Landing dot: where a touch would land (snapped onto a
+						// unit beside the finger), orange once it is down.
+						world.handTipValid[hand]=x.handInput.pointerValid[hand];
+						world.handTip[hand]=x.handInput.pointerRoom[hand];
+						world.handTouch[hand]=x.handInput.touching[hand];
+					}
+					for(int i=0;i<4 && world.handShadow>0;++i) {
+						auto &ripple=x.handInput.ripples[i];
+						if(!ripple.live) continue;
+						const float age=float(frameState.predictedDisplayTime-ripple.start)*1e-9f;
+						if(age<0 || age>=.45f) {ripple.live=false;continue;}
+						world.ripples[i].room=ripple.room;world.ripples[i].age=age;world.ripples[i].kind=ripple.kind;
 					}
 					XrGameBoot_SetWorldFrame(world);XrGameBoot_SetSplitEnabled(!x.uprightGame);
 					// A one-frame quick end can exit during executeSingleFrame;
@@ -1807,6 +1855,7 @@ static void shutdownXr(XrHello &x)
 	// still-current EGL/OpenXR session and must be released before either dies.
 	x.keyboard.shutdown();
 	x.hands.shutdown(); // Trackers belong to the session destroyed below.
+	x.handRender.shutdown();
 	if (x.sessionRunning) {
 		xrEndSession(x.session);
 		x.sessionRunning = false;
@@ -1927,6 +1976,7 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		if(x.gameBooted)XrGameBoot_ConfigureMultiview([](const char *name)->void * {return reinterpret_cast<void *>(eglGetProcAddress(name));});
 		bool restored=x.layout.load(XrGameBoot_LayoutPath());
 		if(!restored) restored=x.layout.load(XrGameBoot_LegacyLayoutPath());
+		x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
 		x.layout.initializeLanguage(restored,initialLanguage);
 		// Versioned requested adjustments run once, retaining other custom choices.
 		const bool upgraded=x.layout.upgradeDefaults();

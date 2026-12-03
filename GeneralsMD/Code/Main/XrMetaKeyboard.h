@@ -217,6 +217,14 @@ struct XrMetaKeyboard {
 				if(pressed)input.inputState=XR_VIRTUAL_KEYBOARD_INPUT_STATE_PRESSED_BIT_META;
 				return XR_SUCCEEDED(sendInput(keyboard,&input,&root));
 			};
+			// GeneralsX @feature Hands 03/12/2026 Bare hands type with the pinch
+			// ray or by poking keys with the index fingertip.
+			if(controls.hand) {
+				submit(hand==0 ? XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_HAND_RAY_LEFT_META:XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_HAND_RAY_RIGHT_META,controls.physicalAim[hand]);
+				if(controls.physicalGripValid[hand])
+					submit(hand==0 ? XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_HAND_DIRECT_INDEX_TIP_LEFT_META:XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_HAND_DIRECT_INDEX_TIP_RIGHT_META,controls.physicalGrip[hand]);
+				continue;
+			}
 			// Match Meta's reference sample: submit ray and direct controller
 			// input every frame and let the runtime choose the useful modality.
 			submit(hand==0 ? XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_CONTROLLER_RAY_LEFT_META:XR_VIRTUAL_KEYBOARD_INPUT_SOURCE_CONTROLLER_RAY_RIGHT_META,controls.physicalAim[hand]);

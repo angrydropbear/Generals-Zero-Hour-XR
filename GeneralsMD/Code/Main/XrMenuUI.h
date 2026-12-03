@@ -93,8 +93,15 @@ static void applyMenuAction(XrHello &x,int action,const XrView *views) {
 		return;
 	}
 	if(x.menu.page==3) {
-		if(action<0 || action>18) return;
+		if(action<0 || (action>18 && action!=19 && action!=25)) return;
 		if(action<=3)return; // P15 reserved status/help slots; no flat mode.
+		// GeneralsX @feature Hands 03/12/2026 Stored beside the layout, and
+		// saved even while room poses are untrusted.
+		if(action==19 || action==25) {
+			if(action==25)x.layout.handInput=x.layout.handInput ? 0:1;
+			else x.layout.handVisual=(x.layout.handVisual+1)%3;
+			x.layout.saveHandSettings(XrGameBoot_HandSettingsPath());return;
+		}
 		if(action==16) {
 			armGroundView(x);
 			return;
