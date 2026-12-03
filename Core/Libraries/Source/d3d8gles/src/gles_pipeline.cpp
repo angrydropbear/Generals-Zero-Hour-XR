@@ -306,13 +306,6 @@ WebGLPipeline *WebGLPipeline::get()
 	return s_instance;
 }
 
-// GeneralsX @feature Vulkan 03/12/2026 Backend choice for the whole process.
-// GLES is the only backend so far; the Vulkan one is selected here.
-GXPipeline *GXPipeline::get()
-{
-	return WebGLPipeline::get();
-}
-
 // GL object deletion must happen on the GL thread with a context current,
 // which holds because resource release always comes from the game/render
 // thread in this port.

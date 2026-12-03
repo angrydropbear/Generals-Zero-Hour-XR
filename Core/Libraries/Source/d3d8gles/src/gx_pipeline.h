@@ -32,14 +32,62 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 typedef struct SDL_Window SDL_Window;
 
 class WebGLDevice;
 class WebGLTexture;
-struct GLTextureState;
-struct GLBufferState;
+
+// Backend side of a texture. On GLES: one GL object, recreated when the shadow
+// bits change (name and fbo are GL names). `backend` belongs to a backend that
+// keeps its own object instead.
+struct GLTextureState {
+	unsigned int name = 0;
+	bool dirty = true;          // shadow bits changed since last upload
+	uint32_t samplerKey = ~0u;  // last-applied filter/wrap state
+	void *backend = nullptr;
+	unsigned int fbo = 0;           // lazily created when used as a render target
+};
+
+// Backend side of a VB/IB, including the dirty-range bookkeeping every
+// backend needs.
+struct GLBufferState {
+	unsigned int name = 0;
+	void *backend = nullptr;
+	bool dirty = true;
+	// GeneralsX @perf Android port 09/05/2026 Byte range actually written since
+	// the last upload, accumulated across Lock/Unlock pairs (see
+	// WebGLVertexBuffer::Lock/Unlock in d3d8gles.cpp). ensureVBUploaded/
+	// ensureIBUploaded push only this range instead of respecifying the whole
+	// buffer. begin >= end means "nothing recorded" -> fall back to a full
+	// upload. `allocated` tracks whether GL storage exists yet, since
+	// glBufferSubData needs a sized buffer to write into.
+	size_t dirtyBegin = (size_t)-1;
+	size_t dirtyEnd = 0;
+	bool allocated = false;
+	// GeneralsX @perf Android port 09/05/2026 Set when the engine locked with
+	// D3DLOCK_DISCARD (dx8vertexbuffer.cpp uses it at ring offset 0, and
+	// NOOVERWRITE for the appends after it). Translated as buffer orphaning:
+	// glBufferData(..., nullptr) hands back a fresh block, so neither that
+	// upload nor the NOOVERWRITE appends that follow in the same ring cycle
+	// have to wait on the GPU still reading the old contents.
+	bool pendingDiscard = false;
+
+	void markRange(size_t begin, size_t end)
+	{
+		dirty = true;
+		if (end <= begin) return;
+		if (begin < dirtyBegin) dirtyBegin = begin;
+		if (end > dirtyEnd) dirtyEnd = end;
+	}
+	void clearRange()
+	{
+		dirtyBegin = (size_t)-1;
+		dirtyEnd = 0;
+	}
+};
 
 // An image the XR host samples, in the backend's own terms: a GL texture
 // name on GLES. 0 means "not available this frame".

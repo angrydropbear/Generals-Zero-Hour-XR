@@ -45,9 +45,15 @@
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL.h>
+#include <sys/system_properties.h>
 #endif
 
+#include "gx_pipeline.h"
+// GeneralsX @feature Vulkan 03/12/2026 GX_NO_GLES builds the layer without the
+// GLES backend (the desktop test rig, which has no GLES headers).
+#if !defined(GX_NO_GLES)
 #include "gles_pipeline.h"
+#endif
 
 // GeneralsX @feature XR port Phase 1.0 - this TU never included its own
 // public header (definitions don't need declarations); the XR backend
@@ -145,6 +151,32 @@ extern "C" bool d3d8gles_ShouldUseANGLE()
 	return v != nullptr && strcmp(v, "0") != 0;
 }
 #endif // __ANDROID__
+
+// GeneralsX @feature Vulkan 03/12/2026 See d3d8gles.h. Read once: the backend
+// cannot change while the process lives.
+extern "C" bool d3d8gles_UseNativeVulkan()
+{
+#if defined(GX_VULKAN)
+	static int s_choice = -1;
+	if (s_choice < 0) {
+		char value[96] = {0};
+#if defined(__ANDROID__)
+		__system_property_get("debug.gxvk.backend", value); // PROP_VALUE_MAX is 92
+#else
+		const char *env = getenv("GXVK_BACKEND");
+		if (env) snprintf(value, sizeof(value), "%s", env);
+#endif
+		// Until the Vulkan backend can draw a whole match it has to be asked
+		// for; the Vulkan app's default flips to it when it reaches parity.
+		s_choice = strcmp(value, "vulkan") == 0 ? 1 : 0;
+		fprintf(stderr, "[d3d8gles] native backend: %s (debug.gxvk.backend='%s')\n",
+			s_choice ? "Vulkan" : "GLES", value);
+	}
+	return s_choice == 1;
+#else
+	return false;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2242,4 +2274,27 @@ extern "C" IDirect3D8 *WINAPI Direct3DCreate8_GLES(UINT sdkVersion)
 
 // The pipeline lives in the same translation unit so it can touch the device
 // and resource internals directly (see gles_pipeline.h for the interface).
+#if !defined(GX_NO_GLES)
 #include "gles_pipeline.cpp"
+#endif
+#if defined(GX_VULKAN)
+#include "vk_pipeline.cpp"
+#endif
+
+// GeneralsX @feature Vulkan 03/12/2026 Backend choice for the whole process,
+// made once on first use. GLES unless the build has the Vulkan backend and it
+// was asked for (d3d8gles_UseNativeVulkan, d3d8gles.h).
+GXPipeline *GXPipeline::get()
+{
+#if defined(GX_VULKAN)
+#if defined(GX_NO_GLES)
+	return GXVkPipeline::get();
+#else
+	static const bool s_vulkan = d3d8gles_UseNativeVulkan();
+	if (s_vulkan) return GXVkPipeline::get();
+#endif
+#endif
+#if !defined(GX_NO_GLES)
+	return WebGLPipeline::get();
+#endif
+}

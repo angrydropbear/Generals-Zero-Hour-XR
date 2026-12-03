@@ -54,6 +54,15 @@ extern "C" void d3d8gles_resize(int w, int h);
 // re-reading render_backend.cfg/the env vars themselves.
 extern "C" bool d3d8gles_ShouldUseVulkanBackend();
 
+// GeneralsX @feature Vulkan 03/12/2026 A different question from the one
+// above, which means "hand Direct3D to DXVK". This one picks the backend
+// BEHIND this layer: true = the native Vulkan backend (vk_pipeline.cpp),
+// false = GLES (gles_pipeline.cpp). Unlike DXVK it works in an XR session.
+// Chosen at launch: `adb shell setprop debug.gxvk.backend vulkan|gles` on
+// Android, the GXVK_BACKEND environment variable elsewhere. Always false in a
+// build without the Vulkan backend (GX_VULKAN).
+extern "C" bool d3d8gles_UseNativeVulkan();
+
 // GeneralsX @perf Android port 09/05/2026 Draw-call breakdown by subsystem.
 // Engine code tags the passes it can identify cheaply so the per-frame perf log
 // can report where the ~1200-2500 draws/frame actually come from; anything

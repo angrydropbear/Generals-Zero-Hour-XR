@@ -53,49 +53,8 @@ class WebGLVertexBuffer;
 class WebGLIndexBuffer;
 struct FVFLayout; // defined in gles_pipeline.cpp, only used by-reference here
 
-// GL side of a texture: one GL object, recreated when the shadow bits change.
-struct GLTextureState {
-	GLuint name = 0;
-	bool dirty = true;          // shadow bits changed since last upload
-	uint32_t samplerKey = ~0u;  // last-applied filter/wrap state
-	GLuint fbo = 0;             // lazily created when used as a render target
-};
-
-// GL side of a VB/IB.
-struct GLBufferState {
-	GLuint name = 0;
-	bool dirty = true;
-	// GeneralsX @perf Android port 09/05/2026 Byte range actually written since
-	// the last upload, accumulated across Lock/Unlock pairs (see
-	// WebGLVertexBuffer::Lock/Unlock in d3d8gles.cpp). ensureVBUploaded/
-	// ensureIBUploaded push only this range instead of respecifying the whole
-	// buffer. begin >= end means "nothing recorded" -> fall back to a full
-	// upload. `allocated` tracks whether GL storage exists yet, since
-	// glBufferSubData needs a sized buffer to write into.
-	size_t dirtyBegin = (size_t)-1;
-	size_t dirtyEnd = 0;
-	bool allocated = false;
-	// GeneralsX @perf Android port 09/05/2026 Set when the engine locked with
-	// D3DLOCK_DISCARD (dx8vertexbuffer.cpp uses it at ring offset 0, and
-	// NOOVERWRITE for the appends after it). Translated as buffer orphaning:
-	// glBufferData(..., nullptr) hands back a fresh block, so neither that
-	// upload nor the NOOVERWRITE appends that follow in the same ring cycle
-	// have to wait on the GPU still reading the old contents.
-	bool pendingDiscard = false;
-
-	void markRange(size_t begin, size_t end)
-	{
-		dirty = true;
-		if (end <= begin) return;
-		if (begin < dirtyBegin) dirtyBegin = begin;
-		if (end > dirtyEnd) dirtyEnd = end;
-	}
-	void clearRange()
-	{
-		dirtyBegin = (size_t)-1;
-		dirtyEnd = 0;
-	}
-};
+// GLTextureState and GLBufferState (the backend side of a texture and of a
+// VB/IB) are declared in gx_pipeline.h, which every backend shares.
 
 // GeneralsX @feature Vulkan 03/12/2026 The GLES implementation of GXPipeline
 // (gx_pipeline.h). The methods below that share a signature with the

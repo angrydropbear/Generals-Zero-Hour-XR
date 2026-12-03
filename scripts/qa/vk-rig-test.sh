@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# GeneralsX @feature Vulkan 03/12/2026 Build and run the desktop test rig for
+# the native Vulkan backend (see vk-rig-test.cpp). Windows + Git Bash + a
+# mingw-w64 g++ on PATH (or in CXX), and the Vulkan SDK for its headers and
+# validation layer.
+#
+#   scripts/qa/vk-rig-test.sh [output-dir]
+#
+# VULKAN_SDK   SDK root (default E:/VulkanSDK/1.4.363.0)
+# CXX          compiler (default g++)
+# Captured frames (PNG) and the binary go to the output directory
+# (default: build/vk-rig under the repository, which git ignores).
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+out="${1:-$root/build/vk-rig}"
+sdk="${VULKAN_SDK:-E:/VulkanSDK/1.4.363.0}"
+cxx="${CXX:-g++}"
+layer="$root/Core/Libraries/Source/d3d8gles"
+
+mkdir -p "$out"
+[ -f "$sdk/Include/vulkan/vulkan.h" ] || { echo "Vulkan SDK headers not found under $sdk" >&2; exit 2; }
+
+# The layer is one translation unit (it includes the backend at its end).
+# GX_NO_GLES: no GLES backend on the desktop. Linking straight against the
+# loader DLL avoids needing an import library built for this compiler.
+"$cxx" -std=c++20 -O1 -g -Wall -Wno-unknown-pragmas \
+	-DGX_NO_GLES -DGX_VULKAN \
+	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" \
+	"$layer/src/d3d8gles.cpp" "$root/scripts/qa/vk-rig-test.cpp" \
+	"${SYSTEMROOT:-C:/Windows}/System32/vulkan-1.dll" \
+	-static-libgcc -static-libstdc++ \
+	-o "$out/vk-rig-test.exe"
+
+# Validation on and fatal. Only the SDK's layers: the overlay layers that
+# game launchers and capture tools install machine-wide stay out of the run.
+export GXVK_VALIDATION=1
+export VK_ADD_LAYER_PATH="$sdk/Bin"
+export VK_LOADER_LAYERS_DISABLE='~implicit~'
+"$out/vk-rig-test.exe" "$out"
