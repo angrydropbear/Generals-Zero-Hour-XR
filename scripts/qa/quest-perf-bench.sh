@@ -20,7 +20,9 @@
 # results.csv (one row per run) and results.md (one row per scene).
 #
 # Headset etiquette (the headset is shared): a run starts only when the headset
-# is asleep, on USB power and above 30 % battery; no app other than the test
+# is asleep, on USB power and above 30 % battery; when the room is too dark
+# for the headset to track (its own tracking-lost screen then covers every app)
+# the series waits and tries again later; no app other than the test
 # app is ever stopped or sent input; a run is thrown away when another app
 # takes the screen; the headset is always put back the way it was found.
 set -u
@@ -34,6 +36,8 @@ RUNS=2; ONLY=""; LABEL=""; REPORT_ONLY=0; EXTRA=()
 COOLDOWN="${GX_PERF_COOLDOWN:-60}"      # seconds between runs
 TIMEOUT="${GX_PERF_TIMEOUT:-1500}"      # seconds for one run
 IDLE_WAIT="${GX_PERF_IDLE_WAIT:-1800}"  # how long to wait for a free headset
+DARK_WAIT="${GX_PERF_DARK_WAIT:-43200}" # how long to wait for a room light enough to track in
+DARK_RETRY="${GX_PERF_DARK_RETRY:-900}" # seconds between tries while it is too dark
 export MSYS_NO_PATHCONV=1
 
 [ $# -ge 1 ] || { sed -n '2,24p' "$0"; exit 2; }
@@ -58,7 +62,11 @@ say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/series.log"; }
 
 wakefulness() { sh_ 'dumpsys power' | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -1; }
 battery() { sh_ 'dumpsys battery' | sed -n "s/^ *$1: *//p" | head -1; }
-foreground() { sh_ 'dumpsys activity activities' | sed -n 's/.*ResumedActivity: ActivityRecord{[^ ]* [^ ]* \([^/ ]*\)\/.*/\1/p' | head -1; }
+# Packages with a resumed activity (the headset has several task stacks).
+resumed() { sh_ 'dumpsys activity activities' | sed -n 's/.*ResumedActivity[:=] *ActivityRecord{[^ ]* [^ ]* \([^/ ]*\)\/.*/\1/p' | sort -u; }
+foreground() { resumed | tr '\n' ' '; }
+# Another app in front: anything resumed that is neither ours nor the system's.
+foreign() { resumed | grep -v -e "^$PKG\$" -e '^com\.oculus\.' -e '^com\.meta\.' -e '^com\.android\.' -e '^com\.facebook\.' -e '^android$' | head -1; }
 temperature() { local t; t="$(battery temperature)"; [ -n "$t" ] && echo "$((t/10)).$((t%10))" || echo "?"; }
 
 # Every property this script may have set, back to empty.
@@ -99,7 +107,8 @@ wait_free() {
 	done
 }
 
-# run_one <scene> <run number> <settings...>   -> 0 valid, 1 thrown away
+# run_one <scene> <run number> <settings...>
+#   -> 0 valid, 1 thrown away, 2 headset not available, 3 room too dark to track
 run_one() {
 	local name="$1" run="$2"; shift 2
 	local log="$OUT/$name-r$run.log" meta="$OUT/$name-r$run.meta" verdict="" reason="" started=$SECONDS
@@ -117,11 +126,11 @@ run_one() {
 	adb shell 'am broadcast -a com.oculus.vrpowermanager.prox_close' >/dev/null
 	sleep 3
 	adb logcat -c
-	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I VrApi:I >"$log" 2>&1 &
+	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I gx-xr-hello:I VrApi:I IStateMachineRecordKeeper:I >"$log" 2>&1 &
 	LOGCAT_PID=$!
 	adb shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1
 	say "$name run $run started:$settings (battery $before C)"
-	local seen_app=0 front lines=0 last_lines=0 quiet=0
+	local front lines=0 last_lines=0 quiet=0 dark=0
 	while :; do
 		sleep 5
 		if grep -q "B1 done" "$log"; then
@@ -131,11 +140,19 @@ run_one() {
 		fi
 		if grep -q "B1 failed" "$log"; then verdict=bad; reason="$(sed -n 's/.*B1 failed.*reason=//p' "$log" | head -1)"; break; fi
 		if grep -q "P20.2 head tracking lost" "$log"; then verdict=bad; reason="head tracking lost"; break; fi
-		front="$(foreground)"
-		if [ "$front" = "$PKG" ]; then seen_app=1
-		elif [ "$seen_app" = 1 ] && [ -n "$front" ]; then verdict=bad; reason="$front took the screen"; break
-		elif [ $((SECONDS-started)) -gt 60 ] && [ -n "$front" ] && [ "$front" != com.oculus.vrshell ]; then
-			verdict=bad; reason="$front took the screen"; break
+		front="$(foreign)"
+		[ -n "$front" ] && { verdict=bad; reason="$front took the screen"; break; }
+		# The headset's own tracking-lost screen covers the app when the room is
+		# too dark; the app is paused before it draws anything.
+		if ! grep -q "I/gx-xr *(" "$log" && grep -q "TrackingLost: .*-> TooDark" "$log" && [ $((SECONDS-started)) -ge 40 ]; then
+			verdict=bad; dark=1; reason="the room is too dark for the headset to track"; break
+		fi
+		if ! grep -q "I/gx-xr *(" "$log" && [ $((SECONDS-started)) -ge 120 ]; then
+			verdict=bad; reason="the app never started drawing (covered by a system screen?)"; break
+		fi
+		# Once measuring, the app must keep the screen to itself (session state 5).
+		if awk '/ B1 phase=measure /{m=1} m && /session state: /{ if($NF!=5) bad=1 } END{exit !bad}' "$log"; then
+			verdict=bad; reason="the app lost the screen during the window"; break
 		fi
 		lines="$(wc -l <"$log")"
 		if [ "$lines" = "$last_lines" ]; then quiet=$((quiet+5)); else quiet=0; last_lines="$lines"; fi
@@ -163,6 +180,7 @@ run_one() {
 	if [ "$verdict" = ok ]; then say "$name run $run: $(sed -n 's/.*B1 done //p' "$log" | head -1)"; return 0; fi
 	say "$name run $run THROWN AWAY: $reason"
 	mv -f "$log" "$log.discarded" 2>/dev/null; mv -f "$meta" "$meta.discarded" 2>/dev/null
+	[ "$dark" = 1 ] && return 3
 	return 1
 }
 
@@ -242,14 +260,20 @@ adb shell "pm path $PKG" >/dev/null 2>&1 || { say "$PKG is not installed"; exit 
 failures=0
 for run in $(seq 1 "$RUNS"); do
 	for i in "${!NAMES[@]}"; do
-		done_ok=0
-		for attempt in 1 2 3; do
+		done_ok=0; attempt=0; dark_waited=0
+		while [ "$attempt" -lt 3 ]; do
 			[ -f "$OUT/${NAMES[$i]}-r$run.log" ] && { done_ok=1; break; }   # resumed series
 			# shellcheck disable=SC2086
 			run_one "${NAMES[$i]}" "$run" ${LINES[$i]}; rc=$?
 			[ "$rc" = 0 ] && { done_ok=1; sleep "$COOLDOWN"; break; }
 			[ "$rc" = 2 ] && break
-			sleep "$COOLDOWN"
+			if [ "$rc" = 3 ]; then
+				# Too dark is nobody's fault: wait for light, do not count the try.
+				[ "$dark_waited" -ge "$DARK_WAIT" ] && { say "gave up waiting for light"; break; }
+				say "too dark to track; next try in $((DARK_RETRY/60)) min"
+				sleep "$DARK_RETRY"; dark_waited=$((dark_waited+DARK_RETRY)); continue
+			fi
+			attempt=$((attempt+1)); sleep "$COOLDOWN"
 		done
 		[ "$done_ok" = 1 ] || failures=$((failures+1))
 	done
