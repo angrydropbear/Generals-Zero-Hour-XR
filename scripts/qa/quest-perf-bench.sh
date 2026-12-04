@@ -135,12 +135,17 @@ run_one() {
 	# GeneralsX @feature Vulkan 04/12/2026 The headset's tracking-lost dialog on
 	# waking: it gets up to 45 s to go away by itself, and nothing is launched
 	# under it (it is never sent input either).
-	local top="" looks=0
+	# The dialog comes up about five seconds after the wake (17:02 on
+	# 04/12/2026: a look after three seconds saw nothing and the launch went
+	# out a tenth of a second behind the dialog), so the first look waits for
+	# it, and "clear" has to be seen twice.
+	sleep 5
+	local top="" looks=0 clear=0
 	while :; do
 		top="$(sh_ 'dumpsys activity activities' | grep -m1 topResumedActivity)"
-		case "$top" in *guardian*) ;; *) break;; esac
-		looks=$((looks+1)); [ "$looks" -ge 10 ] && break
-		sleep 5
+		case "$top" in *guardian*) clear=0;; *) clear=$((clear+1)); [ "$clear" -ge 2 ] && break;; esac
+		looks=$((looks+1)); [ "$looks" -ge 12 ] && break
+		sleep 4
 	done
 	case "$top" in *guardian*)
 		adb shell 'am broadcast -a com.oculus.vrpowermanager.automation_disable' >/dev/null 2>&1
