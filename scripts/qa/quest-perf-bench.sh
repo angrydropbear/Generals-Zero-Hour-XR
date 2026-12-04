@@ -128,6 +128,22 @@ run_one() {
 	rm -f "$log"
 	adb shell 'am broadcast -a com.oculus.vrpowermanager.prox_close' >/dev/null
 	sleep 3
+	# GeneralsX @feature Vulkan 04/12/2026 The headset's tracking-lost dialog on
+	# waking: it gets up to 45 s to go away by itself, and nothing is launched
+	# under it (it is never sent input either).
+	local top="" looks=0
+	while :; do
+		top="$(sh_ 'dumpsys activity activities' | grep -m1 topResumedActivity)"
+		case "$top" in *guardian*) ;; *) break;; esac
+		looks=$((looks+1)); [ "$looks" -ge 10 ] && break
+		sleep 5
+	done
+	case "$top" in *guardian*)
+		adb shell 'am broadcast -a com.oculus.vrpowermanager.automation_disable' >/dev/null 2>&1
+		clear_props
+		say "$name run $run not started: the headset's tracking-lost dialog is up"
+		return 1;;
+	esac
 	adb logcat -c
 	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I gx-xr-hello:I VrApi:I IStateMachineRecordKeeper:I >"$log" 2>&1 &
 	LOGCAT_PID=$!
