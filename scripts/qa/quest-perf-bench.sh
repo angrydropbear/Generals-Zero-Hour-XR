@@ -45,6 +45,14 @@ IDLE_WAIT="${GX_PERF_IDLE_WAIT:-1800}"  # how long to wait for a free headset
 DARK_WAIT="${GX_PERF_DARK_WAIT:-43200}" # how long to wait for a room light enough to track in
 DARK_RETRY="${GX_PERF_DARK_RETRY:-900}" # seconds between tries while it is too dark
 ATTEMPTS="${GX_PERF_ATTEMPTS:-3}"    # tries per run before giving up on it
+GUARD_LOOKS="${GX_PERF_GUARD_LOOKS:-12}" # looks, 4 s apart, for the tracking-lost dialog to go by itself
+# GeneralsX @feature Vulkan 04/12/2026 GX_PERF_KEEP_AWAKE=1: the headset stays
+# awake from one run of the series to the next and is put back to sleep at
+# the end (or at once when anything else wants it). Where it lies it does not
+# find its tracking again on every wake, but it keeps it through one.
+KEEP_AWAKE="${GX_PERF_KEEP_AWAKE:-0}"
+WOKE=0                               # 1 while this script holds the headset awake
+STOP_ON_FAIL="${GX_PERF_STOP_ON_FAIL:-0}" # 1: the series ends at the first run that cannot be completed
 export MSYS_NO_PATHCONV=1
 
 [ $# -ge 1 ] || { sed -n '2,24p' "$0"; exit 2; }
@@ -82,9 +90,14 @@ clear_props() {
 	names="$(sh_ 'getprop' | sed -n 's/^\[\(debug\.gx\(perf\|bench\|vk\)\.[^]]*\)\]: \[..*\]$/\1/p')"
 	for n in $names; do adb shell "setprop $n ''" >/dev/null 2>&1; done
 }
+release() {
+	adb shell 'am broadcast -a com.oculus.vrpowermanager.automation_disable' >/dev/null 2>&1
+	WOKE=0
+}
+# restore between: after one run of a series, with more to come.
 restore() {
 	adb shell "am force-stop $PKG" >/dev/null 2>&1
-	adb shell 'am broadcast -a com.oculus.vrpowermanager.automation_disable' >/dev/null 2>&1
+	[ "${1:-}" = between ] && [ "$KEEP_AWAKE" = 1 ] || release
 	clear_props
 	[ -n "${LOGCAT_PID:-}" ] && kill "$LOGCAT_PID" 2>/dev/null
 	LOGCAT_PID=""
@@ -99,7 +112,14 @@ finish() {
 # The headset is free when it sleeps on USB power with enough battery.
 headset_free() {
 	[ "$(adb get-state 2>/dev/null | tr -d '\r')" = device ] || { WHY="no headset on adb"; return 1; }
-	[ "$(wakefulness)" = Asleep ] || { WHY="headset is in use (awake, $(foreground))"; return 1; }
+	if [ "$(wakefulness)" != Asleep ]; then
+		# Awake because this series left it so: free unless something else came to the front.
+		if [ "$WOKE" = 1 ] && [ -z "$(foreign)" ]; then :
+		else
+			[ "$WOKE" = 1 ] && release
+			WHY="headset is in use (awake, $(foreground))"; return 1
+		fi
+	fi
 	[ "$(battery 'USB powered')" = true ] || [ "$(battery 'AC powered')" = true ] || { WHY="not on power"; return 1; }
 	local level; level="$(battery level)"
 	[ "${level:-0}" -gt 30 ] || { WHY="battery at ${level:-?} %"; return 1; }
@@ -131,6 +151,7 @@ run_one() {
 	local before; before="$(temperature)"
 	rm -f "$log"
 	adb shell 'am broadcast -a com.oculus.vrpowermanager.prox_close' >/dev/null
+	WOKE=1
 	sleep 3
 	# GeneralsX @feature Vulkan 04/12/2026 The headset's tracking-lost dialog on
 	# waking: it gets up to 45 s to go away by itself, and nothing is launched
@@ -144,11 +165,11 @@ run_one() {
 	while :; do
 		top="$(sh_ 'dumpsys activity activities' | grep -m1 topResumedActivity)"
 		case "$top" in *guardian*) clear=0;; *) clear=$((clear+1)); [ "$clear" -ge 2 ] && break;; esac
-		looks=$((looks+1)); [ "$looks" -ge 12 ] && break
+		looks=$((looks+1)); [ "$looks" -ge "$GUARD_LOOKS" ] && break
 		sleep 4
 	done
 	case "$top" in *guardian*)
-		adb shell 'am broadcast -a com.oculus.vrpowermanager.automation_disable' >/dev/null 2>&1
+		release
 		clear_props
 		say "$name run $run not started: the headset's tracking-lost dialog is up"
 		return 1;;
@@ -203,7 +224,10 @@ run_one() {
 		done
 		adb shell "rm -f $remote/gx-bench-eye0.ppm $remote/gx-bench-eye1.ppm" >/dev/null 2>&1
 	fi
-	restore
+	# GeneralsX @feature Vulkan 04/12/2026 The app's own log of this run, with
+	# the renderer's statistics lines.
+	MSYS_NO_PATHCONV=1 adb pull "/sdcard/Android/data/$PKG/files/generals-xr-stderr.log" "$(cygpath -w "$OUT/$name-r$run.stderr.log")" >/dev/null 2>&1
+	restore between
 	{
 		echo "scene=$name"; echo "run=$run"; echo "settings=${settings# }"; echo "verdict=$verdict"; echo "reason=$reason"
 		echo "tempBefore=$before"; echo "tempAfter=$after"; echo "seconds=$((SECONDS-started))"; echo "label=$LABEL"
@@ -307,6 +331,7 @@ for run in $(seq 1 "$RUNS"); do
 			attempt=$((attempt+1)); sleep "$COOLDOWN"
 		done
 		[ "$done_ok" = 1 ] || failures=$((failures+1))
+		[ "$done_ok" = 1 ] || [ "$STOP_ON_FAIL" != 1 ] || { say "series ended early: ${NAMES[$i]} could not be completed"; break 2; }
 	done
 done
 report
