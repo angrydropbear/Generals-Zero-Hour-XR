@@ -2181,8 +2181,11 @@ static int replayFiles(IDirect3DDevice8 *dev, int count, char **paths)
 		// Three times, as three frames in a row: what the backend decides from
 		// the frame before (leaving the world out of the flat frame once the
 		// stereo pass has proved itself) is then as in the middle of a run.
-		int draws = -1;
-		for (int pass = 0; pass < 3; pass++) draws = d3d8gles_ReplayFrame(dev, paths[i]);
+		// GXVK_RIG_REPLAY_PASSES asks for more, for timing the backend with a
+		// real frame (its statistics lines come every 600 frames).
+		int draws = -1, passes = 3;
+		if (const char *asked = getenv("GXVK_RIG_REPLAY_PASSES")) passes = atoi(asked) > 3 ? atoi(asked) : 3;
+		for (int pass = 0; pass < passes; pass++) draws = d3d8gles_ReplayFrame(dev, paths[i]);
 		if (draws < 0) {
 			printf("%s: not a whole frame file\n", paths[i]);
 			failed++;
