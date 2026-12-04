@@ -1868,9 +1868,13 @@ static void caseFramePaths(IDirect3DDevice8 *dev)
 // buffer rewritten in place, from a buffer discarded and refilled, from user
 // pointers and from a texture refilled, and the host draws the frame into an
 // eye twice after each. Every column must still be its own frame's at the end.
-// Each frame starts with a pile of see-through quads over the whole picture,
-// which keeps the GPU busy for longer than the next frame takes to be
-// recorded: without the wait, the next frame's bytes would be the ones drawn.
+// Each frame has a pile of see-through quads over the whole picture ahead of
+// the draws from buffers, which keeps the GPU busy for longer than the next
+// frame takes to be recorded: without the wait, the next frame's bytes would
+// be the ones drawn. The first draw of each frame comes from user pointers,
+// and each frame puts more through the streaming buffer than the one before:
+// were the wait taken after that first draw had its place in the buffer, the
+// frame's later draws would be written over it.
 static void caseFramesInFlight(IDirect3DDevice8 *dev)
 {
 	const char *n = "frames-in-flight";
@@ -1953,6 +1957,10 @@ static void caseFramesInFlight(IDirect3DDevice8 *dev)
 		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
 		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
+		ScreenVertex user[4];
+		column(user, frame, 2);
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, user, sizeof(ScreenVertex));
+
 		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
 		dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
 		dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
@@ -1974,9 +1982,13 @@ static void caseFramesInFlight(IDirect3DDevice8 *dev)
 		dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
 		dev->SetStreamSource(0, nullptr, 0);
 
-		ScreenVertex user[4];
-		column(user, frame, 2);
-		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, user, sizeof(ScreenVertex));
+		// More from user pointers each frame, in the background's colour.
+		for (int i = 0; i <= frame * 4; i++) {
+			const D3DCOLOR ground = 0xFF101010;
+			const ScreenVertex speck[4] = {{0, 350, 0.5f, 1, ground}, {10, 350, 0.5f, 1, ground},
+			                               {0, 358, 0.5f, 1, ground}, {10, 358, 0.5f, 1, ground}};
+			dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, speck, sizeof(ScreenVertex));
+		}
 
 		D3DLOCKED_RECT locked{};
 		if (SUCCEEDED(texture->LockRect(0, &locked, nullptr, 0)) && locked.pBits) {

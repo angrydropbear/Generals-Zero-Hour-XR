@@ -417,8 +417,10 @@ bool GXVkPipeline::hostBeginEye(VkImage image, VkFormat format, int width, int h
 		if (each->image != VK_NULL_HANDLE && each->layout != VK_IMAGE_LAYOUT_UNDEFINED)
 			transition(*each, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
-	transition(eye.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	transition(m_hostDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	// The depth buffer is the one the eye before drew with, in a submission
+	// that may still be running: this pass starts after it.
+	transition(m_cmd, eye.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true);
+	transition(m_cmd, m_hostDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
 
 	VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
 	color.imageView = eye.image.view;
@@ -478,10 +480,15 @@ void GXVkPipeline::hostDraw(const GXVkHostDraw &draw)
 			return;
 		}
 	} else {
-		// Copied into the streaming buffer, which the eye began with empty.
+		// Copied into the streaming buffer, after what the frame has put
+		// there (hostBeginEye sees to it that at least half is free).
 		if (!draw.vertices || draw.vertexBytes <= 0 || m_ring.buffer == VK_NULL_HANDLE) return;
 		if (((uint64_t)draw.first + (uint64_t)draw.count) * program.stride > (uint64_t)draw.vertexBytes) return;
-		if (m_ringHead + (VkDeviceSize)draw.vertexBytes + 16 > kRingSize) return;
+		if (m_ringHead + (VkDeviceSize)draw.vertexBytes + 16 > kRingSize) {
+			if (!m_hostDrawDropped) gxvkLog("host: a draw of %d bytes was left out, the streaming buffer is full", draw.vertexBytes);
+			m_hostDrawDropped = true;
+			return;
+		}
 		vertexAt = ringAlloc((VkDeviceSize)draw.vertexBytes, 4);
 		memcpy(m_ring.mapped + vertexAt, draw.vertices, (size_t)draw.vertexBytes);
 		vertices = m_ring.buffer;

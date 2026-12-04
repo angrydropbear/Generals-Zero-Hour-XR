@@ -717,7 +717,10 @@ private:
 	VkFence freshFence();
 	void beginPass();              // open a rendering pass on the current target, keeping its contents
 	void endPass();
-	void transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to);
+	// again: the image is used the same way as before, by commands that must
+	// not start until the earlier ones are done with it (two eyes drawn into
+	// one depth buffer by submissions nothing waits between).
+	void transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to, bool again = false);
 	void transition(GXVkImage &image, VkImageLayout to) { transition(m_cmd, image, to); }
 	// The eyes' pass, in its own command buffer (see m_eyeCmd).
 	bool beginEyePass();
@@ -846,6 +849,8 @@ private:
 	uint64_t m_waitNanos = 0; // spent in waitForGpu since the last statistics line
 	unsigned m_waits = 0;
 	unsigned m_waitsEver = 0;
+	VkDeviceSize m_ringMost = 0; // the most of the streaming buffer used between two waits, since the last statistics line
+	bool m_hostDrawDropped = false;
 
 	// Texture uploads are recorded apart from the draws and submitted ahead
 	// of them, so an upload in the middle of a frame never splits a pass.
@@ -1563,7 +1568,16 @@ bool GXVkPipeline::waitForGpu()
 		const auto began = std::chrono::steady_clock::now();
 		std::vector<VkFence> fences;
 		for (const Submission &sent : m_inFlight) fences.push_back(sent.fence);
-		done = gxvkOk(vkWaitForFences(m_device, (uint32_t)fences.size(), fences.data(), VK_TRUE, 5000000000ull), "vkWaitForFences");
+		// A wait that runs out is taken again: giving the buffers back while
+		// the GPU may still run them is worse than a long pause. After half a
+		// minute the device is taken for lost and everything goes on as it can.
+		VkResult waited = VK_TIMEOUT;
+		for (int tries = 0; tries < 6 && waited == VK_TIMEOUT; tries++) {
+			waited = vkWaitForFences(m_device, (uint32_t)fences.size(), fences.data(), VK_TRUE, 5000000000ull);
+			if (waited == VK_TIMEOUT)
+				gxvkLog("the GPU has not finished %u submissions after %d seconds", (unsigned)fences.size(), (tries + 1) * 5);
+		}
+		done = gxvkOk(waited, "vkWaitForFences");
 		vkResetFences(m_device, (uint32_t)fences.size(), fences.data());
 		for (const Submission &sent : m_inFlight) {
 			for (uint32_t i = 0; i < sent.count; i++) {
@@ -1579,6 +1593,7 @@ bool GXVkPipeline::waitForGpu()
 	}
 	// The GPU is idle: the streaming buffers are free again and whatever was
 	// replaced or released while commands still named it can go.
+	if (m_ringHead > m_ringMost) m_ringMost = m_ringHead;
 	m_ringHead = 0;
 	m_bound = Bound{};
 	m_eyeBound = Bound{};
@@ -1618,9 +1633,9 @@ void GXVkPipeline::settleIfDue()
 	if (m_settleDue && !m_hostRecording) submitAndWait();
 }
 
-void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to)
+void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to, bool again)
 {
-	if (image.layout == to) return;
+	if (image.layout == to && !again) return;
 	// Stage and access for each layout this backend uses.
 	struct Use { VkPipelineStageFlags stage; VkAccessFlags access; };
 	const auto useOf = [](VkImageLayout layout) -> Use {
@@ -2327,10 +2342,12 @@ void GXVkPipeline::present()
 		}
 		gxvkLog("frame %u: %u MB of device memory in %u allocations, %u MB of it in use; %u shaders compiled in this run, %u taken from the cache",
 		        m_frame, (unsigned)(held >> 20), blocks, (unsigned)(used >> 20), g_gxvkShaders.compiled, g_gxvkShaders.reused);
-		gxvkLog("frame %u: %.2f ms a frame spent waiting for the GPU, in %u waits over %u frames", m_frame,
-		        (double)m_waitNanos / 1e6 / (frames ? frames : 1), m_waits, frames);
+		gxvkLog("frame %u: %.2f ms a frame spent waiting for the GPU, in %u waits over %u frames; at most %u KB of the %u MB streaming buffer used between waits",
+		        m_frame, (double)m_waitNanos / 1e6 / (frames ? frames : 1), m_waits, frames, (unsigned)(m_ringMost >> 10),
+		        (unsigned)(kRingSize >> 20));
 		m_waitNanos = 0;
 		m_waits = 0;
+		m_ringMost = 0;
 		m_statsFrame = m_frame;
 		m_statsDraws = m_draws;
 	}
@@ -2460,6 +2477,9 @@ bool GXVkPipeline::reserveRing(VkDeviceSize bytes)
 	const VkDeviceSize need = bytes + sizeof(gxff::SceneBlock) + sizeof(gxff::ObjectBlock) + sizeof(gxff::StereoBlock) +
 	                          3 * m_uniformAlign + 64;
 	if (need > kRingSize) return false;
+	// The wait for the frame before empties the buffer: it is taken before
+	// this draw has a place in it, not by something the draw does later.
+	settleIfDue();
 	if (m_ringHead + need > kRingSize) submitAndWait(); // empties the ring; the pass reopens with its contents kept
 	return true;
 }
