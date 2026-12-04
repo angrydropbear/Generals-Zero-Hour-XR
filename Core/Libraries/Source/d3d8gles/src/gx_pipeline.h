@@ -74,6 +74,12 @@ struct GLBufferState {
 	// upload nor the NOOVERWRITE appends that follow in the same ring cycle
 	// have to wait on the GPU still reading the old contents.
 	bool pendingDiscard = false;
+	// Set when a lock since the last upload promised nothing: neither DISCARD
+	// nor NOOVERWRITE, so it may have changed bytes that draws already
+	// recorded, or still running on the GPU, read. A backend that writes
+	// buffers in place while commands wait to run (Vulkan) gives the buffer
+	// fresh storage then. Appends under NOOVERWRITE alone leave this clear.
+	bool pendingOverwrite = false;
 
 	void markRange(size_t begin, size_t end)
 	{

@@ -356,19 +356,23 @@ bool GXVkPipeline::hostBeginEye(VkImage image, VkFormat format, int width, int h
 {
 	if (m_hostInPass || image == VK_NULL_HANDLE || width <= 0 || height <= 0 || !createHostResources()) return false;
 	// Whatever the game recorded runs first: its images are sampled here. It
-	// is handed over and not waited for (m_inFlight), with three exceptions:
-	// something commands may still name is about to be destroyed below; the
-	// host has drawn both eyes since the last wait and no frame of the game
-	// came in between (a loading screen: nothing else would take the wait);
-	// the streaming buffer is half used, and the host's draws need room in it.
+	// is handed over and not waited for (m_submitSerial). Everything is
+	// waited for where something commands may still name is about to be
+	// destroyed below, and where this generation's half of the streaming
+	// buffer is half used and the host's draws need room in it. And where the
+	// host has drawn both eyes since the last frame boundary and no frame of
+	// the game came in between (a loading screen), the host starts the next
+	// generation itself: nothing else would.
 	const auto known = m_hostEyes.find(gxvkHandleKey(image));
 	const bool replaced = known != m_hostEyes.end() && !known->second.own && known->second.image.view != VK_NULL_HANDLE &&
 	                      (known->second.image.image != image || known->second.image.format != format ||
 	                       known->second.image.width != (uint32_t)width || known->second.image.height != (uint32_t)height);
 	const bool resized = m_hostDepth.image != VK_NULL_HANDLE &&
 	                     (m_hostDepth.width != (uint32_t)width || m_hostDepth.height != (uint32_t)height);
-	if (replaced || resized || m_hostEyesInFlight >= 2 || m_ringHead > kRingSize / 2) {
+	if (replaced || resized || m_ringHead - m_ringBase > kRingHalf / 2) {
 		if (!submitAndWait()) return false;
+	} else if (m_hostEyesInFlight >= 2) {
+		if (!frameBoundary()) return false;
 	} else if (!submit()) {
 		return false;
 	}
@@ -484,7 +488,7 @@ void GXVkPipeline::hostDraw(const GXVkHostDraw &draw)
 		// there (hostBeginEye sees to it that at least half is free).
 		if (!draw.vertices || draw.vertexBytes <= 0 || m_ring.buffer == VK_NULL_HANDLE) return;
 		if (((uint64_t)draw.first + (uint64_t)draw.count) * program.stride > (uint64_t)draw.vertexBytes) return;
-		if (m_ringHead + (VkDeviceSize)draw.vertexBytes + 16 > kRingSize) {
+		if (m_ringHead + (VkDeviceSize)draw.vertexBytes + 16 > m_ringBase + kRingHalf) {
 			if (!m_hostDrawDropped) gxvkLog("host: a draw of %d bytes was left out, the streaming buffer is full", draw.vertexBytes);
 			m_hostDrawDropped = true;
 			return;
@@ -544,8 +548,7 @@ bool GXVkPipeline::hostEndEye()
 	m_hostInPass = false;
 	HostEye *eye = m_hostEye;
 	m_hostEye = nullptr;
-	// Not waited for: the runtime takes the image in queue order, and the
-	// next frame's recording takes the one wait for all of it.
+	// Not waited for: the runtime takes the image in queue order.
 	if (!submit()) return false;
 	m_settleDue = true;
 	m_hostEyesInFlight++;

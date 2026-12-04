@@ -1885,7 +1885,7 @@ static void caseFramesInFlight(IDirect3DDevice8 *dev)
 	dev->CreateVertexBuffer(4 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, kScreenFVF, D3DPOOL_DEFAULT, &discarded);
 	const uint32_t black = 0xFF000000;
 	IDirect3DTexture8 *texture = makeTexture(dev, 1, 1, 1, D3DFMT_A8R8G8B8, &black, 4);
-	const int kBallastQuads = 1500, kBallastDraws = 16;
+	const int kBallastQuads = 1500, kBallastDraws = 64;
 	IDirect3DVertexBuffer8 *ballast = nullptr;
 	dev->CreateVertexBuffer(kBallastQuads * 6 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &ballast);
 	check(rewritten && discarded && texture && ballast, "%s: buffers and a texture", n);
@@ -2050,6 +2050,53 @@ static void caseFramesInFlight(IDirect3DDevice8 *dev)
 	texture->Release();
 }
 
+// A vertex buffer drawn from, rewritten under a lock that promises nothing
+// (neither DISCARD nor NOOVERWRITE), and drawn from again in the same frame:
+// each draw must get the bytes that were in the buffer when it was made.
+// Commands run long after they are recorded, so the backend has to give the
+// buffer fresh storage for the second write.
+static void caseOverwriteAfterDraw(IDirect3DDevice8 *dev)
+{
+	const char *n = "overwrite-after-draw";
+	IDirect3DVertexBuffer8 *vb = nullptr;
+	dev->CreateVertexBuffer(4 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &vb);
+	check(vb != nullptr, "%s: a buffer", n);
+	if (!vb) return;
+
+	beginFrame(dev, 0xFF101010);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kScreenFVF);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	dev->SetStreamSource(0, vb, sizeof(ScreenVertex));
+	const D3DCOLOR colors[3] = {0xFFE04040, 0xFF40E040, 0xFF4040E0};
+	for (int i = 0; i < 3; i++) {
+		const float x0 = 100.0f + (float)i * 150.0f;
+		const ScreenVertex quad[4] = {{x0, 100, 0.5f, 1, colors[i]}, {x0 + 100, 100, 0.5f, 1, colors[i]},
+		                              {x0, 250, 0.5f, 1, colors[i]}, {x0 + 100, 250, 0.5f, 1, colors[i]}};
+		BYTE *bytes = nullptr;
+		vb->Lock(0, 0, &bytes, 0);
+		memcpy(bytes, quad, sizeof(quad));
+		vb->Unlock();
+		dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+	}
+	dev->SetStreamSource(0, nullptr, 0);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	const Frame frame = endFrame(dev, n);
+	expectPixel(frame, n, 150, 175, 0xE04040FF); // the first draw kept its own quad
+	expectPixel(frame, n, 300, 175, 0x40E040FF); // and the second
+	expectPixel(frame, n, 450, 175, 0x4040E0FF);
+	expectPixel(frame, n, 225, 175, 0x101010FF); // between them
+	vb->Release();
+}
+
 // The frames the cases drew, drawn again from their files: every picture kept
 // from the first time must come out the same, pixel for pixel.
 static void caseReplay(IDirect3DDevice8 *dev, const std::string &prefix, int frames, const char *n)
@@ -2202,6 +2249,7 @@ int main(int argc, char **argv)
 	caseXRStereo(dev);
 	caseFramePaths(dev);
 	caseFramesInFlight(dev);
+	caseOverwriteAfterDraw(dev);
 	caseShaderCache();
 	casePipelineCache(dev);
 

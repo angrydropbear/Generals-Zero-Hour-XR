@@ -901,6 +901,7 @@ public:
 		m_lockBegin = offset;
 		m_lockEnd = end;
 		m_lockDiscard = (flags & D3DLOCK_DISCARD) != 0;
+		m_lockOverwrite = (flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) == 0;
 		*ppbData = m_bits.data() + offset;
 		return D3D_OK;
 	}
@@ -909,9 +910,11 @@ public:
 	{
 		m_gl.markRange(m_lockBegin, m_lockEnd);
 		if (m_lockDiscard) m_gl.pendingDiscard = true;
+		if (m_lockOverwrite) m_gl.pendingOverwrite = true;
 		m_lockBegin = 0;
 		m_lockEnd = 0;
 		m_lockDiscard = false;
+		m_lockOverwrite = false;
 		return D3D_OK;
 	}
 
@@ -935,6 +938,7 @@ public:
 	size_t m_lockBegin = 0;
 	size_t m_lockEnd = 0;
 	bool m_lockDiscard = false;
+	bool m_lockOverwrite = false;
 	GLBufferState m_gl;
 	std::vector<BYTE> m_bits;
 };
@@ -979,6 +983,7 @@ public:
 		m_lockBegin = offset;
 		m_lockEnd = end;
 		m_lockDiscard = (flags & D3DLOCK_DISCARD) != 0;
+		m_lockOverwrite = (flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) == 0;
 		*ppbData = m_bits.data() + offset;
 		return D3D_OK;
 	}
@@ -987,9 +992,11 @@ public:
 	{
 		m_gl.markRange(m_lockBegin, m_lockEnd);
 		if (m_lockDiscard) m_gl.pendingDiscard = true;
+		if (m_lockOverwrite) m_gl.pendingOverwrite = true;
 		m_lockBegin = 0;
 		m_lockEnd = 0;
 		m_lockDiscard = false;
+		m_lockOverwrite = false;
 		return D3D_OK;
 	}
 
@@ -1012,6 +1019,7 @@ public:
 	size_t m_lockBegin = 0;
 	size_t m_lockEnd = 0;
 	bool m_lockDiscard = false;
+	bool m_lockOverwrite = false;
 	GLBufferState m_gl;
 	std::vector<BYTE> m_bits;
 };
