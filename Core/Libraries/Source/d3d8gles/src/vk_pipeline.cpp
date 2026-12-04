@@ -729,11 +729,12 @@ private:
 	GXVkBuffer *ensureBuffer(GLBufferState &state, const std::vector<BYTE> &bits);
 	GXVkProgram *getProgram(const gxff::ProgramDesc &desc);
 	struct Bound;
-	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, bool eyes = false,
-	                       bool eyeShadow = false);
+	VkPipeline getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, unsigned fvf, unsigned stride,
+	                       bool eyes = false, bool eyeShadow = false);
 	VkPipeline buildPipeline(VkShaderModule vs, VkShaderModule fs, unsigned topologyClass,
 	                         const VkPipelineColorBlendAttachmentState &blend, uint32_t colorCount,
-	                         const VkFormat *colorFormats, uint32_t viewMask);
+	                         const VkFormat *colorFormats, uint32_t viewMask,
+	                         const VkPipelineVertexInputStateCreateInfo *vertexInput = nullptr);
 	void applyDynamicState(WebGLDevice *dev, unsigned primType, VkCommandBuffer cmd, Bound &bound, bool eyes,
 	                       bool eyeShadow);
 	void emitDynamicState(VkCommandBuffer cmd, const GXVkDynamicState &state, VkExtent2D target);
@@ -897,6 +898,14 @@ private:
 	unsigned m_xrStereoProbeWait = 0;
 	unsigned m_xrStereoDraws = 0, m_xrStereoPasses = 0;
 	int m_captureEvery = 0; // debug.gxvk.capture
+	// debug.gxvk.cautious (GXVK_CAUTIOUS elsewhere): ways of drawing that lean
+	// less on the driver, to find out which of its features a fault comes from.
+	//   1  the vertex layout is part of each pipeline, not set while drawing
+	//      (no VK_EXT_vertex_input_dynamic_state for the game's draws)
+	//   2  nothing is taken as still bound from one draw to the next
+	enum { kCautiousVertexLayout = 1, kCautiousNothingCarried = 2 };
+	int m_cautious = 0;
+	std::unordered_map<uint64_t, uint32_t> m_vertexLayoutIds; // fvf and stride -> a number for the pipeline key
 	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
 	bool m_decorFailed = false, m_handFailed = false;
 
@@ -1373,6 +1382,11 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 	if (m_ready) return true;
 	if (backbufferWidth <= 0 || backbufferHeight <= 0) return false;
 	m_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
+	m_cautious = gxvkSetting("debug.gxvk.cautious", "GXVK_CAUTIOUS");
+	if (m_cautious) {
+		gxvkLog("cautious drawing %d:%s%s", m_cautious, (m_cautious & kCautiousVertexLayout) ? " vertex layout in the pipeline;" : "",
+		        (m_cautious & kCautiousNothingCarried) ? " nothing carried from draw to draw;" : "");
+	}
 	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
 	gxvkLog("initContext %dx%d: %s", backbufferWidth, backbufferHeight, m_ready ? "ready" : "FAILED");
@@ -2160,8 +2174,9 @@ void GXVkPipeline::present()
 	// What the backend is doing, for the log: early on, then every 600 frames.
 	if (m_frame == 1 || m_frame == 60 || m_frame % 600 == 0) {
 		const unsigned frames = m_frame - m_statsFrame;
-		gxvkLog("frame %u: %u draws a frame, %u shader programs, %u pipelines, %u calls into parts not written yet", m_frame,
-		        (m_draws - m_statsDraws) / (frames ? frames : 1), programCount(), pipelineCount(), m_notYetCalls);
+		gxvkLog("frame %u: %u draws a frame, %u shader programs, %u pipelines, %u calls into parts not written yet%s", m_frame,
+		        (m_draws - m_statsDraws) / (frames ? frames : 1), programCount(), pipelineCount(), m_notYetCalls,
+		        m_cautious == 0 ? "" : m_cautious == 1 ? "; cautious 1" : m_cautious == 2 ? "; cautious 2" : "; cautious 3");
 		uint64_t held = 0, used = 0;
 		uint32_t blocks = 0;
 		for (const MemoryBlock &block : m_memoryBlocks) {
@@ -2393,7 +2408,29 @@ GXVkProgram *GXVkPipeline::getProgram(const gxff::ProgramDesc &desc)
 //
 // In the eyes' pass (eyes) alpha is coverage: it is written whatever the
 // game's colour mask says, except by shadows, which only darken what is there.
-VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, bool eyes, bool eyeShadow)
+// Where a Direct3D vertex's parts are, for Vulkan: one entry per shader input.
+struct GXVkVertexAttribute {
+	uint32_t location;
+	VkFormat format;
+	uint32_t offset;
+};
+static uint32_t gxvkVertexAttributes(const gxff::FVFLayout &l, GXVkVertexAttribute out[6])
+{
+	uint32_t count = 0;
+	auto add = [&](uint32_t location, VkFormat format, int offset) { out[count++] = {location, format, (uint32_t)offset}; };
+	add(gxff::kLocPos, l.xyzrhw ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32G32B32_SFLOAT, l.posOffset);
+	if (l.hasNormal) add(gxff::kLocNormal, VK_FORMAT_R32G32B32_SFLOAT, l.normalOffset);
+	// D3DCOLOR is BGRA in memory; read as RGBA here, the shader swaps (.zyxw).
+	if (l.hasDiffuse) add(gxff::kLocColor0, VK_FORMAT_R8G8B8A8_UNORM, l.diffuseOffset);
+	if (l.hasSpecular) add(gxff::kLocColor1, VK_FORMAT_R8G8B8A8_UNORM, l.specularOffset);
+	static const VkFormat floats[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+	                                   VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+	for (int i = 0; i < l.texCount && i < 2; i++) add(gxff::kLocUV0 + i, floats[l.texSize[i]], l.texOffset[i]);
+	return count;
+}
+
+VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, unsigned primType, unsigned fvf, unsigned stride,
+                                     bool eyes, bool eyeShadow)
 {
 	const bool blend = dev->getRenderState(D3DRS_ALPHABLENDENABLE) != 0;
 	DWORD src = blend ? dev->getRenderState(D3DRS_SRCBLEND) : 0;
@@ -2409,9 +2446,24 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	const VkFormat colorFormat = eyes ? m_eyeColor.format : targetColor().format;
 	const unsigned formatSlot = colorFormat == m_backColor.format ? 0 : 1;
 	const bool ui = !eyes && uiPass();
-	const uint64_t key = ((uint64_t)program->id << 32) | ((uint64_t)topologyClass << 24) | ((uint64_t)(eyes ? 1 : 0) << 22) |
-	                     ((uint64_t)(ui ? 1 : 0) << 21) | ((uint64_t)formatSlot << 20) | ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) |
-	                     ((uint64_t)(src & 0x1F) << 8) | (uint64_t)(dst & 0x1F);
+	// With the vertex layout in the pipeline, each layout a program is drawn
+	// with is a pipeline of its own: its number goes above the program's.
+	uint64_t layoutId = 0;
+	const bool layoutInPipeline = (m_cautious & kCautiousVertexLayout) != 0;
+	if (layoutInPipeline) {
+		const uint64_t layoutKey = ((uint64_t)fvf << 32) | stride;
+		const auto known = m_vertexLayoutIds.find(layoutKey);
+		if (known != m_vertexLayoutIds.end()) {
+			layoutId = known->second;
+		} else {
+			layoutId = m_vertexLayoutIds.size() + 1;
+			m_vertexLayoutIds[layoutKey] = (uint32_t)layoutId;
+		}
+	}
+	const uint64_t key = (layoutId << 48) | ((uint64_t)(program->id & 0xFFFF) << 32) | ((uint64_t)topologyClass << 24) |
+	                     ((uint64_t)(eyes ? 1 : 0) << 22) | ((uint64_t)(ui ? 1 : 0) << 21) | ((uint64_t)formatSlot << 20) |
+	                     ((uint64_t)mask << 16) | ((uint64_t)(blend ? 1 : 0) << 15) | ((uint64_t)(src & 0x1F) << 8) |
+	                     (uint64_t)(dst & 0x1F);
 	const auto found = m_pipelines.find(key);
 	if (found != m_pipelines.end()) return found->second;
 
@@ -2430,8 +2482,24 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 		attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 	}
 	const VkFormat colorFormats[2] = {colorFormat, m_xrUILayer.format};
-	const VkPipeline pipeline =
-		buildPipeline(program->vs, program->fs, topologyClass, attachment, ui ? 2 : 1, colorFormats, eyes ? 3 : 0);
+	VkVertexInputBindingDescription binding{};
+	binding.stride = stride;
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	GXVkVertexAttribute parts[6];
+	const uint32_t partCount = gxvkVertexAttributes(program->desc.layout, parts);
+	VkVertexInputAttributeDescription attributes[6]{};
+	for (uint32_t i = 0; i < partCount; i++) {
+		attributes[i].location = parts[i].location;
+		attributes[i].format = parts[i].format;
+		attributes[i].offset = parts[i].offset;
+	}
+	VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+	vertexInput.vertexBindingDescriptionCount = 1;
+	vertexInput.pVertexBindingDescriptions = &binding;
+	vertexInput.vertexAttributeDescriptionCount = partCount;
+	vertexInput.pVertexAttributeDescriptions = attributes;
+	const VkPipeline pipeline = buildPipeline(program->vs, program->fs, topologyClass, attachment, ui ? 2 : 1, colorFormats,
+	                                          eyes ? 3 : 0, layoutInPipeline ? &vertexInput : nullptr);
 	m_pipelines[key] = pipeline; // null on failure: logged once, draws skipped
 	return pipeline;
 }
@@ -2440,7 +2508,8 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 // colour attachment blends the same way.
 VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, unsigned topologyClass,
                                        const VkPipelineColorBlendAttachmentState &blend, uint32_t colorCount,
-                                       const VkFormat *colorFormats, uint32_t viewMask)
+                                       const VkFormat *colorFormats, uint32_t viewMask,
+                                       const VkPipelineVertexInputStateCreateInfo *vertexInput)
 {
 	VkPipelineShaderStageCreateInfo stages[2]{};
 	stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2487,6 +2556,9 @@ VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, uns
 	VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
 	dynamic.dynamicStateCount = sizeof(dynamicStates) / sizeof(dynamicStates[0]);
 	dynamic.pDynamicStates = dynamicStates;
+	// A vertex layout given here is fixed in the pipeline: the last state in
+	// the list (the layout set while drawing) is then left out.
+	if (vertexInput) dynamic.dynamicStateCount--;
 
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
 	rendering.viewMask = viewMask;
@@ -2505,6 +2577,7 @@ VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, uns
 	info.pDepthStencilState = &depthStencil;
 	info.pColorBlendState = &colorBlend;
 	info.pDynamicState = &dynamic;
+	info.pVertexInputState = vertexInput;
 	info.layout = m_layout;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	gxvkOk(vkCreateGraphicsPipelines(m_device, pipelineCache(), 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
@@ -3039,6 +3112,7 @@ void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
 
 void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound)
 {
+	if (m_cautious & kCautiousVertexLayout) return; // the pipeline has it (getPipeline)
 	const uint64_t key = ((uint64_t)fvf << 32) | stride;
 	if (bound.vertexInput == key) return;
 	bound.vertexInput = key;
@@ -3048,23 +3122,15 @@ void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsi
 	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 	binding.divisor = 1;
 
+	GXVkVertexAttribute parts[6];
+	const uint32_t count = gxvkVertexAttributes(l, parts);
 	VkVertexInputAttributeDescription2EXT attributes[6];
-	uint32_t count = 0;
-	auto add = [&](uint32_t location, VkFormat format, int offset) {
-		VkVertexInputAttributeDescription2EXT &a = attributes[count++];
-		a = VkVertexInputAttributeDescription2EXT{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
-		a.location = location;
-		a.format = format;
-		a.offset = (uint32_t)offset;
-	};
-	add(gxff::kLocPos, l.xyzrhw ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32G32B32_SFLOAT, l.posOffset);
-	if (l.hasNormal) add(gxff::kLocNormal, VK_FORMAT_R32G32B32_SFLOAT, l.normalOffset);
-	// D3DCOLOR is BGRA in memory; read as RGBA here, the shader swaps (.zyxw).
-	if (l.hasDiffuse) add(gxff::kLocColor0, VK_FORMAT_R8G8B8A8_UNORM, l.diffuseOffset);
-	if (l.hasSpecular) add(gxff::kLocColor1, VK_FORMAT_R8G8B8A8_UNORM, l.specularOffset);
-	static const VkFormat floats[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
-	                                   VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
-	for (int i = 0; i < l.texCount && i < 2; i++) add(gxff::kLocUV0 + i, floats[l.texSize[i]], l.texOffset[i]);
+	for (uint32_t i = 0; i < count; i++) {
+		attributes[i] = VkVertexInputAttributeDescription2EXT{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+		attributes[i].location = parts[i].location;
+		attributes[i].format = parts[i].format;
+		attributes[i].offset = parts[i].offset;
+	}
 	m_setVertexInput(cmd, 1, &binding, count, attributes);
 }
 
@@ -3159,7 +3225,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		m_xrElision.omit();
 	} else {
 		GXVkProgram *program = getProgram(desc);
-		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType) : VK_NULL_HANDLE;
+		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType, call.fvf, call.stride) : VK_NULL_HANDLE;
 		if (pipeline != VK_NULL_HANDLE) {
 			beginPass();
 			if (m_inPass) recordDraw(dev, m_cmd, m_bound, desc, pipeline, call, false, false);
@@ -3184,7 +3250,8 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		gxff::keyProgram(&eyeDesc);
 
 		GXVkProgram *program = getProgram(eyeDesc);
-		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType, true, shadow) : VK_NULL_HANDLE;
+		const VkPipeline pipeline =
+			program->vs ? getPipeline(dev, program, primType, call.fvf, call.stride, true, shadow) : VK_NULL_HANDLE;
 		if (pipeline != VK_NULL_HANDLE && beginEyePass()) {
 			recordDraw(dev, m_eyeCmd, m_eyeBound, eyeDesc, pipeline, call, true, shadow);
 			m_xrStereoDraws++;
@@ -3196,6 +3263,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &bound, const gxff::ProgramDesc &desc,
                               VkPipeline pipeline, const GXVkDraw &d, bool eyes, bool eyeShadow)
 {
+	if (m_cautious & kCautiousNothingCarried) bound = Bound(); // every bind and state below is issued again
 	if (bound.pipeline != pipeline) {
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 		bound.pipeline = pipeline;
