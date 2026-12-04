@@ -898,12 +898,19 @@ private:
 	unsigned m_xrStereoProbeWait = 0;
 	unsigned m_xrStereoDraws = 0, m_xrStereoPasses = 0;
 	int m_captureEvery = 0; // debug.gxvk.capture
-	// debug.gxvk.cautious (GXVK_CAUTIOUS elsewhere): ways of drawing that lean
-	// less on the driver, to find out which of its features a fault comes from.
-	//   1  the vertex layout is part of each pipeline, not set while drawing
-	//      (no VK_EXT_vertex_input_dynamic_state for the game's draws)
+	// The vertex layout of the game's draws is part of each pipeline. It used
+	// to be set while drawing (VK_EXT_vertex_input_dynamic_state), and on the
+	// Quest 3's driver that drew colours and texture coordinates from the
+	// wrong place in the vertex after a while: the interface black or red,
+	// smoke black, terrain blends missing (seen 2026-12-04, builds 18 and 19;
+	// the same frames were right on a desktop driver). Setting the layout
+	// again at every draw cured it as well, so the driver loses it somewhere
+	// between draws.
+	//
+	// debug.gxvk.cautious (GXVK_CAUTIOUS elsewhere), for finding such faults:
 	//   2  nothing is taken as still bound from one draw to the next
-	enum { kCautiousVertexLayout = 1, kCautiousNothingCarried = 2 };
+	//   4  the vertex layout is set while drawing, as it used to be
+	enum { kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4 };
 	int m_cautious = 0;
 	std::unordered_map<uint64_t, uint32_t> m_vertexLayoutIds; // fvf and stride -> a number for the pipeline key
 	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
@@ -1384,8 +1391,8 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 	m_captureEvery = gxvkSetting("debug.gxvk.capture", "GXVK_CAPTURE");
 	m_cautious = gxvkSetting("debug.gxvk.cautious", "GXVK_CAUTIOUS");
 	if (m_cautious) {
-		gxvkLog("cautious drawing %d:%s%s", m_cautious, (m_cautious & kCautiousVertexLayout) ? " vertex layout in the pipeline;" : "",
-		        (m_cautious & kCautiousNothingCarried) ? " nothing carried from draw to draw;" : "");
+		gxvkLog("debug.gxvk.cautious %d:%s%s", m_cautious, (m_cautious & kCautiousNothingCarried) ? " nothing carried from draw to draw;" : "",
+		        (m_cautious & kLayoutWhileDrawing) ? " vertex layout set while drawing;" : "");
 	}
 	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
@@ -2176,7 +2183,7 @@ void GXVkPipeline::present()
 		const unsigned frames = m_frame - m_statsFrame;
 		gxvkLog("frame %u: %u draws a frame, %u shader programs, %u pipelines, %u calls into parts not written yet%s", m_frame,
 		        (m_draws - m_statsDraws) / (frames ? frames : 1), programCount(), pipelineCount(), m_notYetCalls,
-		        m_cautious == 0 ? "" : m_cautious == 1 ? "; cautious 1" : m_cautious == 2 ? "; cautious 2" : "; cautious 3");
+		        m_cautious == 0 ? "" : "; debug.gxvk.cautious set");
 		uint64_t held = 0, used = 0;
 		uint32_t blocks = 0;
 		for (const MemoryBlock &block : m_memoryBlocks) {
@@ -2449,7 +2456,7 @@ VkPipeline GXVkPipeline::getPipeline(WebGLDevice *dev, GXVkProgram *program, uns
 	// With the vertex layout in the pipeline, each layout a program is drawn
 	// with is a pipeline of its own: its number goes above the program's.
 	uint64_t layoutId = 0;
-	const bool layoutInPipeline = (m_cautious & kCautiousVertexLayout) != 0;
+	const bool layoutInPipeline = (m_cautious & kLayoutWhileDrawing) == 0;
 	if (layoutInPipeline) {
 		const uint64_t layoutKey = ((uint64_t)fvf << 32) | stride;
 		const auto known = m_vertexLayoutIds.find(layoutKey);
@@ -3112,7 +3119,7 @@ void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
 
 void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsigned stride, VkCommandBuffer cmd, Bound &bound)
 {
-	if (m_cautious & kCautiousVertexLayout) return; // the pipeline has it (getPipeline)
+	if (!(m_cautious & kLayoutWhileDrawing)) return; // the pipeline has it (getPipeline)
 	const uint64_t key = ((uint64_t)fvf << 32) | stride;
 	if (bound.vertexInput == key) return;
 	bound.vertexInput = key;
