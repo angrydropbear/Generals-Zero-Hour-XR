@@ -2086,6 +2086,34 @@ static void caseOverwriteAfterDraw(IDirect3DDevice8 *dev)
 		vb->Unlock();
 		dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
 	}
+	// The same with an index buffer: two quads' vertices stay put, and the
+	// indices are rewritten between the draws.
+	IDirect3DVertexBuffer8 *two = nullptr;
+	IDirect3DIndexBuffer8 *ib = nullptr;
+	dev->CreateVertexBuffer(8 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &two);
+	dev->CreateIndexBuffer(6 * sizeof(WORD), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib);
+	check(two && ib, "%s: buffers for the indexed draws", n);
+	if (two && ib) {
+		const D3DCOLOR a = 0xFFE0E040, b = 0xFF40E0E0;
+		const ScreenVertex quads[8] = {
+			{100, 280, 0.5f, 1, a}, {200, 280, 0.5f, 1, a}, {100, 340, 0.5f, 1, a}, {200, 340, 0.5f, 1, a},
+			{400, 280, 0.5f, 1, b}, {500, 280, 0.5f, 1, b}, {400, 340, 0.5f, 1, b}, {500, 340, 0.5f, 1, b}};
+		BYTE *bytes = nullptr;
+		two->Lock(0, 0, &bytes, 0);
+		memcpy(bytes, quads, sizeof(quads));
+		two->Unlock();
+		dev->SetStreamSource(0, two, sizeof(ScreenVertex));
+		dev->SetIndices(ib, 0);
+		for (int i = 0; i < 2; i++) {
+			const WORD first = (WORD)(i * 4);
+			const WORD indices[6] = {first, (WORD)(first + 1), (WORD)(first + 2), (WORD)(first + 2), (WORD)(first + 1), (WORD)(first + 3)};
+			ib->Lock(0, 0, &bytes, 0);
+			memcpy(bytes, indices, sizeof(indices));
+			ib->Unlock();
+			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 8, 0, 2);
+		}
+		dev->SetIndices(nullptr, 0);
+	}
 	dev->SetStreamSource(0, nullptr, 0);
 	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
 	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
@@ -2094,7 +2122,11 @@ static void caseOverwriteAfterDraw(IDirect3DDevice8 *dev)
 	expectPixel(frame, n, 300, 175, 0x40E040FF); // and the second
 	expectPixel(frame, n, 450, 175, 0x4040E0FF);
 	expectPixel(frame, n, 225, 175, 0x101010FF); // between them
+	expectPixel(frame, n, 150, 310, 0xE0E040FF); // the first indexed draw kept its own indices
+	expectPixel(frame, n, 450, 310, 0x40E0E0FF);
 	vb->Release();
+	if (two) two->Release();
+	if (ib) ib->Release();
 }
 
 // The frames the cases drew, drawn again from their files: every picture kept

@@ -41,6 +41,7 @@ mkdir -p "$out"
 # game launchers and capture tools install machine-wide stay out of the run.
 export PATH="$(cygpath -u "$sdk/Bin"):$PATH" # glslang.dll, the GLSL compiler
 export GXVK_VALIDATION=1
+export VK_LAYER_VALIDATE_SYNC=1 # synchronization validation as well
 export VK_ADD_LAYER_PATH="$sdk/Bin"
 export VK_LOADER_LAYERS_DISABLE='~implicit~'
 "$out/vk-rig-test.exe" "$out" "${@:2}"
