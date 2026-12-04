@@ -490,6 +490,15 @@ struct XrHello {
 	XrDuration handVideoLag=40000000;
 	// GeneralsX @feature Hands 03/12/2026 On-screen touch and performance readout.
 	XrDiagHud diag;
+	// GeneralsX @feature Hands 03/12/2026 Unattended benchmark (XrBench.h); off
+	// unless debug.gxbench.replay is set.
+	XrBenchConfig bench;XrBenchStats benchStats;XrBenchPhase benchPhase=XrBenchPhase::Off;
+	unsigned benchBinds[2]={};
+	// GeneralsX @performance Hands 03/12/2026 debug.gxperf.* switches, read once at start.
+	XrPerfSwitches perf;
+	GLuint eyeValidatedTex[2]={0,0}; // swapchain image last checked complete, per eye
+	XrFovf benchFov[2]={};bool benchFovKnown=false;
+	double benchLastFrame=0;unsigned benchFlat=0;int benchDumpIn=-1;
 	bool pointerVisible = false, pointerPressed = false;
 	float pointerU = 0.5f, pointerV = 0.5f;
 	bool keyHeld[5] = {};
@@ -704,6 +713,52 @@ static bool xrVkBindSession(XrInstance instance, XrSystemId systemId, XrGraphics
 	return true;
 }
 
+// GeneralsX @performance Hands 03/12/2026 Tell the runtime how to schedule
+// this app: which thread renders, which performance levels it wants and which
+// display rate. All best effort; a refusal only shows in the log line.
+static void xrPerfScheduling(XrHello &x,bool wantThread,bool wantLevels,bool wantRefresh) {
+	int threadResult=1,cpuResult=1,gpuResult=1,refreshResult=1; // 1 = not asked, 0 = accepted, <0 = refused
+	float asked=0,now=0;uint32_t offered=0;
+	(void)wantThread;(void)wantLevels;(void)wantRefresh;
+#ifdef XR_KHR_android_thread_settings
+	if(wantThread) {
+		PFN_xrSetAndroidApplicationThreadKHR setThread=nullptr;
+		xrGetInstanceProcAddr(x.instance,"xrSetAndroidApplicationThreadKHR",reinterpret_cast<PFN_xrVoidFunction *>(&setThread));
+		// The game, its renderer and the frame loop all run on this one thread.
+		threadResult=setThread ? int(setThread(x.session,XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,uint32_t(gettid()))):-1;
+	}
+#endif
+#ifdef XR_EXT_performance_settings
+	if(wantLevels) {
+		PFN_xrPerfSettingsSetPerformanceLevelEXT setLevel=nullptr;
+		xrGetInstanceProcAddr(x.instance,"xrPerfSettingsSetPerformanceLevelEXT",reinterpret_cast<PFN_xrVoidFunction *>(&setLevel));
+		const int cpu=xrPerfLevelValue(x.perf.cpuLevel),gpu=xrPerfLevelValue(x.perf.gpuLevel);
+		if(cpu>=0) cpuResult=setLevel ? int(setLevel(x.session,XR_PERF_SETTINGS_DOMAIN_CPU_EXT,XrPerfSettingsLevelEXT(cpu))):-1;
+		if(gpu>=0) gpuResult=setLevel ? int(setLevel(x.session,XR_PERF_SETTINGS_DOMAIN_GPU_EXT,XrPerfSettingsLevelEXT(gpu))):-1;
+	}
+#endif
+#ifdef XR_FB_display_refresh_rate
+	if(wantRefresh) {
+		PFN_xrEnumerateDisplayRefreshRatesFB enumerate=nullptr;
+		PFN_xrRequestDisplayRefreshRateFB request=nullptr;
+		PFN_xrGetDisplayRefreshRateFB current=nullptr;
+		xrGetInstanceProcAddr(x.instance,"xrEnumerateDisplayRefreshRatesFB",reinterpret_cast<PFN_xrVoidFunction *>(&enumerate));
+		xrGetInstanceProcAddr(x.instance,"xrRequestDisplayRefreshRateFB",reinterpret_cast<PFN_xrVoidFunction *>(&request));
+		xrGetInstanceProcAddr(x.instance,"xrGetDisplayRefreshRateFB",reinterpret_cast<PFN_xrVoidFunction *>(&current));
+		std::vector<float> rates;
+		if(enumerate && XR_SUCCEEDED(enumerate(x.session,0,&offered,nullptr)) && offered>0) {
+			rates.resize(offered);
+			if(XR_FAILED(enumerate(x.session,offered,&offered,rates.data()))) offered=0;
+		}
+		asked=xrPerfRefreshChoice(rates.data(),std::min<uint32_t>(offered,uint32_t(rates.size())),x.perf.refresh);
+		refreshResult=request && asked>0 ? int(request(x.session,asked)):-1;
+		if(current) current(x.session,&now);
+	}
+#endif
+	XR_LOG("D0 perf scheduling (1 = not asked, 0 = accepted, below 0 = refused): thread=%d cpu level %d=%d gpu level %d=%d refresh %.0f Hz=%d (offered %u, now %.0f)",
+		threadResult,x.perf.cpuLevel,cpuResult,x.perf.gpuLevel,gpuResult,asked,refreshResult,unsigned(offered),now);
+}
+
 static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 {
 	// Loader init (Android): must precede every other xr call.
@@ -778,6 +833,22 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 #ifdef XR_META_performance_metrics
 	wantMetrics=hasExtension(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
 	if(wantMetrics)allExts.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+#endif
+	// GeneralsX @performance Hands 03/12/2026 Scheduling hints. Each is optional
+	// and each has its debug.gxperf.* switch (XrPerfSwitches.h); switched off,
+	// the extension is not even enabled.
+	bool wantThread=false,wantLevels=false,wantRefresh=false;
+#ifdef XR_KHR_android_thread_settings
+	wantThread=x.perf.thread && hasExtension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+	if(wantThread)allExts.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+#endif
+#ifdef XR_EXT_performance_settings
+	wantLevels=(x.perf.cpuLevel || x.perf.gpuLevel) && hasExtension(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+	if(wantLevels)allExts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+#endif
+#ifdef XR_FB_display_refresh_rate
+	wantRefresh=x.perf.refresh>0 && hasExtension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+	if(wantRefresh)allExts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
 #endif
 	XR_LOG("passthrough extension: %s", wantPassthrough ? "present" : "MISSING (opaque fallback)");
 	XR_LOG("Meta native keyboard extensions: %s",wantKeyboard ? "present":"MISSING");
@@ -876,6 +947,7 @@ static bool initXr(XrHello &x, JavaVM *vm, jobject activity)
 	}
 	sci.systemId = systemId;
 	XR_CHECK(xrCreateSession(x.instance, &sci, &x.session), "xrCreateSession");
+	xrPerfScheduling(x,wantThread,wantLevels,wantRefresh);
 
 	XrReferenceSpaceCreateInfo rsci = { XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr };
 	rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -1090,6 +1162,17 @@ static void pollEvents(XrHello &x, bool &quit)
 			}
 		} else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
 			quit = true;
+#ifdef XR_EXT_performance_settings
+		} else if (ev.type == XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT) {
+			// The runtime's own view of the load (thermal or frame-time pressure).
+			const auto *perf = reinterpret_cast<const XrEventDataPerfSettingsEXT *>(&ev);
+			XR_LOG("D0 perf notice: domain=%d sub=%d level %d -> %d",int(perf->domain),int(perf->subDomain),int(perf->fromLevel),int(perf->toLevel));
+#endif
+#ifdef XR_FB_display_refresh_rate
+		} else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+			const auto *rate = reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB *>(&ev);
+			XR_LOG("D0 perf display rate %.0f -> %.0f Hz",rate->fromDisplayRefreshRate,rate->toDisplayRefreshRate);
+#endif
 		} else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
 			const auto *change = reinterpret_cast<const XrEventDataReferenceSpaceChangePending *>(&ev);
 			if (change->session == x.session && change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
@@ -1382,10 +1465,15 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		xr_glBindFramebuffer(GL_FRAMEBUFFER, x.fbo);
 		xr_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 		xr_glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,x.panelDepth);
-		if (xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		// GeneralsX @perf XR 19/09/2026 (upstream a3fce66, here behind the hygiene
+		// switch) Each swapchain image is validated once, not in every eye of every
+		// frame. A failed image is not remembered, so it is tried again next frame.
+		if ((!x.perf.hygiene || tex != x.eyeValidatedTex[eye]) &&
+			xr_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
 			XR_LOGE("eye %d FBO incomplete (glerr 0x%x)", eye, xr_glGetError());
 			return false;
 		}
+		x.eyeValidatedTex[eye] = tex;
 		xr_glViewport(0, 0, (GLsizei)x.viewWidth, (GLsizei)x.viewHeight);
 		// Clear must ignore the game's scissor and color-write mask too.
 		xr_glDisable(GL_SCISSOR_TEST);
@@ -1748,6 +1836,80 @@ struct XrLoadingPresenter {
 	}
 };
 
+// GeneralsX @feature Hands 03/12/2026 Benchmark seat: replace the tracked
+// views with a seated player looking at the board, so a run does not depend
+// on how the idle headset happens to lie or on the room's lighting. The
+// headset's own field of view is kept.
+static void xrBenchViews(XrHello &x,XrView *views,XrViewState &viewState,uint32_t &viewCount) {
+	for(int eye=0;eye<2;++eye) {
+		const auto &f=views[eye].fov;
+		const bool sane=viewCount==2 && std::isfinite(f.angleLeft+f.angleRight+f.angleUp+f.angleDown) &&
+			f.angleRight-f.angleLeft>.5f && f.angleUp-f.angleDown>.5f;
+		if(sane) x.benchFov[eye]=f;
+		// Typical Quest 3 values, until the runtime reports its own.
+		else if(!x.benchFovKnown) x.benchFov[eye]=eye==0 ? XrFovf{-.94f,.70f,.77f,-.94f}:XrFovf{-.70f,.94f,.77f,-.94f};
+	}
+	x.benchFovKnown=true;
+	// The workspace is laid out from the first (level) pose; from then on the
+	// seat looks at the middle of the board.
+	XrPosef eyes[2];
+	const XrVector3f target=x.surfaces[1].pose.position;
+	xrBenchSeat(kXrBenchHead,x.anchorKnown ? &target:nullptr,eyes);
+	for(int eye=0;eye<2;++eye) {
+		views[eye].type=XR_TYPE_VIEW;views[eye].next=nullptr;
+		views[eye].pose=eyes[eye];views[eye].fov=x.benchFov[eye];
+	}
+	viewCount=2;x.lastLocateResult=XR_SUCCESS;
+	viewState.viewStateFlags=XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT |
+		XR_VIEW_STATE_POSITION_TRACKED_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
+}
+// Once per rendered frame: samples the measured window and reports each
+// change of phase as a "B1" line for the script on the PC.
+static void xrBenchFrame(XrHello &x,double nowMs,double waitMs,double engineMs,double eyesMs,double periodMs) {
+	const double interval=x.benchLastFrame>0 ? nowMs-x.benchLastFrame:-1;
+	x.benchLastFrame=nowMs;
+	const XrBenchPhase phase=XrGameBoot_BenchPhase();
+	const unsigned logicFrame=XrGameBoot_LogicFrame();
+	const unsigned long long draws=XrGameBoot_DrawTotal();
+	auto &stats=x.benchStats;
+	if(phase==XrBenchPhase::Measure) {
+		if(!stats.open) {stats.begin(nowMs,logicFrame,draws);x.benchFlat=0;XrGameBoot_DeferredBinds(&x.benchBinds[0],&x.benchBinds[1]);}
+		else {
+			const auto &r=x.diag.runtime;
+			stats.add(nowMs,interval,periodMs,engineMs,eyesMs,waitMs,r.appGpuMs,r.appCpuMs,r.gpuPercent,r.cpuPercent,logicFrame,draws);
+			if(!x.stereoVisible) ++x.benchFlat;
+		}
+	}
+	// A few frames after the window, with the match held: the picture check.
+	if(x.benchDumpIn>0 && --x.benchDumpIn==0) {
+		const bool ok=x.stereoVisible && XrGameBoot_BenchDump();
+		XR_LOG("B1 picture %s lf=%u",ok ? "written":"UNAVAILABLE",logicFrame);
+	}
+	if(phase==x.benchPhase) return;
+	const XrBenchPhase before=x.benchPhase;
+	x.benchPhase=phase;
+	XR_LOG("B1 phase=%s lf=%u %s",xrBenchPhaseName(phase),logicFrame,XrGameBoot_BenchScene());
+	if(phase==XrBenchPhase::Measure) {
+		int width=0,height=0;xrStereoExtent(x.viewWidth,x.viewHeight,width,height,x.layout.resolutionTier);
+		XR_LOG("B1 scene eye=%dx%d tier=%d zoom=%.2f coverage=%.3f board=%.2fm stereo=%d multiview=%d pose=%d",width,height,
+			x.layout.resolutionTier,x.worldZoom,xrMapCoverage(x.worldZoom,x.surfaces[1].width),x.surfaces[1].width,
+			int(x.stereoVisible),int(XrGameBoot_StereoMultiview()),x.bench.pose);
+	}
+	if(phase==XrBenchPhase::Failed) XR_LOG("B1 failed lf=%u reason=%s",logicFrame,XrGameBoot_BenchError());
+	if(phase!=XrBenchPhase::Done) return;
+	x.benchDumpIn=4;
+	if(before!=XrBenchPhase::Measure || !stats.open) {XR_LOG("B1 done lf=%u frames=0 (no window measured)",logicFrame);return;}
+	stats.open=false;
+	const auto s=stats.summary();
+	// saved/made = flat-framebuffer return trips per frame the world pass
+	// avoided / still had to make (debug.gxperf.lazy_fbo).
+	unsigned binds[2]={};XrGameBoot_DeferredBinds(&binds[0],&binds[1]);
+	const double perFrame=s.frames ? 1.0/s.frames:0;
+	XR_LOG("B1 done lf=%u..%u frames=%u secs=%.2f fps=%.2f frame=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.1f stale=%u game=%.2f eyes=%.2f wait=%.2f gpu=%.2f cpu=%.2f gpuPct=%.0f cpuPct=%.0f tick=%.2f draws=%.1f flat=%u saved=%.1f made=%.1f",
+		stats.startFrame,stats.endFrame,s.frames,s.seconds,s.fps,s.mean,s.p50,s.p95,s.p99,s.worst,s.stale,s.engine,s.eyes,s.wait,
+		s.gpu,s.cpu,s.gpuLoad,s.cpuLoad,s.tick,s.draws,x.benchFlat,(binds[0]-x.benchBinds[0])*perFrame,(binds[1]-x.benchBinds[1])*perFrame);
+}
+
 static void runLoop(XrHello &x)
 {
 	XR_LOG("P12 GPU timer: %s (optional, measurements off initially)",g_xrVk.active ? "unavailable (it would time OpenGL ES, and the work is done by Vulkan)":
@@ -1848,6 +2010,7 @@ static void runLoop(XrHello &x)
 			uint32_t viewCount = 0;
 			x.lastLocateResult = xrLocateViews(x.session, &locateInfo, &viewState,
 				2, &viewCount, views);
+			if(x.bench.active() && x.bench.pose) xrBenchViews(x,views,viewState,viewCount);
 			x.lastViewCount = viewCount;
 				if (XR_SUCCEEDED(x.lastLocateResult) && viewCount == 2 &&
 				    xrTrackedViews(viewState.viewStateFlags)) {
@@ -1926,6 +2089,7 @@ static void runLoop(XrHello &x)
 					if(controls.rayHidden) x.rayVisible=false;
 					// GeneralsX @feature Codex 13/09/2026 Locate before rendering:
 					// captured geometry and compositor submission use the SAME eye poses.
+					if(x.bench.zoom>0) x.worldZoom=x.bench.zoom; // The benchmark holds its zoom.
 					XrWorldFrame world;world.enabled=x.stereoWorld;world.board=x.surfaces[1];
 					xrStereoExtent(x.viewWidth,x.viewHeight,world.width,world.height,x.layout.resolutionTier);
 					world.coverage=xrMapCoverage(x.worldZoom,x.surfaces[1].width);
@@ -2078,6 +2242,11 @@ static void runLoop(XrHello &x)
 				perfEyes=xrPerfNow()-perfEyeStart;
 				if(!ok)perfMeasured=false;
 				x.diag.perf.work(perfEngine,perfEyes,x.diag.handsMs,x.diag.hudMs);
+				if(x.gameBooted) {
+					x.diag.perf.counters(perfFrameStart+perfWait,XrGameBoot_LogicFrame(),XrGameBoot_DrawTotal());
+					if(x.bench.active()) xrBenchFrame(x,perfFrameStart+perfWait,perfWait,perfEngine,perfEyes,
+						double(frameState.predictedDisplayPeriod)*1e-6);
+				}
 				// The quad rebound program/VAO/FBO behind the pipeline's
 				// back -- drop its GL caches before the next game frame.
 				if (x.gameBooted && ok)
@@ -2307,6 +2476,15 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 	if(env->ExceptionCheck()) {env->ExceptionClear();x.panelPainter=nullptr;}
 	x.voiceClass=env->FindClass("com/generalsx/zerohour/LanVoiceChat");
 	if(env->ExceptionCheck()) {env->ExceptionClear();x.voiceClass=nullptr;}
+	// GeneralsX @performance Hands 03/12/2026 Switches first: the XR session
+	// and the engine both read them while they start.
+	const auto property=[](const char *name,char *value,size_t size) {
+		char text[PROP_VALUE_MAX]={};
+		if(__system_property_get(name,text)<=0) return false;
+		snprintf(value,size,"%s",text);return true;
+	};
+	x.perf=xrPerfRead(property);
+	XrGameBoot_SetPerf(x.perf);
 	if (initXr(x, vm, activityRef)) {
 		// Phase 1.0: boot the game on the XR thread (same thread, same
 		// GL context as the loop below). Synchronous and slow (~a
@@ -2324,9 +2502,10 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		x.diag.variant=xrBuildVariant(package.c_str());
 		if(xrBuildVariantGhostDefaults(x.diag.variant)) {x.layout.handVisual=1;x.layout.diagnostics=1;}
 		const bool handSettings=x.layout.loadHandSettings(XrGameBoot_HandSettingsPath());
-		XR_LOG("D0 build %s (%s, CI run %d): hands=%d visual=%d diagnostics=%d (%s)",xrBuildVariantTitle(x.diag.variant),
+		char perfText[192];xrPerfDescribe(x.perf,perfText,sizeof(perfText));
+		XR_LOG("D0 build %s (%s, CI run %d): hands=%d visual=%d diagnostics=%d (%s) perf=%s",xrBuildVariantTitle(x.diag.variant),
 			package.c_str(),XrGameBoot_BuildNumber(),x.layout.handInput,x.layout.handVisual,x.layout.diagnostics,
-			handSettings ? "saved":"defaults");
+			handSettings ? "saved":"defaults",perfText);
 		x.layout.initializeLanguage(restored,initialLanguage);
 		// Versioned requested adjustments run once, retaining other custom choices.
 		const bool upgraded=x.layout.upgradeDefaults();
@@ -2337,6 +2516,16 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		x.layoutDirty=upgraded || !restored;
 		g_xrLanguage=x.layout.language;
 		x.worldZoom=x.layout.worldZoom;
+		// GeneralsX @feature Hands 03/12/2026 Benchmark settings come from system
+		// properties and apply to this run only (saveLayout skips bench runs).
+		if(x.gameBooted) x.bench=xrBenchRead(property);
+		if(x.bench.active()) {
+			if(x.bench.tier>=0) x.layout.resolutionTier=x.bench.tier;
+			if(x.bench.zoom>0) x.worldZoom=x.bench.zoom;
+			XrGameBoot_BenchConfigure(x.bench);
+			XR_LOG("B0 bench replay=%s pose=%d zoom=%.2f tier=%d from=%d frames=%d look=%d",x.bench.replay,x.bench.pose,
+				x.bench.zoom,x.bench.tier,x.bench.from,x.bench.frames,x.bench.look);
+		}
 		XR_LOG("P20 display: free-standing session geometry; preferences=%s",restored ? "restored/migrated":"defaults");
 		if (x.gameBooted && !buildQuadResources(x)) {
 			XR_LOGE("quad build failed, shutting engine down for triangle fallback");

@@ -426,6 +426,9 @@ public:
 	}
 	bool xrStereoMultiview() const override { return m_real->xrStereoMultiview(); }
 	bool xrStereoAtlas() const override { return m_real->xrStereoAtlas(); }
+	bool dumpXRStereo(const char *prefix) override { return m_real->dumpXRStereo(prefix); }
+	void setXRPerf(unsigned switches) override { m_real->setXRPerf(switches); }
+	unsigned long long drawTotal() const override { return m_real->drawTotal(); }
 	void drawXRDecorations(const float *vertices, int count) override
 	{
 		if (m_file && vertices && count > 0) {

@@ -130,6 +130,9 @@ public:
 	GLuint xrUITexture() const { return m_xrUITex; }
 	bool beginXRStereo(int width,int height,const float *left,const float *right,const float *board,float aspect,const float *camera,bool atlas,bool multiview=false);
 	void endXRStereo();
+	bool dumpXRStereo(const char *prefix);
+	void setXRPerf(unsigned switches) { m_xrPerf=switches; }
+	unsigned long long drawTotal() const;
 	void drawXRDecorations(const float *vertices,int count);
 	void drawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength);
 	GLuint xrStereoTexture(int eye) const { return eye>=0 && eye<2 && m_xrStereoReady ? m_xrStereoTex[(m_xrStereoAtlas || m_xrStereoMultiview) ? 0:eye]:0; }
@@ -525,6 +528,8 @@ private:
 	bool m_xrSplitRequested=false, m_xrUI=false, m_xrSplitReady=false;
 	bool m_xrWorldSnapshotValid=false;
 	GXWorldElision m_xrElision;
+	unsigned m_xrPerf=0; // D3D8GLES_XRPERF_* switches
+	uint64_t m_xrConstStamp=1; // advances with every world pass and every cache reset
 	GLuint m_xrWorldFBO=0, m_xrWorldTex=0, m_xrUITex=0;
 	bool m_xrStereoActive=false,m_xrStereoReady=false;
 	bool m_xrStereoSeen=false,m_xrStereoCoverage=false;
@@ -535,6 +540,7 @@ private:
 	unsigned m_xrStereoProbeWait=0;
 	GLuint m_xrStereoFBO[2]={},m_xrStereoTex[2]={},m_xrStereoDepth[2]={};
 	GLuint m_xrDecorProgram=0,m_xrDecorVAO=0,m_xrDecorVBO=0;
+	GLint m_xrDecorEyeLoc=-1,m_xrDecorBoardLoc=-1,m_xrDecorAspectLoc=-1;
 	GLuint m_xrHandShadowProgram=0,m_xrHandShadowVAO=0,m_xrHandShadowVBO=0;
 	int m_xrStereoW=0,m_xrStereoH=0;
 	unsigned m_xrStereoDraws=0;

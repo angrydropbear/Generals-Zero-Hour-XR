@@ -2290,6 +2290,9 @@ extern "C" void d3d8gles_ConfigureXRMultiview(void *(*resolver)(const char *)) {
 extern "C" bool d3d8gles_XRStereoMultiview() {return GXPipeline::get()->xrStereoMultiview();}
 extern "C" bool d3d8gles_XRStereoAtlas() { return GXPipeline::get()->xrStereoAtlas(); }
 extern "C" void d3d8gles_EndXRStereo() { GXPipeline::get()->endXRStereo(); }
+extern "C" bool d3d8gles_DumpXRStereo(const char *prefix) { return GXPipeline::get()->dumpXRStereo(prefix); }
+extern "C" void d3d8gles_SetXRPerf(unsigned switches) { GXPipeline::get()->setXRPerf(switches); }
+extern "C" unsigned long long d3d8gles_DrawTotal() { return GXPipeline::get()->drawTotal(); }
 extern "C" void d3d8gles_DrawXRDecorations(const float *vertices,int count) {GXPipeline::get()->drawXRDecorations(vertices,count);}
 extern "C" void d3d8gles_DrawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength) {GXPipeline::get()->drawXRHandShadow(xyz,count,capA,capB,capCount,metre,strength);}
 extern "C" unsigned int d3d8gles_XRStereoTexture(int eye) { return (unsigned int)GXPipeline::get()->imageHandle(GXImage::Stereo,eye); }

@@ -133,6 +133,26 @@ extern "C" void d3d8gles_SetShroudTexture(IDirect3DBaseTexture8 *texture,const f
 extern "C" int d3d8gles_ShroudFoldAvailable();
 extern "C" void d3d8gles_SetShroudFold(int active);
 extern "C" unsigned d3d8gles_XROrdinarySkipped();
+// GeneralsX @feature Hands 03/12/2026 Draw calls issued since start (running total).
+extern "C" unsigned long long d3d8gles_DrawTotal();
+// Benchmark picture check: writes <prefix>0.ppm and <prefix>1.ppm from the
+// stereo world target. Slow; call it outside any measured stretch.
+extern "C" bool d3d8gles_DumpXRStereo(const char *prefix);
+// GeneralsX @performance Hands 03/12/2026 Run-time switches for the stereo
+// world pass (debug.gxperf.*, read once at startup by the XR host). All off
+// is the behaviour before 03/12/2026.
+enum : unsigned {
+	D3D8GLES_XRPERF_LAZY_FBO=1, // leave the stereo framebuffer bound between world draws
+	D3D8GLES_XRPERF_LAZY_PROGRAM=2, // no flat program for a world draw whose flat copy is omitted
+	D3D8GLES_XRPERF_FRAME_CONSTANTS=4, // camera/board/eye uniforms once per program per pass
+	D3D8GLES_XRPERF_MV_CLEAR=8, // clear both eye layers through the multiview framebuffer
+	D3D8GLES_XRPERF_HYGIENE=16, // poll glGetError every 30th frame
+};
+extern "C" void d3d8gles_SetXRPerf(unsigned switches);
+// The owed flat-framebuffer bind (XRDeferredTarget.h), kept by the GL call layer.
+extern "C" void d3d8gles_DeferFramebuffer(unsigned flat,unsigned stereo);
+extern "C" void d3d8gles_SettleFramebuffer();
+extern "C" void d3d8gles_DeferredFramebufferCounts(unsigned *avoided,unsigned *issued);
 extern "C" bool d3d8gles_BeginXRUI(bool elideWorldCopy=false);
 extern "C" bool d3d8gles_XRSplitReady();
 extern "C" unsigned int d3d8gles_GetXRWorldTexture();

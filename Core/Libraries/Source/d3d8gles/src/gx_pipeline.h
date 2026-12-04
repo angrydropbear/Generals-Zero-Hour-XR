@@ -159,6 +159,15 @@ public:
 	virtual void endXRStereo() = 0;
 	virtual bool xrStereoMultiview() const = 0;
 	virtual bool xrStereoAtlas() const = 0;
+	// GeneralsX @feature Vulkan 04/12/2026 What the unattended benchmark
+	// (merged from hands) asks of a backend. dumpXRStereo: both eyes of the
+	// world target to <prefix>0.ppm and <prefix>1.ppm, top row first; slow,
+	// never inside a measured stretch. setXRPerf: the D3D8GLES_XRPERF_*
+	// switches, which only mean something to a backend that has those paths.
+	// drawTotal: draw calls since start, never reset.
+	virtual bool dumpXRStereo(const char *prefix) = 0;
+	virtual void setXRPerf(unsigned switches) = 0;
+	virtual unsigned long long drawTotal() const = 0;
 	virtual void drawXRDecorations(const float *vertices, int count) = 0;
 	virtual void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB,
 	                              int capCount, float metre, float strength) = 0;

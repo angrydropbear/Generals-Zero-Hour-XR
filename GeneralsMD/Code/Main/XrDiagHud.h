@@ -20,6 +20,10 @@ struct XrDiagHud {
 	double nextPaint=0,nextLog=0,handsMs=0,hudMs=0;
 	unsigned frames=0;
 	bool metricsAvailable=false,metricsOn=false,metricsLogged=false;
+	// The compositor's dropped-frame counter is a running total; the log line
+	// reports the change since the line before. logEveryMs is shortened by the
+	// benchmark.
+	float droppedLogged=-1;double logEveryMs=5000;
 #ifdef XR_META_performance_metrics
 	enum {kAppCpu,kAppGpu,kCompositorCpu,kCompositorGpu,kDropped,kCpuAverage,kCpuWorst,kGpuLoad,kCounters};
 	XrPath counter[kCounters]={};
@@ -87,8 +91,8 @@ struct XrDiagHud {
 			else if(c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META) value=float(c.uintValue);
 			else return -1.0f;
 			units[index]=int(c.counterUnit);values[index]=value;
-			// The specification reports percentages as 0..1.
-			if(c.counterUnit==XR_PERFORMANCE_METRICS_COUNTER_UNIT_PERCENTAGE_META) value*=100;
+			// Percentages arrive as 0..100 on this runtime (measured 03/12/2026:
+			// cpuAvg=26.9, unit 1), so they are shown as they come.
 			return std::isfinite(value) ? value:-1.0f;
 		};
 		runtime.appCpuMs=read(kAppCpu);runtime.appGpuMs=read(kAppGpu);

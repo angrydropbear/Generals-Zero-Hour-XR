@@ -10,6 +10,8 @@ static void saveLayout(XrHello &x)
 	// GeneralsX @bugfix Codex 14/09/2026 Never persist poses in an unknown
 	// room reference; closing recovery must not overwrite the last good layout.
 	if (!x.anchorKnown || !x.layoutDirty || x.roomPoseLost) return;
+	// A benchmark run overrides zoom and resolution for itself only.
+	if (x.bench.active()) return;
 	x.layout.worldZoom=x.worldZoom;
 	for (int i=0;i<3;++i) {
 		x.layout.relative[i]=x.surfaces[i];

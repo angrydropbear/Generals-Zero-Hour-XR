@@ -571,6 +571,12 @@ public:
 	void endXRStereo() override;
 	bool xrStereoMultiview() const override { return m_eyeColor.image != VK_NULL_HANDLE; }
 	bool xrStereoAtlas() const override { return false; }
+	bool dumpXRStereo(const char *prefix) override;
+	// The stereo-pass switches belong to the OpenGL ES backend's own paths
+	// (which framebuffer stays bound, when uniforms are sent); nothing here
+	// has an equivalent to switch.
+	void setXRPerf(unsigned) override {}
+	unsigned long long drawTotal() const override { return m_drawTotal; }
 	// The backend's own draws into the eye images, after the world is in them.
 	void drawXRDecorations(const float *vertices, int count) override;
 	void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB, int capCount, float metre,
@@ -838,6 +844,7 @@ private:
 	unsigned m_notYetCalls = 0;
 	unsigned m_frame = 0;
 	unsigned m_draws = 0;
+	unsigned long long m_drawTotal = 0; // the same count, for readers outside (drawTotal)
 	unsigned m_statsFrame = 0, m_statsDraws = 0; // as of the last statistics line
 
 	PFN_vkCmdPushDescriptorSetKHR m_pushDescriptorSet = nullptr;
@@ -3637,6 +3644,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 			laps.mark(kLapCommands);
 			m_ops.reused++;
 			m_draws++;
+			m_drawTotal++;
 			return;
 		}
 	}
@@ -3789,6 +3797,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		laps.mark(kLapCommands);
 	}
 	m_draws++;
+	m_drawTotal++;
 
 	// For the draw after this one, if nothing but its place and its buffers
 	// differs. Only when every texture the shader reads was found: a draw
@@ -3979,6 +3988,38 @@ void GXVkPipeline::writeCapture()
 	if (readXRImage(GXImage::Stereo, 1, rgba, width, height)) writePPM("gxvk_capture_world1", rgba, width, height);
 	if (m_xrSplitReady && readXRImage(GXImage::UI, 0, rgba, width, height)) writePPM("gxvk_capture_ui", rgba, width, height);
 	m_hostCaptureDue = 2;
+}
+
+// GeneralsX @feature Vulkan 04/12/2026 The benchmark's picture check: what
+// each eye of the world target holds, as the OpenGL ES backend writes it
+// (colour times coverage, so the room's place comes out black). The images
+// here are top row first already. Waits for the GPU; never part of a
+// measured frame.
+bool GXVkPipeline::dumpXRStereo(const char *prefix)
+{
+	if (!prefix || !m_ready || m_eyeColor.image == VK_NULL_HANDLE) return false;
+	bool ok = true;
+	std::vector<uint8_t> rgba, row;
+	for (int eye = 0; eye < 2; eye++) {
+		int width = 0, height = 0;
+		const std::string path = std::string(prefix) + (eye ? "1.ppm" : "0.ppm");
+		FILE *file = readXRImage(GXImage::Stereo, eye, rgba, width, height) && width > 0 && height > 0 &&
+		             rgba.size() >= (size_t)width * height * 4 ? fopen(path.c_str(), "wb") : nullptr;
+		if (!file) {
+			gxvkLog("bench dump: eye %d could not be read or %s not written", eye, path.c_str());
+			ok = false;
+			continue;
+		}
+		fprintf(file, "P6\n%d %d\n255\n", width, height);
+		row.resize((size_t)width * 3);
+		for (int y = 0; y < height; y++) {
+			const uint8_t *from = rgba.data() + (size_t)y * width * 4;
+			for (int x = 0; x < width; x++) memcpy(&row[(size_t)x * 3], from + (size_t)x * 4, 3);
+			ok = fwrite(row.data(), 1, row.size(), file) == row.size() && ok;
+		}
+		ok = fclose(file) == 0 && ok;
+	}
+	return ok;
 }
 
 void GXVkPipeline::writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height)

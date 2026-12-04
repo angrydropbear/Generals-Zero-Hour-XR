@@ -18,6 +18,8 @@
 #include "XrEndgame.h"
 #include "XrLayers.h"
 #include "XrWorld.h"
+#include "XrBench.h"
+#include "XrPerfSwitches.h"
 #include <cstdint>
 #include <string>
 std::string XrGameBoot_HoverInfo(float x,float y);
@@ -158,6 +160,26 @@ void XrGameBoot_SpatialClick(bool cancel);
 unsigned int XrGameBoot_WorldTexture();
 unsigned int XrGameBoot_UITexture();
 void XrGameBoot_RoutePointer(int target); // 0 composed, 1 world, 2 windows
+
+// GeneralsX @feature Hands 03/12/2026 Running totals for the diagnostics
+// readout: the simulation's frame number and the draw calls issued so far.
+unsigned XrGameBoot_LogicFrame();
+unsigned long long XrGameBoot_DrawTotal();
+// Flat-framebuffer return trips the world pass saved / made (running totals).
+void XrGameBoot_DeferredBinds(unsigned *avoided,unsigned *issued);
+// GeneralsX @performance Hands 03/12/2026 Run-time switches (XrPerfSwitches.h).
+// Call before XrGameBoot_Init: the engine reads them while it starts.
+void XrGameBoot_SetPerf(const XrPerfSwitches &perf);
+// Unattended benchmark (XrBench.h). Configure once after boot; the engine
+// side then starts the replay, fast-forwards and reports its phase.
+void XrGameBoot_BenchConfigure(const XrBenchConfig &config);
+XrBenchPhase XrGameBoot_BenchPhase();
+const char *XrGameBoot_BenchError();
+// One line about the running replay for the log ("" before it starts).
+const char *XrGameBoot_BenchScene();
+// Writes both eyes of the world target to gx-bench-eye{0,1}.ppm in the app's
+// external files folder. Slow; only for the picture check after a window.
+bool XrGameBoot_BenchDump();
 
 // Current game frame texture (d3d8gles owned FBO), 0 until the first frame
 // has rendered. Bottom-up GL-native: sample with flipped V.

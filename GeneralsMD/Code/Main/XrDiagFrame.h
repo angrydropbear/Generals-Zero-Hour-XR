@@ -25,6 +25,8 @@ static void xrDiagReadProps(XrHello &x) {
 	d.up=prop("debug.gxdiag.y_cm",XrDiagHud::kUp*100,-60,60)*.01f;
 	d.ahead=prop("debug.gxdiag.dist_cm",XrDiagHud::kAhead*100,40,200)*.01f;
 	d.width=prop("debug.gxdiag.width_cm",XrDiagHud::kWidth*100,20,120)*.01f;
+	// The benchmark reads its numbers from the readout's log line.
+	if(x.bench.active()) {d.forced=1;d.logEveryMs=1000;}
 #else
 	(void)x;
 #endif
@@ -84,12 +86,15 @@ static void updateDiagnostics(XrHello &x,const XrView *views,const XrControllerS
 		if(started>=d.nextLog) {
 			// The same numbers for adb logcat -s gx-xr, when nobody can read
 			// them off the headset.
-			d.nextLog=started+5000;
+			d.nextLog=started+d.logEveryMs;
 			const auto &p=d.perf;
-			XR_LOG("D1 fps=%.1f/%.0f frame=%.1f max=%.1f stale=%u game=%.1f eyes=%.1f hands=%.2f hud=%.2f wait=%.1f gpu=%.1fms/%.0f%% cpu=%.1fms/%.0f%% drop=%.0f | source=%d board=%d(%s) down=%u tap=%u drag=%u atk=%u swipe=%u void=%u cancel=%u lostL=%u lostR=%u last=%s",
+			// drop = compositor frames dropped since the previous line / in total;
+			// lf = logic frame, tick = logic ticks per second, draws = per frame.
+			const float dropTotal=d.runtime.dropped,dropped=xrDiagSince(dropTotal,d.droppedLogged);
+			XR_LOG("D1 fps=%.1f/%.0f frame=%.1f max=%.1f stale=%u game=%.1f eyes=%.1f hands=%.2f hud=%.2f wait=%.1f gpu=%.1fms/%.0f%% cpu=%.1fms/%.0f%% drop=%.0f/%.0f lf=%u tick=%.1f draws=%.0f | source=%d board=%d(%s) down=%u tap=%u drag=%u atk=%u swipe=%u void=%u cancel=%u lostL=%u lostR=%u last=%s",
 				p.fps,p.periodMs>0 ? 1000/p.periodMs:0.0f,p.shown.frame,p.shown.frameMax,p.staleTotal,p.shown.engine,p.shown.eyes,
 				p.shown.hands,p.shown.hud,p.shown.wait,d.runtime.appGpuMs,d.runtime.gpuPercent,d.runtime.appCpuMs,d.runtime.cpuPercent,
-				d.runtime.dropped,info.source,int(h.boardLive),h.diag.block,h.diag.downs,h.diag.taps,h.diag.drags,h.diag.attackMoves,
+				dropped,dropTotal,XrGameBoot_LogicFrame(),p.tick,p.draws,info.source,int(h.boardLive),h.diag.block,h.diag.downs,h.diag.taps,h.diag.drags,h.diag.attackMoves,
 				h.diag.swipes,h.diag.voids,h.diag.cancels,h.diag.hand[0].lost,h.diag.hand[1].lost,h.diag.last[0] ? h.diag.last:"-");
 		}
 	}

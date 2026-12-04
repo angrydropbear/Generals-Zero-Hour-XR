@@ -52,6 +52,13 @@
         <meta-data
             android:name="com.oculus.ossplash.background"
             android:value="passthrough-contextual" />
+        <!-- GeneralsX @performance Hands 04/12/2026 Quest 3/3S: one CPU level
+             more, one GPU level less. The game thread is the bottleneck (game
+             about 15 ms of a 16 ms frame, GPU about 8 ms). Build-time only;
+             measured against the same build without it. -->
+        <meta-data
+            android:name="com.oculus.trade_cpu_for_gpu_amount"
+            android:value="-1" />
 
         <activity
             android:name="com.generalsx.zerohour.GeneralsZHActivity"

@@ -84,6 +84,7 @@
 #include "SDL3Device/GameClient/SDL3Keyboard.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/FPUControl.h"
+#include <chrono>
 // GeneralsX @feature Muse 16/09/2026 Read-only match-result queries.
 #include "Common/Recorder.h"
 #include "GameClient/CampaignManager.h"
@@ -126,6 +127,9 @@ static CriticalSection s_xrCritSec5;
 static D3D8GLES_XRConfig s_xrConfig;
 static bool s_booted = false;
 static std::string s_layoutPath;
+static std::string s_externalPath;
+static XrPerfSwitches s_perf;
+void XrGameBoot_SetPerf(const XrPerfSwitches &perf) { s_perf=perf; }
 static std::string s_textLanguagePath;
 static const char *s_languageNotice="XR sofort; Spieltexte nach Neustart (Sprachdateien nötig)";
 static const char *s_groupNotice="";
@@ -240,6 +244,7 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 		GXLOGE("no internal storage path -- cannot continue");
 		return false;
 	}
+	s_externalPath = externalPath;
 	s_legacyLayoutPath = internalPath + "/xr-layout-v1.cfg";
 	s_layoutPath = internalPath + "/xr-layout-v2.cfg";
 	// GeneralsX @feature Codex 14/09/2026 Honor the existing Setup text-only
@@ -418,6 +423,16 @@ bool XrGameBoot_Init(JNIEnv *env, jobject activity, void *eglDisplay, void *eglC
 	// the 2D loop): the XR compositor paces via xrWaitFrame, and a sleep
 	// inside executeSingleFrame would stall the XR frame loop.
 	TheFramePacer = new FramePacer();
+	// GeneralsX @performance Hands 03/12/2026 The simulation keeps its own 30
+	// ticks per second whatever the display rate. It used to tick once per
+	// rendered frame, so the match ran about 1.5 times too fast at 45 fps and
+	// paid for a simulation step in every frame. Only the logic time scale is
+	// switched on; the pacer's frame limit stays off (see the note above).
+	if(s_perf.logic30) {
+		TheFramePacer->setLogicTimeScaleFps(LOGICFRAMES_PER_SECOND);
+		TheFramePacer->enableLogicTimeScale(TRUE);
+	}
+	d3d8gles_SetXRPerf(xrPerfRendererBits(s_perf));
 	TheGameEngine = CreateGameEngine();
 	GXLOG("engine init starting (this takes ~a minute)...");
 	try {
@@ -449,12 +464,116 @@ void GX_XR_PresentLoadingFrame() {
 	if(GX_XR_OffscreenBoot && s_loadingPresenter)s_loadingPresenter(s_loadingContext);
 }
 
+// GeneralsX @feature Hands 03/12/2026 Unattended benchmark, engine side. The
+// decisions live in XrBench.h (host-tested); this only carries them out. All
+// of it is inert unless debug.gxbench.replay names a replay.
+static XrBenchConfig s_benchConfig;
+static XrBenchState s_bench;
+static char s_benchScene[200]="";
+static bool s_benchHeld=false;
+unsigned XrGameBoot_LogicFrame() { return s_booted && TheGameLogic ? TheGameLogic->getFrame() : 0; }
+unsigned long long XrGameBoot_DrawTotal() { return d3d8gles_DrawTotal(); }
+void XrGameBoot_DeferredBinds(unsigned *avoided,unsigned *issued) { d3d8gles_DeferredFramebufferCounts(avoided,issued); }
+void XrGameBoot_BenchConfigure(const XrBenchConfig &config) {
+	s_benchConfig=config;s_bench=XrBenchState{};s_benchScene[0]=0;s_benchHeld=false;
+}
+XrBenchPhase XrGameBoot_BenchPhase() { return s_bench.phase; }
+const char *XrGameBoot_BenchError() { return s_bench.error; }
+const char *XrGameBoot_BenchScene() { return s_benchScene; }
+bool XrGameBoot_BenchDump() {
+	if(!s_benchConfig.active() || s_externalPath.empty()) return false;
+	const std::string prefix=s_externalPath+"/gx-bench-eye";
+	const bool ok=d3d8gles_DumpXRStereo(prefix.c_str());
+	GXLOG("B1 dump %s -> %s{0,1}.ppm",ok ? "written":"FAILED",prefix.c_str());
+	return ok;
+}
+static double xrBenchNow() {
+	return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static int xrBenchObjects() {
+	int count=0;
+	for(Object *object=TheGameLogic->getFirstObject();object;object=object->getNextObject()) ++count;
+	return count;
+}
+// Centre the board on the busiest part of the match, preferring the recorded
+// player's own units, so every run of a window looks at the same heavy scene.
+static void xrBenchAim() {
+	if(!TheTacticalView || !TheTerrainLogic || !TheGameLogic) return;
+	Player *local=ThePlayerList ? ThePlayerList->getLocalPlayer():nullptr;
+	std::vector<XrBenchPoint> points;
+	for(Object *object=TheGameLogic->getFirstObject();object && points.size()<6000;object=object->getNextObject()) {
+		if(!object->getDrawable() || object->isEffectivelyDead() || object->isKindOf(KINDOF_PROJECTILE)) continue;
+		const Coord3D *p=object->getPosition();
+		points.push_back({p->x,p->y,local && object->getControllingPlayer()==local});
+	}
+	int neighbours=0;
+	const int best=xrBenchBusiest(points,300.0f,&neighbours);
+	if(best<0) {snprintf(s_benchScene,sizeof(s_benchScene),"aim=none objects=0");return;}
+	Coord3D target={points[best].x,points[best].y,0};
+	target.z=TheTerrainLogic->getGroundHeight(target.x,target.y);
+	TheTacticalView->lookAt(&target);
+	snprintf(s_benchScene,sizeof(s_benchScene),"aim=(%.0f,%.0f) near=%d objects=%d height=%.0f",target.x,target.y,
+		neighbours,int(points.size()),TheTacticalView->getHeightAboveGround());
+}
+static void xrBenchBeforeFrame() {
+	if(!s_benchConfig.active() || s_bench.finished() || !TheGameLogic || !TheRecorder || !TheGlobalData) return;
+	XrBenchInput in;
+	in.frame=TheGameLogic->getFrame();
+	in.inReplay=TheGameLogic->isInReplayGame();
+	in.loading=TheGameLogic->isLoadingMap() || TheGameLogic->isLoadingSave();
+	in.shellReady=TheShell && TheShell->isShellActive() && TheShell->top() && !in.inReplay && !in.loading &&
+		!TheGlobalData->m_playIntro && !TheGlobalData->m_afterIntro && !TheGlobalData->m_loadScreenRender &&
+		TheDisplay && !TheDisplay->isMoviePlaying();
+	// The replay pauses itself when its recorded checksums disagree with this
+	// simulation (Recorder CRC mismatch). Nobody is there to resume it: note it
+	// and carry on, so every run still replays the same commands.
+	const auto resume=[&] {
+		if(s_benchHeld || !TheGameLogic->isGamePaused() || !TheGameLogic->isInReplayGame()) return;
+		GXLOG("B1 note: the match paused itself at lf=%u (replay checksum mismatch=%d); resuming",
+			TheGameLogic->getFrame(),int(TheRecorder->sawCRCMismatch()));
+		TheGameLogic->setGamePaused(FALSE,FALSE,FALSE);
+	};
+	if(s_bench.phase==XrBenchPhase::Forward || s_bench.phase==XrBenchPhase::Settle || s_bench.phase==XrBenchPhase::Measure) resume();
+	const XrBenchPhase before=s_bench.phase;
+	const XrBenchAction action=xrBenchStep(s_bench,s_benchConfig,in);
+	if(action.start) {
+		// Exactly what the Replay menu does with the selected file.
+		if(!TheRecorder->playbackFile(AsciiString(s_benchConfig.replay))) s_bench.fail("the game refused the replay file");
+		else GXLOG("B1 replay %s accepted: %u logic frames (0 = length not written in the file)",s_benchConfig.replay,TheRecorder->getPlaybackFrameCount());
+	}
+	if(action.aim) xrBenchAim();
+	if(action.ticks>0 && TheMessageStream && TheGameClient) {
+		// Fast-forward: extra simulation ticks with no drawing, as the headless
+		// replay simulator runs them, for at most 40 ms per rendered frame.
+		const double stop=xrBenchNow()+40;
+		for(int tick=0;tick<action.ticks && xrBenchNow()<stop && TheGameLogic->isInReplayGame();++tick) {
+			TheMessageStream->propagateMessages();
+			TheGameLogic->UPDATE();
+			if(!TheFramePacer->isTimeFrozen()) TheGameClient->step();
+			TheGameClient->updateHeadless();
+			const unsigned frame=TheGameLogic->getFrame();
+			if(frame%900==0) GXLOG("B1 survey lf=%u objects=%d",frame,xrBenchObjects());
+			if(!TheGameLogic->isInReplayGame()) {GXLOG("B1 survey end lf=%u",frame);break;}
+			resume();
+		}
+	}
+	if(s_bench.phase==XrBenchPhase::Done && !s_benchHeld && TheGameLogic->isInReplayGame()) {
+		// Hold the match on the exact frame the window ended on (a paused game
+		// skips this frame's tick too), so the picture check sees the same
+		// scene in every configuration.
+		s_benchHeld=true;TheGameLogic->setGamePaused(TRUE,FALSE,FALSE);
+	}
+	if(s_bench.phase!=before) GXLOG("B1 engine phase %s -> %s lf=%u %s",xrBenchPhaseName(before),
+		xrBenchPhaseName(s_bench.phase),TheGameLogic->getFrame(),s_bench.error);
+}
+
 Bool XrGameBoot_Frame()
 {
 	if (!s_booted || TheGameEngine == nullptr) {
 		return FALSE;
 	}
 	try {
+		xrBenchBeforeFrame();
 		d3d8gles_BeginXRFrame(GX_XR_SplitUIAllowed(),s_worldFrame.enabled && s_worldFrame.elideWorldCopy);
 		// P8 preserve non-XR detail choices outside this frame.
 		extern bool GX_XR_WorldRequested();
@@ -540,6 +659,8 @@ bool XrGameBoot_CanStereoWorld() {
 	if(!TheGameLogic || !XrGameBoot_IsInteractiveGame()) return false;
 	const auto mode=TheGameLogic->getGameMode();
 	if(mode==GAME_SKIRMISH || mode==GAME_SINGLE_PLAYER)return true;
+	// The benchmark plays a recorded match on the tabletop; ordinary replays stay flat.
+	if(mode==GAME_REPLAY && s_benchConfig.active())return true;
 #if defined(__ANDROID__) && defined(GX_XR_LAN_PREVIEW) && GX_XR_LAN_PREVIEW
 	if(mode==GAME_LAN)return true;
 #endif
@@ -548,7 +669,7 @@ bool XrGameBoot_CanStereoWorld() {
 const char *XrGameBoot_PerformanceScene() {
 	if(!TheGameLogic)return "shell";
 	const auto mode=TheGameLogic->getGameMode();
-	return mode==GAME_SINGLE_PLAYER ? "campaign":mode==GAME_SKIRMISH ? "skirmish":"other";
+	return mode==GAME_SINGLE_PLAYER ? "campaign":mode==GAME_SKIRMISH ? "skirmish":mode==GAME_REPLAY ? "replay":"other";
 }
 // GeneralsX @feature Claude 29/09/2026 PLAN-027 LAN voice peers. Read-only view
 // of the LAN game's human slots; voice itself never enters lockstep.
@@ -1602,7 +1723,8 @@ bool XrGameBoot_CameraPreset(int preset)
 	return true;
 }
 
-int XrGameBoot_DefaultCameraPreset() { return s_hasCameraFavorite ? kXrCameraFavorite : 1; }
+// The benchmark always uses the standard camera, never a saved favourite.
+int XrGameBoot_DefaultCameraPreset() { return s_hasCameraFavorite && !s_benchConfig.active() ? kXrCameraFavorite : 1; }
 float XrGameBoot_CameraPitchDegrees() {
 	return XrGameBoot_IsInteractiveGame() && TheTacticalView ? TheTacticalView->getPitch()/kXrCameraRadians : 0;
 }
