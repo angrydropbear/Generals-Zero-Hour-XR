@@ -12,7 +12,9 @@
 #   --only A,B      only these scenes
 #   --set K=V       extra setting for every scene; repeatable. "perf.x=0" sets
 #                   debug.gxperf.x, "vk.x=..." sets debug.gxvk.x (the Vulkan
-#                   branch's own: vk.backend=vulkan picks the renderer),
+#                   branch's own: vk.backend=vulkan picks the renderer; every
+#                   debug.gxvk.* property is emptied before and after a run,
+#                   so a run's renderer is always the one its settings say),
 #                   anything else sets debug.gxbench.<K>
 #   --label TEXT    stored with the series (what this build or switch set is)
 #   --report-only   rebuild the tables from the logs already on disk
@@ -30,7 +32,9 @@
 set -u
 
 ADB="${ADB:-/c/Program Files (x86)/Touch Portal/plugins/adb/platform-tools/adb.exe}"
-PKG="${GX_PERF_PKG:-com.generalsx.zerohour.xr.ghost}"
+# GeneralsX @feature Vulkan 04/12/2026 On this branch CI builds the Vulkan app
+# only, and that is the only app this script may start or stop here.
+PKG="${GX_PERF_PKG:-com.generalsx.zerohour.xr.vulkan}"
 OUT_ROOT="${GX_PERF_OUT:-/e/zh-xr-apk/perf}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CONF="$HERE/quest-perf-bench.conf"
