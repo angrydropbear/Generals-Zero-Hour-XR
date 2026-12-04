@@ -175,7 +175,11 @@ run_one() {
 		return 1;;
 	esac
 	adb logcat -c
-	adb logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I gx-xr-hello:I VrApi:I IStateMachineRecordKeeper:I >"$log" 2>&1 &
+	# GeneralsX @bugfix Vulkan 04/12/2026 The program itself, not the adb
+	# function: in the background a function runs in a shell of its own, and
+	# ending that shell leaves the reader under it running and writing the
+	# next runs' lines into this run's log.
+	"$ADB" logcat -v time -s gx-xr:I gx-xr-boot:I gx-perf-draws:I gx-xr-hello:I VrApi:I IStateMachineRecordKeeper:I >"$log" 2>&1 &
 	LOGCAT_PID=$!
 	adb shell "monkey -p $PKG -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1
 	say "$name run $run started:$settings (battery $before C)"
@@ -246,9 +250,14 @@ report() {
 	echo "scene,run,window,$(echo $keys | tr ' ' ','),dropped,cpuLevel,gpuLevel,eye,tier,zoom,coverage,stereo,multiview,tempBefore,tempAfter,switches,build,settings" >"$csv"
 	for log in "$OUT"/*-r[0-9]*.log; do
 		[ -f "$log" ] || continue
+		# GeneralsX @bugfix Vulkan 04/12/2026 Not the app's own log of a run, and
+		# nothing after a run's result line: a log that kept growing must not
+		# report a later run's numbers as its own.
+		case "$log" in *.stderr.log) continue;; esac
 		meta="${log%.log}.meta"
 		awk -v keys="$keys" -v metafile="$meta" '
 			BEGIN { while((getline line < metafile)>0) { i=index(line,"="); m[substr(line,1,i-1)]=substr(line,i+1) } }
+			done { next }
 			function fields(text,into,   n,i,parts,eq) { n=split(text,parts," "); for(i=1;i<=n;++i) { eq=index(parts[i],"="); if(eq) into[substr(parts[i],1,eq-1)]=substr(parts[i],eq+1) } }
 			/ D0 build / { build=$0; sub(/.* D0 build /,"",build); sub(/:.*/,"",build); sw=$0; if(sw ~ /perf=/) { sub(/.*perf=/,"",sw); sub(/[ )].*/,"",sw) } else sw=""; gsub(/,/,";",build); gsub(/,/,";",sw) }
 			/ B1 scene / { text=$0; sub(/.* B1 scene /,"",text); fields(text,s) }
