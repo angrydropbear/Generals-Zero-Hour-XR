@@ -51,6 +51,7 @@
 #include "XRHandShadowShader.h" // GX_XR_HAND_SHADOW_CAPSULES
 #include "gxvk_host.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -547,6 +548,7 @@ public:
 	// if that image is not available now (the same rule the host will see).
 	bool readXRImage(GXImage which, int eye, std::vector<uint8_t> &rgba, int &width, int &height);
 	unsigned notYetCalls() const { return m_notYetCalls; }
+	unsigned gpuWaits() const { return m_waitsEver; }
 	// <name>.ppm in the app's own files folder. Needs no device.
 	void writePPM(const char *name, const std::vector<uint8_t> &rgba, int width, int height);
 	// How many allocations of device memory are held (for the rig).
@@ -707,7 +709,12 @@ private:
 	VkFormat pickDepthStencilFormat() const;
 
 	bool beginCommands();          // start recording this frame's command buffer if it is not open
-	bool submitAndWait();          // end the pass and the buffer, submit, block until the GPU is done
+	bool submit();                 // end the pass and the buffers and hand them to the GPU, without waiting
+	bool waitForGpu();             // block until the GPU is done with everything handed over
+	bool submitAndWait();          // both: to read a result back, or before destroying what commands may name
+	void settleIfDue();            // the one wait a frame, taken by the first thing the next frame records or writes
+	VkCommandBuffer freshCommands();
+	VkFence freshFence();
 	void beginPass();              // open a rendering pass on the current target, keeping its contents
 	void endPass();
 	void transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to);
@@ -810,7 +817,35 @@ private:
 	unsigned m_pipelinesMade = 0, m_pipelinesSaved = 0, m_pipelineSaveFrame = 0;
 	std::vector<GXVkBuffer *> m_retired;
 	std::vector<GXVkTexture *> m_retiredTextures;
+	// Counts the waits for the GPU (waitForGpu), not the submissions: a buffer
+	// or texture whose usedSubmit equals it may still be read by commands that
+	// are recorded or that the GPU is running.
 	unsigned m_submitSerial = 1;
+
+	// What the GPU may still be working on. A frame is handed over in several
+	// submissions (the game's commands at present, then each eye the host
+	// draws) and none of them is waited for there. The wait comes once, when
+	// the next frame starts recording or writing, by which time the GPU has
+	// usually finished: the game's logic and the runtime's frame wait lie in
+	// between. Until then the streaming buffers only grow and nothing retired
+	// is destroyed.
+	struct Submission {
+		VkFence fence = VK_NULL_HANDLE;
+		VkCommandBuffer buffers[3]{};
+		uint32_t count = 0;
+	};
+	std::vector<Submission> m_inFlight;
+	std::vector<VkCommandBuffer> m_freeCommands;
+	std::vector<VkFence> m_freeFences;
+	static constexpr size_t kMostInFlight = 8;
+	bool m_settleDue = false;
+	// While the host starts a recording of its own: it draws what the game
+	// has just handed over, so the wait is not taken there.
+	bool m_hostRecording = false;
+	unsigned m_hostEyesInFlight = 0;
+	uint64_t m_waitNanos = 0; // spent in waitForGpu since the last statistics line
+	unsigned m_waits = 0;
+	unsigned m_waitsEver = 0;
 
 	// Texture uploads are recorded apart from the draws and submitted ahead
 	// of them, so an upload in the middle of a frame never splits a pass.
@@ -863,7 +898,6 @@ private:
 	VkQueue m_queue = VK_NULL_HANDLE;
 	VkCommandPool m_pool = VK_NULL_HANDLE;
 	VkCommandBuffer m_cmd = VK_NULL_HANDLE;
-	VkFence m_fence = VK_NULL_HANDLE;
 	bool m_recording = false;
 	bool m_inPass = false;
 
@@ -1181,10 +1215,8 @@ bool GXVkPipeline::createDevice()
 	m_cmd = buffers[0];
 	m_uploadCmd = buffers[1];
 	m_eyeCmd = buffers[2];
-
-	VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	m_deviceReady = gxvkOk(vkCreateFence(m_device, &fence, nullptr, &m_fence), "vkCreateFence");
-	return m_deviceReady;
+	m_deviceReady = true;
+	return true;
 }
 
 bool GXVkPipeline::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wanted, uint32_t &index) const
@@ -1404,7 +1436,7 @@ void GXVkPipeline::resize(int backbufferWidth, int backbufferHeight)
 {
 	if (!m_ready || backbufferWidth <= 0 || backbufferHeight <= 0) return;
 	if ((uint32_t)backbufferWidth == m_backColor.width && (uint32_t)backbufferHeight == m_backColor.height) return;
-	if (m_recording) submitAndWait();
+	submitAndWait(); // nothing recorded or running may still name the old images
 	destroyBackbuffer();
 	m_ready = createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight);
 }
@@ -1416,6 +1448,7 @@ void GXVkPipeline::resize(int backbufferWidth, int backbufferHeight)
 bool GXVkPipeline::beginCommands()
 {
 	if (m_recording) return true;
+	settleIfDue();
 	VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	if (!gxvkOk(vkBeginCommandBuffer(m_cmd, &begin), "vkBeginCommandBuffer")) return false;
@@ -1424,42 +1457,126 @@ bool GXVkPipeline::beginCommands()
 	return true;
 }
 
-bool GXVkPipeline::submitAndWait()
+VkCommandBuffer GXVkPipeline::freshCommands()
+{
+	if (!m_freeCommands.empty()) {
+		const VkCommandBuffer commands = m_freeCommands.back();
+		m_freeCommands.pop_back();
+		return commands;
+	}
+	VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+	alloc.commandPool = m_pool;
+	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	alloc.commandBufferCount = 1;
+	VkCommandBuffer commands = VK_NULL_HANDLE;
+	return gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, &commands), "vkAllocateCommandBuffers") ? commands : VK_NULL_HANDLE;
+}
+
+VkFence GXVkPipeline::freshFence()
+{
+	if (!m_freeFences.empty()) {
+		const VkFence fence = m_freeFences.back();
+		m_freeFences.pop_back();
+		return fence;
+	}
+	VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	VkFence fence = VK_NULL_HANDLE;
+	return gxvkOk(vkCreateFence(m_device, &info, nullptr, &fence), "vkCreateFence") ? fence : VK_NULL_HANDLE;
+}
+
+bool GXVkPipeline::submit()
 {
 	if (!m_recording && !m_uploading && !m_eyeRecording) return true;
 	endPass();
 	endEyePass();
 	// Uploads first: every draw recorded here expects its textures filled.
 	// The eyes last: their draws sample what the frame's passes drew.
-	VkCommandBuffer buffers[3];
-	uint32_t count = 0;
+	Submission sent;
+	VkCommandBuffer *recorder[3]{};
 	bool ok = true;
 	if (m_uploading) {
 		m_uploading = false;
 		ok = gxvkOk(vkEndCommandBuffer(m_uploadCmd), "vkEndCommandBuffer(upload)") && ok;
-		buffers[count++] = m_uploadCmd;
+		recorder[sent.count] = &m_uploadCmd;
+		sent.buffers[sent.count++] = m_uploadCmd;
 	}
 	if (m_recording) {
 		m_recording = false;
 		ok = gxvkOk(vkEndCommandBuffer(m_cmd), "vkEndCommandBuffer") && ok;
-		buffers[count++] = m_cmd;
+		recorder[sent.count] = &m_cmd;
+		sent.buffers[sent.count++] = m_cmd;
 	}
 	if (m_eyeRecording) {
 		m_eyeRecording = false;
 		ok = gxvkOk(vkEndCommandBuffer(m_eyeCmd), "vkEndCommandBuffer(eyes)") && ok;
-		buffers[count++] = m_eyeCmd;
+		recorder[sent.count] = &m_eyeCmd;
+		sent.buffers[sent.count++] = m_eyeCmd;
 	}
-	if (!ok) return false;
+	if (ok) {
+		sent.fence = freshFence();
+		ok = sent.fence != VK_NULL_HANDLE;
+	}
+	if (ok) {
+		VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		info.commandBufferCount = sent.count;
+		info.pCommandBuffers = sent.buffers;
+		ok = gxvkOk(vkQueueSubmit(m_queue, 1, &info, sent.fence), "vkQueueSubmit");
+		if (!ok) m_freeFences.push_back(sent.fence);
+	}
+	// Whatever records next is a command buffer with nothing bound.
+	m_bound = Bound{};
+	m_eyeBound = Bound{};
+	m_blocks.sceneValid = m_blocks.objectValid = m_blocks.stereoValid = false;
+	m_blocks.handAt = 0;
+	if (!ok) {
+		// Nothing was handed over: the same buffers record again, from empty.
+		for (uint32_t i = 0; i < sent.count; i++) vkResetCommandBuffer(sent.buffers[i], 0);
+		return false;
+	}
+	m_inFlight.push_back(sent);
 
-	VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-	submit.commandBufferCount = count;
-	submit.pCommandBuffers = buffers;
-	if (!gxvkOk(vkQueueSubmit(m_queue, 1, &submit, m_fence), "vkQueueSubmit")) return false;
-	// Blocking on the GPU every frame is bring-up behaviour: it keeps the
-	// command buffers trivially reusable. Frames in flight replace it later.
-	const bool done = gxvkOk(vkWaitForFences(m_device, 1, &m_fence, VK_TRUE, 5000000000ull), "vkWaitForFences");
-	vkResetFences(m_device, 1, &m_fence);
-	for (uint32_t i = 0; i < count; i++) vkResetCommandBuffer(buffers[i], 0);
+	// The buffers handed over are the GPU's until the wait: recording goes on
+	// in others. If there are none to be had, or too much is in flight (the
+	// host drawing frame after frame while the game presents nothing), the
+	// wait is taken now, which also gives back the ones just handed over.
+	bool have = true;
+	for (uint32_t i = 0; i < sent.count; i++) {
+		*recorder[i] = freshCommands();
+		have = have && *recorder[i] != VK_NULL_HANDLE;
+	}
+	if (have && m_inFlight.size() < kMostInFlight) return true;
+	const bool done = waitForGpu();
+	for (uint32_t i = 0; i < sent.count; i++) {
+		if (*recorder[i] == VK_NULL_HANDLE) *recorder[i] = freshCommands();
+	}
+	return done;
+}
+
+// Nothing may be recorded and not yet handed over when this is called: the
+// streaming buffers start again from empty.
+bool GXVkPipeline::waitForGpu()
+{
+	m_settleDue = false;
+	m_hostEyesInFlight = 0;
+	bool done = true;
+	if (!m_inFlight.empty()) {
+		const auto began = std::chrono::steady_clock::now();
+		std::vector<VkFence> fences;
+		for (const Submission &sent : m_inFlight) fences.push_back(sent.fence);
+		done = gxvkOk(vkWaitForFences(m_device, (uint32_t)fences.size(), fences.data(), VK_TRUE, 5000000000ull), "vkWaitForFences");
+		vkResetFences(m_device, (uint32_t)fences.size(), fences.data());
+		for (const Submission &sent : m_inFlight) {
+			for (uint32_t i = 0; i < sent.count; i++) {
+				vkResetCommandBuffer(sent.buffers[i], 0);
+				m_freeCommands.push_back(sent.buffers[i]);
+			}
+			m_freeFences.push_back(sent.fence);
+		}
+		m_inFlight.clear();
+		m_waitNanos += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count();
+		m_waits++;
+		m_waitsEver++;
+	}
 	// The GPU is idle: the streaming buffers are free again and whatever was
 	// replaced or released while commands still named it can go.
 	m_ringHead = 0;
@@ -1486,6 +1603,19 @@ bool GXVkPipeline::submitAndWait()
 	}
 	m_stagingHead = 0;
 	return done;
+}
+
+bool GXVkPipeline::submitAndWait()
+{
+	const bool sent = submit();
+	return waitForGpu() && sent;
+}
+
+void GXVkPipeline::settleIfDue()
+{
+	// Whatever is recorded and not handed over yet (an upload the host made
+	// between frames) goes first: its data sits in the streaming buffers.
+	if (m_settleDue && !m_hostRecording) submitAndWait();
 }
 
 void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to)
@@ -1729,6 +1859,7 @@ bool GXVkPipeline::beginEyePass()
 	if (m_eyeInPass) return true;
 	if (!m_eyeColor.image || !m_eyeDepth.image) return false;
 	if (!m_eyeRecording) {
+		settleIfDue();
 		VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		if (!gxvkOk(vkBeginCommandBuffer(m_eyeCmd, &begin), "vkBeginCommandBuffer(eyes)")) return false;
@@ -2171,7 +2302,9 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 void GXVkPipeline::present()
 {
 	if (!m_ready) return;
-	submitAndWait();
+	// Handed to the GPU and not waited for here (see m_inFlight).
+	submit();
+	m_settleDue = true;
 	m_frame++;
 	// What this frame produced is what the host may show until the next one.
 	m_xrElision.publish(m_xrStereoReady, m_xrUI);
@@ -2194,6 +2327,10 @@ void GXVkPipeline::present()
 		}
 		gxvkLog("frame %u: %u MB of device memory in %u allocations, %u MB of it in use; %u shaders compiled in this run, %u taken from the cache",
 		        m_frame, (unsigned)(held >> 20), blocks, (unsigned)(used >> 20), g_gxvkShaders.compiled, g_gxvkShaders.reused);
+		gxvkLog("frame %u: %.2f ms a frame spent waiting for the GPU, in %u waits over %u frames", m_frame,
+		        (double)m_waitNanos / 1e6 / (frames ? frames : 1), m_waits, frames);
+		m_waitNanos = 0;
+		m_waits = 0;
 		m_statsFrame = m_frame;
 		m_statsDraws = m_draws;
 	}
@@ -2337,17 +2474,19 @@ VkDeviceSize GXVkPipeline::ringAlloc(VkDeviceSize bytes, VkDeviceSize align)
 // The Vulkan buffer behind a Direct3D vertex or index buffer, brought up to
 // date with its CPU bytes.
 //
-// Commands are recorded now and run at submit, so a write must never change
+// Commands are recorded now and run later, so a write must never change
 // bytes an already-recorded draw will read. Direct3D's lock flags say when
 // that could happen: NOOVERWRITE promises it does not (write in place);
-// DISCARD says the caller is starting over, so if this submission already
-// drew from the buffer it gets fresh storage. The fresh storage is filled
+// DISCARD says the caller is starting over, so if anything recorded since
+// the last wait for the GPU drew from the buffer it gets fresh storage (the
+// wait for the frame before is taken first: settleIfDue). The fresh storage is filled
 // with ALL the CPU bytes, not just the new range: the engine still draws
 // ranges it wrote before the discard (see the note in
 // WebGLPipeline::ensureVBUploaded).
 GXVkBuffer *GXVkPipeline::ensureBuffer(GLBufferState &state, const std::vector<BYTE> &bits)
 {
 	if (bits.empty()) return nullptr;
+	settleIfDue(); // the frame before may still be reading these bytes
 	GXVkBuffer *buffer = (GXVkBuffer *)state.backend;
 	const bool inUse = buffer && buffer->usedSubmit == m_submitSerial;
 	bool fresh = false;
@@ -2883,6 +3022,7 @@ void GXVkPipeline::destroyTexture(GXVkTexture &texture)
 GXVkTexture *GXVkPipeline::ensureTexture(WebGLTexture *texture, bool asTarget)
 {
 	GLTextureState &state = texture->m_gl;
+	settleIfDue(); // or an image the frame before sampled would count as still in use
 	GXVkTexture *target = (GXVkTexture *)state.backend;
 	bool wasTarget = false, wasCurrent = false;
 	// Two reasons to leave the old image to the draws already recorded and
@@ -3478,6 +3618,8 @@ extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityByt
 }
 extern "C" int gxvk_ValidationErrors() { return g_gxvkValidationErrors; }
 extern "C" unsigned gxvk_NotYetCalls() { return GXVkPipeline::get()->notYetCalls(); }
+// How often the backend has blocked until the GPU was done.
+extern "C" unsigned gxvk_GpuWaits() { return GXVkPipeline::get()->gpuWaits(); }
 extern "C" unsigned gxvk_MemoryAllocations() { return GXVkPipeline::get()->memoryAllocations(); }
 // For the rig: the pipeline cache written now (bytes), forgotten so that the
 // file is read as a new run would, and how much of the file was taken.

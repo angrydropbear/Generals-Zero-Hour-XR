@@ -153,7 +153,10 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 		m_hostTextures.erase(name);
 		return 0;
 	};
-	if (!beginUpload()) return giveUp();
+	m_hostRecording = true;
+	const bool uploading = beginUpload();
+	m_hostRecording = false;
+	if (!uploading) return giveUp();
 
 	transition(m_uploadCmd, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	bool whole = true;
@@ -352,8 +355,23 @@ GXVkImage *GXVkPipeline::hostSampled(unsigned texture, VkSampler *sampler)
 bool GXVkPipeline::hostBeginEye(VkImage image, VkFormat format, int width, int height, const float *clear)
 {
 	if (m_hostInPass || image == VK_NULL_HANDLE || width <= 0 || height <= 0 || !createHostResources()) return false;
-	// Whatever the game recorded runs first: its images are sampled here.
-	if (!submitAndWait()) return false;
+	// Whatever the game recorded runs first: its images are sampled here. It
+	// is handed over and not waited for (m_inFlight), with three exceptions:
+	// something commands may still name is about to be destroyed below; the
+	// host has drawn both eyes since the last wait and no frame of the game
+	// came in between (a loading screen: nothing else would take the wait);
+	// the streaming buffer is half used, and the host's draws need room in it.
+	const auto known = m_hostEyes.find(gxvkHandleKey(image));
+	const bool replaced = known != m_hostEyes.end() && !known->second.own && known->second.image.view != VK_NULL_HANDLE &&
+	                      (known->second.image.image != image || known->second.image.format != format ||
+	                       known->second.image.width != (uint32_t)width || known->second.image.height != (uint32_t)height);
+	const bool resized = m_hostDepth.image != VK_NULL_HANDLE &&
+	                     (m_hostDepth.width != (uint32_t)width || m_hostDepth.height != (uint32_t)height);
+	if (replaced || resized || m_hostEyesInFlight >= 2 || m_ringHead > kRingSize / 2) {
+		if (!submitAndWait()) return false;
+	} else if (!submit()) {
+		return false;
+	}
 
 	HostEye &eye = m_hostEyes[gxvkHandleKey(image)];
 	if (!eye.own && (eye.image.image != image || eye.image.format != format || eye.image.width != (uint32_t)width ||
@@ -387,7 +405,10 @@ bool GXVkPipeline::hostBeginEye(VkImage image, VkFormat format, int width, int h
 			return false;
 		}
 	}
-	if (!beginCommands()) return false;
+	m_hostRecording = true;
+	const bool recording = beginCommands();
+	m_hostRecording = false;
+	if (!recording) return false;
 
 	// A pass cannot change an image's layout once it is open: everything the
 	// host may sample is made ready now.
@@ -516,7 +537,11 @@ bool GXVkPipeline::hostEndEye()
 	m_hostInPass = false;
 	HostEye *eye = m_hostEye;
 	m_hostEye = nullptr;
-	if (!submitAndWait()) return false;
+	// Not waited for: the runtime takes the image in queue order, and the
+	// next frame's recording takes the one wait for all of it.
+	if (!submit()) return false;
+	m_settleDue = true;
+	m_hostEyesInFlight++;
 	m_hostEyesDrawn++;
 	if (m_hostEyesDrawn == 1 || m_hostEyesDrawn == 120 || m_hostEyesDrawn % 7200 == 0)
 		gxvkLog("host: %u eye images drawn (%ux%u, format %d)", m_hostEyesDrawn, eye->image.width, eye->image.height,

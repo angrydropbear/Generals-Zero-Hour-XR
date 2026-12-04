@@ -37,6 +37,7 @@ extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int 
 extern "C" bool gxvk_ReadXRImage(int which, unsigned char *rgba, int capacityBytes, int *width, int *height);
 extern "C" int gxvk_ValidationErrors();
 extern "C" unsigned gxvk_NotYetCalls();
+extern "C" unsigned gxvk_GpuWaits();
 extern "C" unsigned gxvk_MemoryAllocations();
 extern "C" void gxvk_ShaderCacheCounts(unsigned *compiled, unsigned *reused);
 extern "C" void gxvk_ShaderCacheForget();
@@ -1860,6 +1861,183 @@ static void caseFramePaths(IDirect3DDevice8 *dev)
 	ib->Release();
 }
 
+// Frames handed to the GPU one after another with nothing read back in
+// between, as the game runs: the backend does not wait for a frame where it
+// is presented, nor for an eye where the host ends it, but once, when the
+// next frame starts. Each frame leaves one column of the picture: from a
+// buffer rewritten in place, from a buffer discarded and refilled, from user
+// pointers and from a texture refilled, and the host draws the frame into an
+// eye twice after each. Every column must still be its own frame's at the end.
+// Each frame starts with a pile of see-through quads over the whole picture,
+// which keeps the GPU busy for longer than the next frame takes to be
+// recorded: without the wait, the next frame's bytes would be the ones drawn.
+static void caseFramesInFlight(IDirect3DDevice8 *dev)
+{
+	const char *n = "frames-in-flight";
+	const int kFrames = 12;
+	const float aspect = (float)kHeight / (float)kWidth;
+	IDirect3DVertexBuffer8 *rewritten = nullptr, *discarded = nullptr;
+	dev->CreateVertexBuffer(4 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &rewritten);
+	dev->CreateVertexBuffer(4 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, kScreenFVF, D3DPOOL_DEFAULT, &discarded);
+	const uint32_t black = 0xFF000000;
+	IDirect3DTexture8 *texture = makeTexture(dev, 1, 1, 1, D3DFMT_A8R8G8B8, &black, 4);
+	const int kBallastQuads = 1500, kBallastDraws = 16;
+	IDirect3DVertexBuffer8 *ballast = nullptr;
+	dev->CreateVertexBuffer(kBallastQuads * 6 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &ballast);
+	check(rewritten && discarded && texture && ballast, "%s: buffers and a texture", n);
+	if (!(rewritten && discarded && texture && ballast)) return;
+	{
+		const float w = (float)kWidth, h = (float)kHeight;
+		const D3DCOLOR clear = 0x00FFFFFF;
+		const ScreenVertex quad[6] = {{0, 0, 0.5f, 1, clear}, {w, 0, 0.5f, 1, clear}, {0, h, 0.5f, 1, clear},
+		                              {0, h, 0.5f, 1, clear}, {w, 0, 0.5f, 1, clear}, {w, h, 0.5f, 1, clear}};
+		BYTE *bytes = nullptr;
+		ballast->Lock(0, 0, &bytes, 0);
+		for (int i = 0; i < kBallastQuads; i++) memcpy(bytes + (size_t)i * sizeof(quad), quad, sizeof(quad));
+		ballast->Unlock();
+	}
+
+	// A colour only this frame and row have.
+	auto shade = [](int frame, int row) -> D3DCOLOR {
+		return 0xFF000000 | ((uint32_t)(40 + frame * 16) << 16) | ((uint32_t)(60 + row * 60) << 8) | (uint32_t)(250 - frame * 16);
+	};
+	auto left = [](int frame) { return 20.0f + (float)frame * 50.0f; };
+	auto top = [](int row) { return 20.0f + (float)row * 80.0f; };
+	auto column = [&](ScreenVertex *out, int frame, int row) {
+		const float x0 = left(frame), y0 = top(row);
+		const D3DCOLOR color = shade(frame, row);
+		const ScreenVertex quad[4] = {{x0, y0, 0.5f, 1, color}, {x0 + 40, y0, 0.5f, 1, color},
+		                              {x0, y0 + 60, 0.5f, 1, color}, {x0 + 40, y0 + 60, 0.5f, 1, color}};
+		memcpy(out, quad, sizeof(quad));
+	};
+	auto hostEyes = [&]() {
+		const float transparent[4] = {0, 0, 0, 0}, nothing[4] = {0, 0, 0, 0}, whole[4] = {0, 0, 1, 1};
+		XrVkHost &vk = g_xrVk;
+		bool ok = true;
+		for (int eye = 0; eye < 2; eye++) {
+			ok = gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent) && ok;
+			placeMatrix(vk.q.mvp, 1.0f, 1.0f / aspect, 0, 0);
+			vk.q.i[0] = 0;
+			vk.q.i[1] = -1;
+			memcpy(vk.q.a, nothing, sizeof(nothing));
+			memcpy(vk.q.b, whole, sizeof(whole));
+			vk.texture = d3d8gles_GetGameTexture();
+			vk.blend = GXVK_HOST_BLEND_OFF;
+			vk.depth = true;
+			vk.drawQuad();
+			ok = gxvk_HostEndEye() && ok;
+		}
+		return ok;
+	};
+
+	bool eyes = true;
+	const unsigned waitsBefore = gxvk_GpuWaits();
+	for (int frame = 0; frame < kFrames; frame++) {
+		if (frame == 0) {
+			beginFrame(dev, 0xFF101010);
+		} else {
+			setViewport(dev, 0, 0, kWidth, kHeight);
+			dev->BeginScene(); // no clear: the columns of the frames before stay
+		}
+		dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+		dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+		dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+		dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+		dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+		dev->SetTexture(0, nullptr);
+		dev->SetVertexShader(kScreenFVF);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+		dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+		dev->SetStreamSource(0, ballast, sizeof(ScreenVertex));
+		for (int i = 0; i < kBallastDraws; i++) dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, kBallastQuads * 2);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+
+		BYTE *bytes = nullptr;
+		rewritten->Lock(0, 0, &bytes, 0);
+		column((ScreenVertex *)bytes, frame, 0);
+		rewritten->Unlock();
+		dev->SetStreamSource(0, rewritten, sizeof(ScreenVertex));
+		dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+
+		discarded->Lock(0, 0, &bytes, D3DLOCK_DISCARD);
+		column((ScreenVertex *)bytes, frame, 1);
+		discarded->Unlock();
+		dev->SetStreamSource(0, discarded, sizeof(ScreenVertex));
+		dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+		dev->SetStreamSource(0, nullptr, 0);
+
+		ScreenVertex user[4];
+		column(user, frame, 2);
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, user, sizeof(ScreenVertex));
+
+		D3DLOCKED_RECT locked{};
+		if (SUCCEEDED(texture->LockRect(0, &locked, nullptr, 0)) && locked.pBits) {
+			const uint32_t texel = shade(frame, 3);
+			memcpy(locked.pBits, &texel, 4);
+			texture->UnlockRect(0);
+		}
+		dev->SetTexture(0, texture);
+		dev->SetVertexShader(kTexturedFVF);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+		texturedQuad(dev, left(frame), top(3), left(frame) + 40, top(3) + 60);
+		dev->SetTexture(0, nullptr);
+
+		dev->EndScene();
+		dev->Present(nullptr, nullptr, nullptr, nullptr);
+		eyes = hostEyes() && eyes;
+	}
+	check(eyes, "%s: the host drew both eyes after each of %d frames", n, kFrames);
+	// One wait a frame, taken when the next one starts: the first frame may
+	// take one for what came before it, the last one's is still to come.
+	const unsigned waits = gxvk_GpuWaits() - waitsBefore;
+	check(waits <= (unsigned)kFrames, "%s: %u waits for the GPU in %d frames with two eyes each", n, waits, kFrames);
+
+	// Where the game frame's pixel lands in the eye: the frame fills the middle half.
+	auto expectEye = [&](const Frame &eye, const char *name) {
+		for (int frame = 0; frame < kFrames; frame += kFrames - 1) {
+			for (int row = 0; row < 4; row++) {
+				const int x = 64 + (int)((left(frame) + 20) * 128.0f / kWidth), y = 64 + (int)((top(row) + 30) * 128.0f / kHeight);
+				expectPixelNear(eye, name, x, y, ((uint32_t)shade(frame, row) << 8) | 0xFF, 3);
+			}
+		}
+		expectPixel(eye, name, 20, 128, 0x00000000); // beside the game frame: nothing
+	};
+	const Frame eye = captureEye(g_hostEye, "frames-in-flight-eye");
+	expectEye(eye, "frames-in-flight-eye");
+
+	const Frame frame = capture(n);
+	for (int f = 0; f < kFrames; f++) {
+		for (int row = 0; row < 4; row++)
+			expectPixel(frame, n, (int)left(f) + 20, (int)top(row) + 30, ((uint32_t)shade(f, row) << 8) | 0xFF);
+		expectPixel(frame, n, (int)left(f) + 45, (int)top(1) + 30, 0x101010FF); // between the columns
+	}
+
+	// The host alone, frame after frame, as on a loading screen: nothing of
+	// the game's takes the wait, so the host takes it itself.
+	bool alone = true;
+	for (int i = 0; i < 6; i++) alone = hostEyes() && alone;
+	check(alone, "%s: six more frames of the host alone", n);
+	expectEye(captureEye(g_hostEye, "frames-in-flight-host-alone"), "frames-in-flight-host-alone");
+
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	rewritten->Release();
+	discarded->Release();
+	ballast->Release();
+	texture->Release();
+}
+
 // The frames the cases drew, drawn again from their files: every picture kept
 // from the first time must come out the same, pixel for pixel.
 static void caseReplay(IDirect3DDevice8 *dev, const std::string &prefix, int frames, const char *n)
@@ -2011,6 +2189,7 @@ int main(int argc, char **argv)
 	caseXRSplit(dev);
 	caseXRStereo(dev);
 	caseFramePaths(dev);
+	caseFramesInFlight(dev);
 	caseShaderCache();
 	casePipelineCache(dev);
 
