@@ -2129,6 +2129,326 @@ static void caseOverwriteAfterDraw(IDirect3DDevice8 *dev)
 	if (ib) ib->Release();
 }
 
+// A draw that follows another with nothing changed but its vertices and its
+// world matrix takes over what the backend worked out for the one before.
+// Each pair of draws here differs in exactly one other thing, with no other
+// call between them: the second must come out by its own state, not by the
+// first's. (Every one of these was seen to fail with its safeguard taken out
+// of the backend: E:\WSL\hosttest\vk\mutate-reuse.sh.)
+static void caseReuse(IDirect3DDevice8 *dev)
+{
+	const char *n = "reuse";
+	const uint32_t solidGreen = 0xFF00FF00;
+	IDirect3DTexture8 *green = makeTexture(dev, 1, 1, 1, D3DFMT_A8R8G8B8, &solidGreen, 4);
+	IDirect3DTexture8 *target = nullptr;
+	dev->CreateTexture(64, 64, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &target);
+	IDirect3DSurface8 *back = nullptr, *depth = nullptr, *surface = nullptr;
+	dev->GetRenderTarget(&back);
+	dev->GetDepthStencilSurface(&depth);
+	if (target) target->GetSurfaceLevel(0, &surface);
+	IDirect3DVertexBuffer8 *tight = nullptr, *padded = nullptr;
+	struct PaddedVertex {
+		ScreenVertex v;
+		DWORD unused;
+	};
+	dev->CreateVertexBuffer(4 * sizeof(ScreenVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &tight);
+	dev->CreateVertexBuffer(4 * sizeof(PaddedVertex), D3DUSAGE_WRITEONLY, kScreenFVF, D3DPOOL_MANAGED, &padded);
+	check(green && target && back && surface && tight && padded, "%s: textures and buffers", n);
+	if (!(green && target && back && surface && tight && padded)) return;
+	{
+		const D3DCOLOR yellow = 0xFFFFFF00, cyan = 0xFF00FFFF;
+		const ScreenVertex a[4] = {{320, 20, 0.5f, 1, yellow}, {360, 20, 0.5f, 1, yellow}, {320, 60, 0.5f, 1, yellow}, {360, 60, 0.5f, 1, yellow}};
+		const PaddedVertex b[4] = {{{380, 20, 0.5f, 1, cyan}, 0}, {{420, 20, 0.5f, 1, cyan}, 0}, {{380, 60, 0.5f, 1, cyan}, 0}, {{420, 60, 0.5f, 1, cyan}, 0}};
+		BYTE *bytes = nullptr;
+		tight->Lock(0, 0, &bytes, 0);
+		memcpy(bytes, a, sizeof(a));
+		tight->Unlock();
+		padded->Lock(0, 0, &bytes, 0);
+		memcpy(bytes, b, sizeof(b));
+		padded->Unlock();
+	}
+	auto screenQuad = [&](float x0, float y0, float x1, float y1, D3DCOLOR color) {
+		const ScreenVertex v[4] = {{x0, y0, 0.5f, 1, color}, {x1, y0, 0.5f, 1, color}, {x0, y1, 0.5f, 1, color}, {x1, y1, 0.5f, 1, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ScreenVertex));
+	};
+	auto untextured = [&](DWORD fvf) {
+		dev->SetTexture(0, nullptr);
+		dev->SetVertexShader(fvf);
+		dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+		dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	};
+
+	beginFrame(dev, 0xFF101010);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+
+	// A texture stage's operation: the texture, then the vertex colour.
+	dev->SetTexture(0, green);
+	dev->SetVertexShader(kTexturedFVF);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	texturedQuad(dev, 20, 20, 60, 60, 0xFFFF0000);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	texturedQuad(dev, 80, 20, 120, 60, 0xFFFF0000);
+
+	// The kind of primitive: a list of triangles, a strip, then lines.
+	untextured(kScreenFVF);
+	{
+		const D3DCOLOR blue = 0xFF0000FF, white = 0xFFFFFFFF;
+		const ScreenVertex list[6] = {{140, 20, 0.5f, 1, blue}, {180, 20, 0.5f, 1, blue}, {140, 60, 0.5f, 1, blue},
+		                              {140, 60, 0.5f, 1, blue}, {180, 20, 0.5f, 1, blue}, {180, 60, 0.5f, 1, blue}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, list, sizeof(ScreenVertex));
+		screenQuad(200, 20, 240, 60, blue);
+		const ScreenVertex lines[4] = {{260, 36, 0.5f, 1, white}, {300, 36, 0.5f, 1, white},
+		                               {260, 44, 0.5f, 1, white}, {300, 44, 0.5f, 1, white}};
+		dev->DrawPrimitiveUP(D3DPT_LINELIST, 2, lines, sizeof(ScreenVertex));
+	}
+
+	// The stream's stride: the same kind of vertex, packed and with padding.
+	dev->SetStreamSource(0, tight, sizeof(ScreenVertex));
+	dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+	dev->SetStreamSource(0, padded, sizeof(PaddedVertex));
+	dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+	dev->SetStreamSource(0, nullptr, 0);
+
+	// The image drawn into: the backbuffer, then a texture.
+	screenQuad(580, 300, 620, 340, 0xFFFF8000);
+	dev->SetRenderTarget(surface, depth);
+	screenQuad(-1, -1, 65, 65, 0xFFFF8000);
+	dev->SetRenderTarget(back, depth);
+	dev->SetTexture(0, target);
+	dev->SetVertexShader(kTexturedFVF);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	texturedQuad(dev, 500, 300, 540, 340);
+
+	// The view matrix and the viewport. An orthographic view 4 units wide and
+	// high: a unit is 160 pixels across and 90 down, the centre is (320, 180).
+	untextured(kWorldFVF);
+	D3DMATRIX view = identity(), proj = identity(), world = identity();
+	proj._11 = 2.0f / 4.0f;
+	proj._22 = 2.0f / 4.0f;
+	proj._33 = 1.0f / 10.0f;
+	world._43 = 5.0f;
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_WORLD, &world);
+	auto worldQuad = [&](D3DCOLOR color) { // pixels 20..60 across, 80..120 down, before anything moves it
+		const float x0 = (20 - 320) / 160.0f, x1 = (60 - 320) / 160.0f, y0 = (180 - 80) / 90.0f, y1 = (180 - 120) / 90.0f;
+		const WorldVertex v[4] = {{x0, y0, 0, color}, {x1, y0, 0, color}, {x0, y1, 0, color}, {x1, y1, 0, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(WorldVertex));
+	};
+	worldQuad(0xFFFFFFFF);
+	view._41 = 60 / 160.0f; // 60 pixels to the right
+	dev->SetTransform(D3DTS_VIEW, &view);
+	worldQuad(0xFFFFFFFF);
+	view._41 = 0.0f;
+	dev->SetTransform(D3DTS_VIEW, &view);
+	world._41 = 120 / 160.0f;
+	dev->SetTransform(D3DTS_WORLD, &world);
+	worldQuad(0xFFFF00FF);
+	setViewport(dev, 320, 0, 320, 360); // the right half: everything half as wide
+	worldQuad(0xFFFF00FF);
+	setViewport(dev, 0, 0, kWidth, kHeight);
+
+	// A light's colour, and the light switched off.
+	dev->SetVertexShader(kLitFVF);
+	dev->SetRenderState(D3DRS_LIGHTING, TRUE);
+	dev->SetRenderState(D3DRS_AMBIENT, 0);
+	D3DMATERIAL8 material{};
+	material.Diffuse.r = material.Diffuse.g = material.Diffuse.b = material.Diffuse.a = 1.0f;
+	dev->SetMaterial(&material);
+	D3DLIGHT8 light{};
+	light.Type = D3DLIGHT_DIRECTIONAL;
+	light.Diffuse.r = light.Diffuse.a = 1.0f;
+	light.Direction.z = 1.0f;
+	dev->SetLight(0, &light);
+	dev->LightEnable(0, TRUE);
+	auto litQuad = [&](float right) { // pixels 20..60 across plus `right`, 140..180 down
+		const float x0 = (20 - 320) / 160.0f, x1 = (60 - 320) / 160.0f, y0 = (180 - 140) / 90.0f, y1 = 0.0f;
+		const LitVertex v[4] = {{x0, y0, 0, 0, 0, -1}, {x1, y0, 0, 0, 0, -1}, {x0, y1, 0, 0, 0, -1}, {x1, y1, 0, 0, 0, -1}};
+		world._41 = right / 160.0f;
+		dev->SetTransform(D3DTS_WORLD, &world);
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(LitVertex));
+	};
+	litQuad(0);
+	light.Diffuse.r = 0.0f;
+	light.Diffuse.g = 1.0f;
+	dev->SetLight(0, &light);
+	litQuad(60);
+	dev->LightEnable(0, FALSE);
+	litQuad(120);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	world._41 = 0.0f;
+	dev->SetTransform(D3DTS_WORLD, &world);
+	untextured(kScreenFVF);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+
+	const Frame frame = endFrame(dev, n);
+	expectPixel(frame, n, 40, 40, 0x00FF00FF);  // the texture
+	expectPixel(frame, n, 100, 40, 0xFF0000FF); // the vertex colour
+	expectPixel(frame, n, 172, 52, 0x0000FFFF); // the list's second triangle
+	expectPixel(frame, n, 232, 52, 0x0000FFFF); // the strip's second triangle
+	expectPixel(frame, n, 220, 30, 0x0000FFFF);
+	check(frame.at(280, 35) == 0xFFFFFFFF || frame.at(280, 36) == 0xFFFFFFFF, "%s: the first line (%08X, %08X)", n,
+	      frame.at(280, 35), frame.at(280, 36));
+	check(frame.at(280, 43) == 0xFFFFFFFF || frame.at(280, 44) == 0xFFFFFFFF, "%s: the second line (%08X, %08X)", n,
+	      frame.at(280, 43), frame.at(280, 44));
+	expectPixel(frame, n, 280, 40, 0x101010FF); // lines, not a filled triangle
+	expectPixel(frame, n, 340, 40, 0xFFFF00FF); // the packed vertices
+	expectPixel(frame, n, 400, 40, 0x00FFFFFF); // the padded ones
+	expectPixel(frame, n, 600, 320, 0xFF8000FF); // on the backbuffer
+	expectPixel(frame, n, 520, 320, 0xFF8000FF); // and what went into the texture
+	expectPixel(frame, n, 40, 100, 0xFFFFFFFF);
+	expectPixel(frame, n, 100, 100, 0xFFFFFFFF); // moved by the view matrix
+	expectPixel(frame, n, 160, 100, 0xFF00FFFF);
+	expectPixel(frame, n, 400, 100, 0xFF00FFFF); // squeezed into the right half by the viewport
+	expectPixel(frame, n, 380, 100, 0x101010FF);
+	expectPixelNear(frame, n, 40, 160, 0xFF0000FF);  // the red light
+	expectPixelNear(frame, n, 100, 160, 0x00FF00FF); // the light turned green
+	expectPixelNear(frame, n, 160, 160, 0x000000FF); // no light
+
+	// Frames back to back with nothing set between them: each begins from its
+	// own state all the same, because the uniform blocks of the frame before
+	// last lie where this frame's streamed vertices go. The second draw of a
+	// frame streams enough to cover them. (All strips: a draw of another kind
+	// of primitive would be worked out afresh and write the blocks anew.)
+	static ScreenVertex filler[3 * 2048];
+	for (ScreenVertex &v : filler) v = ScreenVertex{-10, -10, 0.5f, 1, 0xFF000000};
+	Frame last;
+	for (int f = 0; f < 5; f++) {
+		beginFrame(dev, 0xFF101010);
+		screenQuad(20.0f + 60.0f * (float)f, 200, 60.0f + 60.0f * (float)f, 240, 0xFF40C080);
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 3 * 2048 - 2, filler, sizeof(ScreenVertex));
+		screenQuad(20.0f + 60.0f * (float)f, 260, 60.0f + 60.0f * (float)f, 300, 0xFF40C080);
+		if (f == 4) {
+			last = endFrame(dev, "reuse-frames");
+		} else {
+			dev->EndScene();
+			dev->Present(nullptr, nullptr, nullptr, nullptr);
+		}
+	}
+	expectPixel(last, "reuse-frames", 280, 220, 0x40C080FF);
+	expectPixel(last, "reuse-frames", 280, 280, 0x40C080FF);
+	expectPixel(last, "reuse-frames", 220, 220, 0x101010FF);
+
+	// In the eyes' pass: which draws are the world's goes by the category the
+	// engine names, and a shadow's stencil state is its own.
+	{
+		const char *sn = "reuse-stereo";
+		const int kEye = 256;
+		D3DMATRIX eyeWorld = identity(), eyeView = identity(), eyeProj{};
+		eyeView._43 = 200.0f;
+		eyeProj._11 = 2.0f;
+		eyeProj._22 = 2.0f;
+		eyeProj._33 = 1000.0f / 999.0f;
+		eyeProj._34 = 1.0f;
+		eyeProj._43 = -1000.0f / 999.0f;
+		float left[16] = {}, right[16] = {}, board[16] = {}, camera[16] = {};
+		left[0] = left[5] = left[10] = 0.01f;
+		left[15] = 1.0f;
+		memcpy(right, left, sizeof(left));
+		left[12] = 0.2f;
+		right[12] = -0.2f;
+		board[0] = board[5] = board[10] = 0.01f;
+		board[15] = 1.0f;
+		camera[0] = camera[5] = camera[10] = camera[15] = 1.0f;
+		camera[14] = -200.0f;
+		auto quad = [&](float x0, float y0, float x1, float y1, D3DCOLOR color) {
+			const WorldVertex v[4] = {{x0, y1, 0, color}, {x1, y1, 0, color}, {x0, y0, 0, color}, {x1, y0, 0, color}};
+			dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(WorldVertex));
+		};
+
+		d3d8gles_BeginXRFrame(true, false);
+		beginFrame(dev, 0xFF102040);
+		untextured(kWorldFVF);
+		dev->SetTransform(D3DTS_WORLD, &eyeWorld);
+		dev->SetTransform(D3DTS_VIEW, &eyeView);
+		dev->SetTransform(D3DTS_PROJECTION, &eyeProj);
+		dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+		dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+		check(d3d8gles_BeginXRStereo(kEye, kEye, left, right, board, 0.5f, camera, false, true), "%s: BeginXRStereo", sn);
+
+		// Part of the world, then the same call as part of the interface.
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+		quad(-40, -10, -20, 10, 0xFF00FF00);
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_2D);
+		quad(-10, -10, 10, 10, 0xFF00FF00);
+
+		// A model that tags the stencil (ignored in the eyes), then the same
+		// call as a shadow volume (counted there), then the shadow's fill.
+		dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+		dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+		dev->SetRenderState(D3DRS_STENCILREF, 0);
+		dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+		dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+		dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+		dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+		dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_INCR);
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+		quad(20, -20, 40, -5, 0xFFC0C0C0);
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_SHADOWS);
+		quad(20, 5, 40, 20, 0xFFC0C0C0);
+		dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+		dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+		dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+		dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+		dev->SetVertexShader(kScreenFVF);
+		screenQuad(0, 0, 640, 360, 0x80808080);
+		dev->SetVertexShader(kWorldFVF);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+		dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+
+		// The world's last draw, then the same call once the eyes are closed.
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+		quad(-40, 15, -20, 22, 0xFF00FF00);
+		d3d8gles_EndXRStereo();
+		quad(-10, 15, 10, 22, 0xFF00FF00);
+		d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+
+		check(d3d8gles_BeginXRUI(true), "%s: BeginXRUI", sn);
+		endFrame(dev, sn);
+		// Left eye: a world unit is 1.28 pixels, x = 0 is at 153.6, y = 0 at 128, up is up.
+		const Frame eye = captureXR(3, "reuse-stereo-left");
+		expectPixel(eye, "reuse-stereo-left", 115, 128, 0x00FF00FF); // the world's
+		expectPixel(eye, "reuse-stereo-left", 153, 128, 0x00000000); // not the interface's
+		expectPixel(eye, "reuse-stereo-left", 192, 144, 0xC0C0C0FF); // the model: no shadow on it
+		// The shadow volume's place: its own colour (a shadow's draws leave the
+		// eyes' alpha alone), darkened by the fill where the stencil counted it.
+		expectPixelNear(eye, "reuse-stereo-left", 192, 112, 0x60606000, 2);
+		expectPixel(eye, "reuse-stereo-left", 115, 104, 0x00FF00FF); // before the eyes closed
+		expectPixel(eye, "reuse-stereo-left", 153, 104, 0x00000000); // after
+
+		d3d8gles_BeginXRFrame(false, false);
+		beginFrame(dev, 0xFF101010);
+		untextured(kScreenFVF);
+		dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+		dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+		endFrame(dev, "reuse-after");
+	}
+
+	surface->Release();
+	back->Release();
+	if (depth) depth->Release();
+	target->Release();
+	green->Release();
+	tight->Release();
+	padded->Release();
+}
+
 // The frames the cases drew, drawn again from their files: every picture kept
 // from the first time must come out the same, pixel for pixel.
 static void caseReplay(IDirect3DDevice8 *dev, const std::string &prefix, int frames, const char *n)
@@ -2285,6 +2605,7 @@ int main(int argc, char **argv)
 	caseFramePaths(dev);
 	caseFramesInFlight(dev);
 	caseOverwriteAfterDraw(dev);
+	caseReuse(dev);
 	caseShaderCache();
 	casePipelineCache(dev);
 

@@ -189,6 +189,26 @@ struct GXVkTimed {
 	GXVkTimed &operator=(const GXVkTimed &) = delete;
 };
 
+// Splits one stretch of code into parts: mark(part) adds the time since the
+// mark before it to that part. Idle unless the frame is one of the few whose
+// draws are measured in detail (a clock reading per mark is too much for
+// every frame).
+struct GXVkLaps {
+	uint64_t *parts;
+	std::chrono::steady_clock::time_point last;
+	GXVkLaps(bool measuring, uint64_t *into) : parts(measuring ? into : nullptr)
+	{
+		if (parts) last = std::chrono::steady_clock::now();
+	}
+	void mark(int part)
+	{
+		if (!parts) return;
+		const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		parts[part] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
+		last = now;
+	}
+};
+
 // One generated fixed-function shader pair. vs is null if it failed to build.
 struct GXVkProgram {
 	gxff::ProgramDesc desc;
@@ -536,6 +556,7 @@ public:
 			if (tex) tex->AddRef();
 			if (m_shroudTexture) m_shroudTexture->Release();
 			m_shroudTexture = tex;
+			m_last.valid = false;
 		}
 		if (worldToUV) memcpy(m_shroudST, worldToUV, sizeof(m_shroudST));
 	}
@@ -902,6 +923,42 @@ private:
 	uint64_t m_nsDraws = 0, m_nsUploads = 0, m_nsPresent = 0;
 	unsigned m_buffersReplaced = 0, m_texturesReplaced = 0;
 	uint64_t m_bufferBytesCopied = 0;
+	// What the last draw was worked out to, and everything it was worked out
+	// from. Most draws follow one that differs only in its world matrix and
+	// its buffers (the parts of a model, the tiles of the terrain): they take
+	// this over instead of describing the shader and finding the textures,
+	// samplers, program and pipeline again. Anything else different, on the
+	// device's side (drawStateSerial) or here, and the draw goes the long way.
+	struct LastDraw {
+		bool valid = false;
+		const void *device = nullptr;
+		uint64_t stateSerial = 0;
+		uint32_t generation = 0, submission = 0;
+		unsigned fvf = 0, strideAsked = 0, stride = 0, primType = 0;
+		int category = 0;
+		const GXVkTexture *target = nullptr;
+		const WebGLTexture *shroudTexture = nullptr;
+		bool xrUI = false, stereoActive = false, shroudFold = false;
+		gxff::ProgramDesc desc, eyeDesc;
+		WebGLTexture *sources[3] = {nullptr, nullptr, nullptr};
+		GXVkTexture *textures[3] = {nullptr, nullptr, nullptr};
+		VkSampler samplers[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+		bool stereoDraw = false, shadow = false, flatFound = false;
+		VkPipeline pipeline = VK_NULL_HANDLE, eyePipeline = VK_NULL_HANDLE;
+	} m_last;
+	unsigned m_texturesFilled = 0;
+	uint64_t m_textureBytesFilled = 0; // level 0 only
+	// One frame in 64 has its draws timed part by part (GXVkLaps).
+	enum { kLapDescribe, kLapTextures, kLapBlocks, kLapLookup, kLapCommands, kLapReuse, kLapCount };
+	bool m_detail = false;
+	uint64_t m_nsLaps[kLapCount] = {}, m_nsDetail = 0;
+	unsigned m_detailDraws = 0;
+	// How many commands of each kind the draws took since the last statistics
+	// line: what a draw costs is mostly how many of these it needs.
+	struct Ops {
+		unsigned recorded = 0, pipelines = 0, dynamic = 0, blocks = 0, scenes = 0, objects = 0, textures = 0, worlds = 0,
+		         shrouds = 0, vertexBuffers = 0, indexBuffers = 0, reused = 0, draws = 0;
+	} m_ops;
 	VkDeviceSize m_ringMost = 0; // the most of the streaming buffer used between two waits, since the last statistics line
 	bool m_hostDrawDropped = false;
 
@@ -937,6 +994,12 @@ private:
 	struct Bound {
 		bool dynamicValid = false;
 		GXVkDynamicState dynamic{};
+		// What the dynamic state was last worked out from: with all of it
+		// unchanged the state is too (applyDynamicState).
+		const void *dynamicDevice = nullptr;
+		uint64_t dynamicSerial = 0;
+		unsigned dynamicTopology = 0, dynamicEyes = ~0u;
+		const void *dynamicTarget = nullptr;
 		VkPipeline pipeline = VK_NULL_HANDLE;
 		uint64_t vertexInput = ~0ull;
 		VkBuffer vertexBuffer = VK_NULL_HANDLE, indexBuffer = VK_NULL_HANDLE;
@@ -1005,7 +1068,9 @@ private:
 	//   4  the vertex layout is set while drawing, as it used to be
 	//   8  every frame boundary waits for the GPU to finish everything, as
 	//      build 21 did: one generation in flight, not two
-	enum { kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4, kWaitEachFrame = 8 };
+	//  16  every draw is worked out from the device's state, as up to build
+	//      22: no reuse of the draw before when nothing changed (m_last)
+	enum { kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4, kWaitEachFrame = 8, kNoReuse = 16 };
 	int m_cautious = 0;
 	std::unordered_map<uint64_t, uint32_t> m_vertexLayoutIds; // fvf and stride -> a number for the pipeline key
 	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
@@ -1487,6 +1552,7 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 		gxvkLog("debug.gxvk.cautious %d:%s%s%s", m_cautious, (m_cautious & kCautiousNothingCarried) ? " nothing carried from draw to draw;" : "",
 		        (m_cautious & kLayoutWhileDrawing) ? " vertex layout set while drawing;" : "",
 		        (m_cautious & kWaitEachFrame) ? " every frame waits for the GPU;" : "");
+		if (m_cautious & kNoReuse) gxvkLog("debug.gxvk.cautious: every draw worked out afresh");
 	}
 	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
@@ -2455,6 +2521,7 @@ void GXVkPipeline::present()
 	if (m_sampling) m_sampledFrames++;
 	m_frame++;
 	m_sampling = (m_frame & 7) == 0;
+	m_detail = (m_frame & 63) == 32;
 	// What this frame produced is what the host may show until the next one.
 	m_xrElision.publish(m_xrStereoReady, m_xrUI);
 	m_xrSplitReady = m_xrUI;
@@ -2489,6 +2556,32 @@ void GXVkPipeline::present()
 		m_ringMost = 0;
 		m_sampledFrames = 0;
 		m_nsDraws = m_nsUploads = m_nsPresent = 0;
+		const double per = m_ops.recorded ? 1.0 / (double)m_ops.recorded : 0.0;
+		gxvkLog("frame %u: %.0f of 100 draws took over what the draw before had worked out", m_frame,
+		        m_ops.draws ? 100.0 * (double)m_ops.reused / (double)m_ops.draws : 0.0);
+		gxvkLog("frame %u: per 100 draws recorded (%u a frame, the eyes' included): %.0f pipeline binds, %.0f state sets, %.0f block binds (%.0f scene and %.0f object blocks written), %.0f texture binds, %.0f world matrices, %.0f shroud constants, %.0f vertex and %.0f index buffer binds",
+		        m_frame, m_ops.recorded / (frames ? frames : 1), 100.0 * per * m_ops.pipelines, 100.0 * per * m_ops.dynamic,
+		        100.0 * per * m_ops.blocks, 100.0 * per * m_ops.scenes, 100.0 * per * m_ops.objects, 100.0 * per * m_ops.textures,
+		        100.0 * per * m_ops.worlds, 100.0 * per * m_ops.shrouds, 100.0 * per * m_ops.vertexBuffers,
+		        100.0 * per * m_ops.indexBuffers);
+		m_ops = Ops();
+		if (m_detailDraws) {
+			const double each = 1.0 / (double)m_detailDraws;
+			uint64_t parts = 0;
+			for (uint64_t ns : m_nsLaps) parts += ns;
+			gxvkLog("frame %u: a draw takes %.0f ns (%u draws timed part by part): %.0f checking for reuse, %.0f describing the shader, %.0f textures and samplers, %.0f uniform blocks, %.0f finding program and pipeline, %.0f recording commands, %.0f the rest (buffers, streamed vertices)",
+			        m_frame, each * (double)m_nsDetail, m_detailDraws, each * (double)m_nsLaps[kLapReuse],
+			        each * (double)m_nsLaps[kLapDescribe], each * (double)m_nsLaps[kLapTextures], each * (double)m_nsLaps[kLapBlocks],
+			        each * (double)m_nsLaps[kLapLookup], each * (double)m_nsLaps[kLapCommands],
+			        each * (double)(m_nsDetail > parts ? m_nsDetail - parts : 0));
+		}
+		gxvkLog("frame %u: %.1f textures filled a frame (%u KB at full size)", m_frame,
+		        (double)m_texturesFilled / (frames ? frames : 1), (unsigned)(m_textureBytesFilled / (frames ? frames : 1) >> 10));
+		for (uint64_t &ns : m_nsLaps) ns = 0;
+		m_nsDetail = 0;
+		m_detailDraws = 0;
+		m_texturesFilled = 0;
+		m_textureBytesFilled = 0;
 		m_buffersReplaced = m_texturesReplaced = 0;
 		m_bufferBytesCopied = 0;
 		m_statsFrame = m_frame;
@@ -3049,6 +3142,9 @@ bool GXVkPipeline::uploadTexture(WebGLTexture *texture, GXVkTexture *target)
 		return (size_t)w * h * f.bytesPerPixel;
 	};
 
+	m_texturesFilled++;
+	m_textureBytesFilled += levelBytes(width, height);
+
 	// How many of Direct3D's levels can be uploaded as they are.
 	uint32_t stored = 0;
 	if (f.format != VK_FORMAT_UNDEFINED) {
@@ -3290,6 +3386,18 @@ VkSampler GXVkPipeline::getSampler(WebGLDevice *dev, unsigned stage, bool hasMip
 void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkCommandBuffer cmd, Bound &bound, bool eyes,
                                      bool eyeShadow)
 {
+	// Everything below comes from the device's state, the kind of primitive
+	// and the image drawn into: all as at the last draw, and so is the state.
+	const uint64_t serial = dev->drawStateSerial();
+	const unsigned eyesKey = (eyes ? 1u : 0u) | (eyeShadow ? 2u : 0u);
+	const void *const into = eyes ? (const void *)&m_eyeColor : (const void *)m_target;
+	if (bound.dynamicValid && bound.dynamicDevice == dev && bound.dynamicSerial == serial && bound.dynamicTopology == primType &&
+	    bound.dynamicEyes == eyesKey && bound.dynamicTarget == into && !(m_cautious & kNoReuse)) return;
+	bound.dynamicDevice = dev;
+	bound.dynamicSerial = serial;
+	bound.dynamicTopology = primType;
+	bound.dynamicEyes = eyesKey;
+	bound.dynamicTarget = into;
 	const D3DVIEWPORT8 &vp = dev->getViewport();
 	GXVkDynamicState s{};
 	s.zEnable = dev->getRenderState(D3DRS_ZENABLE);
@@ -3328,6 +3436,7 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkComm
 	if (bound.dynamicValid && s == bound.dynamic) return;
 	bound.dynamic = s;
 	bound.dynamicValid = true;
+	m_ops.dynamic++;
 	emitDynamicState(cmd, s, target);
 }
 
@@ -3416,12 +3525,14 @@ void GXVkPipeline::updateBlocks(WebGLDevice *dev, const gxff::ProgramDesc &desc)
 	}
 
 	if (!m_blocks.sceneValid || memcmp(&m_scene, &m_blocks.scene, sizeof(m_scene)) != 0) {
+		m_ops.scenes++;
 		m_blocks.sceneAt = (uint32_t)ringAlloc(sizeof(m_scene), m_uniformAlign);
 		memcpy(m_ring.mapped + m_blocks.sceneAt, &m_scene, sizeof(m_scene));
 		m_blocks.scene = m_scene;
 		m_blocks.sceneValid = true;
 	}
 	if (!m_blocks.objectValid || memcmp(&m_object, &m_blocks.object, sizeof(m_object)) != 0) {
+		m_ops.objects++;
 		m_blocks.objectAt = (uint32_t)ringAlloc(sizeof(m_object), m_uniformAlign);
 		memcpy(m_ring.mapped + m_blocks.objectAt, &m_object, sizeof(m_object));
 		m_blocks.object = m_object;
@@ -3438,6 +3549,7 @@ void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
 	if (bound.blocksBound && bound.sceneAt == m_blocks.sceneAt && bound.objectAt == m_blocks.objectAt &&
 	    bound.stereoAt == stereoAt && bound.handAt == m_blocks.handAt) return;
 	const uint32_t offsets[4] = {m_blocks.sceneAt, m_blocks.objectAt, stereoAt, m_blocks.handAt};
+	m_ops.blocks++;
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 4, offsets);
 	bound.blocksBound = true;
 	bound.sceneAt = m_blocks.sceneAt;
@@ -3474,6 +3586,72 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
                               VkBuffer vertexBuffer, VkDeviceSize vertexOffset, VkBuffer indexBuffer,
                               VkDeviceSize indexOffset, unsigned indexFormat, unsigned first, int baseVertex)
 {
+	GXVkLaps laps(m_detail, m_nsLaps);
+	if (m_detail) m_detailDraws++;
+	m_ops.draws++;
+	const int category = s_gxDrawCategory;
+	if (m_last.valid && m_last.device == dev && m_last.stateSerial == dev->drawStateSerial() &&
+	    m_last.generation == m_submitSerial &&
+	    m_last.submission == m_submissionSerial &&
+	    m_last.fvf == fvf && m_last.strideAsked == stride && m_last.primType == primType && m_last.category == category &&
+	    m_last.target == m_target && m_last.xrUI == m_xrUI && m_last.stereoActive == m_xrStereoActive &&
+	    m_last.shroudFold == m_shroudFold && m_last.shroudTexture == m_shroudTexture && !(m_cautious & kNoReuse)) {
+		// The textures too must be as they were: not written to since (that
+		// needs an upload, or another image) and still the same images.
+		bool same = true;
+		for (int s = 0; s < 3; s++) {
+			if (!m_last.sources[s]) continue;
+			const GLTextureState &state = m_last.sources[s]->m_gl;
+			same = same && !state.dirty && state.backend == m_last.textures[s];
+		}
+		const bool omit = m_xrElision.canOmit(m_last.stereoDraw && !m_xrUI && m_captureEvery <= 0, m_xrStereoCoverage,
+		                                      m_xrUILayer.image != VK_NULL_HANDLE, true);
+		if (same && (omit || m_last.flatFound)) {
+			GXVkDraw call;
+			call.primType = primType;
+			call.primCount = primCount;
+			call.fvf = fvf;
+			call.stride = m_last.stride;
+			call.vertexBuffer = vertexBuffer;
+			call.vertexOffset = vertexOffset;
+			call.indexBuffer = indexBuffer;
+			call.indexOffset = indexOffset;
+			call.indexFormat = indexFormat;
+			call.first = first;
+			call.baseVertex = baseVertex;
+			for (int s = 0; s < 3; s++) {
+				call.textures[s] = m_last.textures[s];
+				call.samplers[s] = m_last.samplers[s];
+			}
+			laps.mark(kLapReuse);
+			if (omit) {
+				m_xrElision.omit();
+			} else if (m_last.pipeline != VK_NULL_HANDLE) {
+				beginPass();
+				if (m_inPass) recordDraw(dev, m_cmd, m_bound, m_last.desc, m_last.pipeline, call, false, false);
+			}
+			if (m_last.stereoDraw && m_last.eyePipeline != VK_NULL_HANDLE && beginEyePass()) {
+				recordDraw(dev, m_eyeCmd, m_eyeBound, m_last.eyeDesc, m_last.eyePipeline, call, true, m_last.shadow);
+				m_xrStereoDraws++;
+			}
+			laps.mark(kLapCommands);
+			m_ops.reused++;
+			m_draws++;
+			return;
+		}
+	}
+	laps.mark(kLapReuse);
+	m_last.valid = false;
+	m_last.flatFound = false;
+	m_last.pipeline = m_last.eyePipeline = VK_NULL_HANDLE;
+	const unsigned strideAsked = stride;
+	// As they stand now: should the generation turn over or anything be
+	// handed to the GPU while this draw is being worked out, what is kept
+	// below is not offered to the next one. Within one generation and one
+	// hand-over the uniform blocks stay where they are, and the textures stay
+	// marked as used by commands still to run (usedSubmit, usedSubmission).
+	const uint32_t generation = m_submitSerial, submission = m_submissionSerial;
+
 	gxff::ProgramDesc desc;
 	if (!gxff::describeProgram(dev, fvf, m_shroudFold && m_shroudTexture, &desc, uiPass())) {
 		static bool s_warned = false;
@@ -3496,6 +3674,9 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	call.baseVertex = baseVertex;
 	GXVkTexture **textures = call.textures;
 	VkSampler *samplers = call.samplers;
+	WebGLTexture *sources[3] = {nullptr, nullptr, nullptr};
+	bool whole = true; // may the next draw take this one over
+	laps.mark(kLapDescribe);
 	if (desc.shroud) {
 		// Its own sampler, so a stage's filter settings never change the shroud.
 		if (!m_shroudSampler) {
@@ -3508,9 +3689,13 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		}
 		textures[gxff::kBindShroud] = ensureTexture(m_shroudTexture);
 		samplers[gxff::kBindShroud] = m_shroudSampler;
+		sources[gxff::kBindShroud] = m_shroudTexture;
 		if (!textures[gxff::kBindShroud] || !m_shroudSampler || textures[gxff::kBindShroud] == m_target) {
-			// No usable shroud image: the draw goes ahead unshrouded.
+			// No usable shroud image: the draw goes ahead unshrouded, and is
+			// not offered to the next one, which must look for the image again.
 			textures[gxff::kBindShroud] = nullptr;
+			sources[gxff::kBindShroud] = nullptr;
+			whole = false;
 			gxff::describeProgram(dev, fvf, false, &desc, uiPass());
 		}
 	}
@@ -3518,6 +3703,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		if (!desc.stageReadsTexture[s]) continue;
 		WebGLTexture *texture = dev->getTexture2D(s);
 		textures[s] = ensureTexture(texture);
+		sources[s] = texture;
 		samplers[s] = textures[s] ? getSampler(dev, s, texture->m_levels.size() > 1) : VK_NULL_HANDLE;
 		if (!samplers[s]) return; // already logged where it failed
 		if (textures[s] == m_target) {
@@ -3529,11 +3715,11 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 			return;
 		}
 	}
+	laps.mark(kLapTextures);
 	// Is this a draw of the world that the eyes must see too? The same test as
 	// the GLES backend's: everything the engine draws in 3D with the depth
 	// buffer on, plus the whole stencil shadow sequence; never the 2D
 	// interface, and never a draw that writes no colour for any other reason.
-	const int category = s_gxDrawCategory;
 	const bool shadow = category == GX_DRAWCAT_SHADOWS;
 	const bool effect = category == GX_DRAWCAT_SORTED || category == GX_DRAWCAT_OTHER;
 	const DWORD colorWrite = dev->getRenderState(D3DRS_COLORWRITEENABLE);
@@ -3551,6 +3737,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	}
 
 	updateBlocks(dev, desc);
+	laps.mark(kLapBlocks);
 
 	// When the host shows the eyes' world and not the flat one, the flat one
 	// need not be drawn at all (the caller asks for that in beginXRFrame). Only
@@ -3562,10 +3749,14 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	} else {
 		GXVkProgram *program = getProgram(desc);
 		const VkPipeline pipeline = program->vs ? getPipeline(dev, program, primType, call.fvf, call.stride) : VK_NULL_HANDLE;
+		m_last.pipeline = pipeline;
+		m_last.flatFound = true;
+		laps.mark(kLapLookup);
 		if (pipeline != VK_NULL_HANDLE) {
 			beginPass();
 			if (m_inPass) recordDraw(dev, m_cmd, m_bound, desc, pipeline, call, false, false);
 		}
+		laps.mark(kLapCommands);
 	}
 
 	if (stereoDraw) {
@@ -3588,19 +3779,55 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		GXVkProgram *program = getProgram(eyeDesc);
 		const VkPipeline pipeline =
 			program->vs ? getPipeline(dev, program, primType, call.fvf, call.stride, true, shadow) : VK_NULL_HANDLE;
+		m_last.eyeDesc = eyeDesc;
+		m_last.eyePipeline = pipeline;
+		laps.mark(kLapLookup);
 		if (pipeline != VK_NULL_HANDLE && beginEyePass()) {
 			recordDraw(dev, m_eyeCmd, m_eyeBound, eyeDesc, pipeline, call, true, shadow);
 			m_xrStereoDraws++;
 		}
+		laps.mark(kLapCommands);
 	}
 	m_draws++;
+
+	// For the draw after this one, if nothing but its place and its buffers
+	// differs. Only when every texture the shader reads was found: a draw
+	// that came out without one is worked out again each time.
+	for (int s = 0; s < 3; s++) whole = whole && (!sources[s] || textures[s]);
+	if (whole) {
+		m_last.device = dev;
+		m_last.stateSerial = dev->drawStateSerial();
+		m_last.generation = generation;
+		m_last.submission = submission;
+		m_last.fvf = fvf;
+		m_last.strideAsked = strideAsked;
+		m_last.stride = stride;
+		m_last.primType = primType;
+		m_last.category = category;
+		m_last.target = m_target;
+		m_last.shroudTexture = m_shroudTexture;
+		m_last.xrUI = m_xrUI;
+		m_last.stereoActive = m_xrStereoActive;
+		m_last.shroudFold = m_shroudFold;
+		m_last.desc = desc;
+		for (int s = 0; s < 3; s++) {
+			m_last.sources[s] = sources[s];
+			m_last.textures[s] = textures[s];
+			m_last.samplers[s] = samplers[s];
+		}
+		m_last.stereoDraw = stereoDraw;
+		m_last.shadow = shadow;
+		m_last.valid = true;
+	}
 }
 
 void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &bound, const gxff::ProgramDesc &desc,
                               VkPipeline pipeline, const GXVkDraw &d, bool eyes, bool eyeShadow)
 {
 	if (m_cautious & kCautiousNothingCarried) bound = Bound(); // every bind and state below is issued again
+	m_ops.recorded++;
 	if (bound.pipeline != pipeline) {
+		m_ops.pipelines++;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 		bound.pipeline = pipeline;
 	}
@@ -3617,6 +3844,7 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 		write.descriptorCount = 1;
 		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 		write.pImageInfo = &image;
+		m_ops.textures++;
 		m_pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 1, 1, &write);
 		bound.textureView[s] = view;
 		bound.textureSampler[s] = d.samplers[s];
@@ -3624,14 +3852,17 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 
 	// The world matrix changes on nearly every draw: a push constant.
 	if (!desc.layout.xyzrhw) {
+		m_ops.worlds++;
 		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
 	}
 	if (desc.shroud) {
+		m_ops.shrouds++;
 		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST),
 		                   sizeof(m_shroudST), m_shroudST);
 	}
 
 	if (bound.vertexBuffer != d.vertexBuffer || bound.vertexOffset != d.vertexOffset) {
+		m_ops.vertexBuffers++;
 		vkCmdBindVertexBuffers(cmd, 0, 1, &d.vertexBuffer, &d.vertexOffset);
 		bound.vertexBuffer = d.vertexBuffer;
 		bound.vertexOffset = d.vertexOffset;
@@ -3640,6 +3871,7 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 	if (d.indexFormat != 0) {
 		const VkIndexType type = d.indexFormat == D3DFMT_INDEX32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
 		if (bound.indexBuffer != d.indexBuffer || bound.indexOffset != d.indexOffset || bound.indexType != type) {
+			m_ops.indexBuffers++;
 			vkCmdBindIndexBuffer(cmd, d.indexBuffer, d.indexOffset, type);
 			bound.indexBuffer = d.indexBuffer;
 			bound.indexOffset = d.indexOffset;
@@ -3660,6 +3892,7 @@ void GXVkPipeline::drawIndexed(WebGLDevice *dev, unsigned primType, unsigned /*m
 {
 	if (!m_ready) return;
 	GXVkTimed timed(m_sampling, m_nsDraws);
+	GXVkTimed detailed(m_detail, m_nsDetail);
 	WebGLVertexBuffer *vb = dev->getStream0();
 	WebGLIndexBuffer *ib = dev->getIndices();
 	if (!vb || !ib || !reserveRing(0)) return;
@@ -3675,6 +3908,7 @@ void GXVkPipeline::draw(WebGLDevice *dev, unsigned primType, unsigned startVerte
 {
 	if (!m_ready) return;
 	GXVkTimed timed(m_sampling, m_nsDraws);
+	GXVkTimed detailed(m_detail, m_nsDetail);
 	WebGLVertexBuffer *vb = dev->getStream0();
 	if (!vb || !reserveRing(0)) return;
 	GXVkBuffer *vertices = ensureBuffer(vb->m_gl, vb->m_bits);
@@ -3688,6 +3922,7 @@ void GXVkPipeline::drawUP(WebGLDevice *dev, unsigned primType, unsigned primCoun
 {
 	if (!m_ready || !vertexData) return;
 	GXVkTimed timed(m_sampling, m_nsDraws);
+	GXVkTimed detailed(m_detail, m_nsDetail);
 	const unsigned fvf = dev->getFVF();
 	gxff::FVFLayout l;
 	if (!gxff::parseFVF(fvf, &l)) return;
@@ -3705,6 +3940,7 @@ void GXVkPipeline::drawIndexedUP(WebGLDevice *dev, unsigned primType, unsigned m
 {
 	if (!m_ready || !vertexData || !indexData) return;
 	GXVkTimed timed(m_sampling, m_nsDraws);
+	GXVkTimed detailed(m_detail, m_nsDetail);
 	const unsigned fvf = dev->getFVF();
 	gxff::FVFLayout l;
 	if (!gxff::parseFVF(fvf, &l)) return;

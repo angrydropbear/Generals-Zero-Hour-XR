@@ -1070,6 +1070,7 @@ public:
 	WebGLDevice(IDirect3D8 *parent, const D3DPRESENT_PARAMETERS *pp, HWND focusWindow, DWORD behaviorFlags)
 		: m_parent(parent), m_focusWindow(focusWindow), m_behaviorFlags(behaviorFlags)
 	{
+		s_drawStateSerial++; // see drawStateSerial
 		m_pp = *pp;
 		if (m_pp.BackBufferWidth == 0) m_pp.BackBufferWidth = 800;
 		if (m_pp.BackBufferHeight == 0) m_pp.BackBufferHeight = 600;
@@ -1502,7 +1503,12 @@ public:
 	HRESULT SetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) override
 	{
 		if (!matrix) return D3DERR_INVALIDCALL;
-		if ((size_t)state < kMaxTransforms) m_transforms[state] = *matrix;
+		if ((size_t)state < kMaxTransforms) {
+			// The world matrix changes with nearly every draw and is read
+			// afresh by each: it is the one state that does not count.
+			if (state != D3DTS_WORLD && memcmp(&m_transforms[state], matrix, sizeof(D3DMATRIX)) != 0) s_drawStateSerial++;
+			m_transforms[state] = *matrix;
+		}
 		return D3D_OK;
 	}
 
@@ -1521,6 +1527,7 @@ public:
 	HRESULT SetViewport(const D3DVIEWPORT8 *viewport) override
 	{
 		if (!viewport) return D3DERR_INVALIDCALL;
+		if (memcmp(&m_viewport, viewport, sizeof(m_viewport)) != 0) s_drawStateSerial++;
 		m_viewport = *viewport;
 		return D3D_OK;
 	}
@@ -1535,6 +1542,7 @@ public:
 	HRESULT SetMaterial(const D3DMATERIAL8 *material) override
 	{
 		if (!material) return D3DERR_INVALIDCALL;
+		if (memcmp(&m_material, material, sizeof(m_material)) != 0) s_drawStateSerial++;
 		m_material = *material;
 		return D3D_OK;
 	}
@@ -1549,6 +1557,7 @@ public:
 	HRESULT SetLight(DWORD index, const D3DLIGHT8 *light) override
 	{
 		if (!light || index >= kMaxLights) return D3D_OK;
+		if (memcmp(&m_lights[index], light, sizeof(D3DLIGHT8)) != 0) s_drawStateSerial++;
 		m_lights[index] = *light;
 		return D3D_OK;
 	}
@@ -1562,7 +1571,10 @@ public:
 
 	HRESULT LightEnable(DWORD index, WINBOOL enable) override
 	{
-		if (index < kMaxLights) m_lightEnabled[index] = enable;
+		if (index < kMaxLights && !m_lightEnabled[index] != !enable) {
+			m_lightEnabled[index] = enable;
+			s_drawStateSerial++;
+		}
 		return D3D_OK;
 	}
 
@@ -1578,7 +1590,10 @@ public:
 
 	HRESULT SetRenderState(D3DRENDERSTATETYPE state, DWORD value) override
 	{
-		if ((size_t)state < kMaxRenderStates) m_renderStates[state] = value;
+		if ((size_t)state < kMaxRenderStates && m_renderStates[state] != value) {
+			m_renderStates[state] = value;
+			s_drawStateSerial++;
+		}
 		return D3D_OK;
 	}
 
@@ -1624,6 +1639,9 @@ public:
 		if (stage >= kMaxTextureStages) return D3D_OK;
 		if (pTexture) pTexture->AddRef();
 		if (m_textures[stage]) m_textures[stage]->Release();
+		// The same pointer again is the same texture: the device has held
+		// it since, so it cannot have been freed and another made in its place.
+		if (m_textures[stage] != pTexture) s_drawStateSerial++;
 		m_textures[stage] = pTexture;
 		return D3D_OK;
 	}
@@ -1638,8 +1656,9 @@ public:
 
 	HRESULT SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value) override
 	{
-		if (stage < kMaxTextureStages && (size_t)type < kMaxStageStates) {
+		if (stage < kMaxTextureStages && (size_t)type < kMaxStageStates && m_stageStates[stage][type] != value) {
 			m_stageStates[stage][type] = value;
+			s_drawStateSerial++;
 		}
 		return D3D_OK;
 	}
@@ -1700,6 +1719,7 @@ public:
 	{
 		// FVF codes are valid handles in D3D8; programmable handles are not
 		// created (see CreateVertexShader).
+		if (m_fvf != handle) s_drawStateSerial++;
 		m_fvf = handle;
 		return D3D_OK;
 	}
@@ -1777,6 +1797,14 @@ public:
 	HRESULT DeletePatch(UINT) override { return D3D_OK; }
 
 	// ------- pipeline accessors (WebGLPipeline reads device state) -------
+	// Changes whenever any state a draw reads has changed, the world matrix
+	// and the vertex and index buffers left out (see the setters). A backend
+	// that finds it unchanged since its last draw can reuse what it worked
+	// out for that one, provided it was this device's draw. One count for
+	// all devices, moved on when a device comes or goes, so that a device's
+	// address and this number together never stand for two states; 64 bits,
+	// so that it never comes round again.
+	uint64_t drawStateSerial() const { return s_drawStateSerial; }
 	DWORD getRenderState(DWORD st) const
 	{
 		return ((size_t)st < kMaxRenderStates) ? m_renderStates[st] : 0;
@@ -1810,6 +1838,7 @@ public:
 private:
 	~WebGLDevice()
 	{
+		s_drawStateSerial++; // see drawStateSerial
 		releaseBackBuffers();
 		for (UINT i = 0; i < kMaxTextureStages; i++) {
 			if (m_textures[i]) m_textures[i]->Release();
@@ -1856,6 +1885,7 @@ private:
 	WebGLSurface *m_currentDS = nullptr;
 	WINBOOL m_cursorShown = FALSE;
 
+	static inline uint64_t s_drawStateSerial = 1;
 	D3DMATRIX m_transforms[kMaxTransforms] = {};
 	D3DVIEWPORT8 m_viewport = {};
 	D3DMATERIAL8 m_material = {};
