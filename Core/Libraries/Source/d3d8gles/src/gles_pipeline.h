@@ -133,6 +133,7 @@ public:
 	bool dumpXRStereo(const char *prefix);
 	void setXRPerf(unsigned switches) { m_xrPerf=switches; }
 	unsigned long long drawTotal() const;
+	void setXREyeAxes(const float *) {}
 	void drawXRDecorations(const float *vertices,int count);
 	void drawXRHandShadow(const float *xyz,int count,const float *capA,const float *capB,int capCount,float metre,float strength);
 	GLuint xrStereoTexture(int eye) const { return eye>=0 && eye<2 && m_xrStereoReady ? m_xrStereoTex[(m_xrStereoAtlas || m_xrStereoMultiview) ? 0:eye]:0; }

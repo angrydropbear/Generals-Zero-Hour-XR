@@ -577,6 +577,10 @@ public:
 	// has an equivalent to switch.
 	void setXRPerf(unsigned) override {}
 	unsigned long long drawTotal() const override { return m_drawTotal; }
+	void setXREyeAxes(const float *xy4) override
+	{
+		for (int i = 0; i < 4; i++) m_eyeAxes[i] = xy4 && std::isfinite(xy4[i]) ? std::max(-0.9f, std::min(0.9f, xy4[i])) : 0.0f;
+	}
 	// The backend's own draws into the eye images, after the world is in them.
 	void drawXRDecorations(const float *vertices, int count) override;
 	void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB, int capCount, float metre,
@@ -965,7 +969,9 @@ private:
 	struct Ops {
 		unsigned recorded = 0, pipelines = 0, dynamic = 0, blocks = 0, scenes = 0, objects = 0, textures = 0, worlds = 0,
 		         shrouds = 0, vertexBuffers = 0, indexBuffers = 0, reused = 0, draws = 0;
+		unsigned passes = 0, loads = 0, depthLoads = 0, eyePasses = 0, eyeDepthLost = 0; // rendering passes begun; how many read colour, or depth or stencil, back first
 	} m_ops;
+	VkDeviceSize m_ringLast = 0; // what the stretch before this one used of it (see m_eyeDepthKept)
 	VkDeviceSize m_ringMost = 0; // the most of the streaming buffer used between two waits, since the last statistics line
 	bool m_hostDrawDropped = false;
 
@@ -1052,6 +1058,41 @@ private:
 	bool m_eyeRecording = false, m_eyeInPass = false;
 	bool m_eyeClear = false; // the next pass on the eye images starts them empty
 	GXVkImage m_eyeColor, m_eyeDepth;
+	// Nothing reads the eyes' depth once their pass has ended, so it is not
+	// written back to memory, unless the pass may have to be taken up again
+	// within the frame: when the look at what the pass covered is due
+	// (endXRStereo), when captures are on, when the frame before used more
+	// than half of what the streaming buffer holds (a full buffer ends the
+	// pass), and for a while after any frame in which it happened unforeseen.
+	// Such an unforeseen pass starts from empty depth and is counted
+	// (Ops::eyeDepthLost): it takes a frame that streams over twice what the
+	// one before it did.
+	bool m_eyeDepthKept = false;
+	unsigned m_eyeKeepDepthFrames = 0, m_eyePassesThisFrame = 0;
+	// Fixed foveation of the eye images (debug.gxvk.foveation, GXVK_FOVEATION
+	// elsewhere): 0 none; 1 to 3 by density map, low to high (away from where
+	// the eye looks straight ahead the image is drawn at a half, then a
+	// quarter of its resolution each way); 11 to 13 the same pattern by
+	// shading rate (only the shading is done less often there: edges of
+	// triangles keep their resolution). The device is made with the one asked
+	// for, if it has it. m_eyeRate holds the pattern, a layer for each eye.
+	int m_foveation = 0;
+	bool m_densityMap = false, m_shadingRate = false;
+	VkExtent2D m_rateTexel{16, 16}; // image pixels to one texel of the pattern
+	uint32_t m_rateLayers = 2;
+	GXVkImage m_eyeRate;
+	bool m_eyeRateValid = false, m_eyeRateTried = false; // tried: for this size and these axes
+	float m_eyeAxes[4] = {0, 0, 0, 0}, m_eyeRateAxes[4] = {0, 0, 0, 0};
+	bool buildEyeRate();
+	// A clear of a whole target that arrives before its pass has begun is the
+	// pass's way of starting, instead of reading the target back first.
+	struct LoadClear {
+		bool color = false, depth = false, stencil = false;
+		VkClearColorValue colorValue{};
+		float z = 1.0f;
+		uint32_t stencilValue = 0;
+	} m_loadClear;
+	bool m_uiLayerClear = false; // the next pass starts the UI layer transparent
 	bool m_xrStereoActive = false; // between beginXRStereo and endXRStereo
 	bool m_xrStereoReady = false;  // the eye images hold this frame's world
 	bool m_xrStereoSeen = false;   // beginXRStereo was called this frame
@@ -1077,7 +1118,15 @@ private:
 	//      build 21 did: one generation in flight, not two
 	//  16  every draw is worked out from the device's state, as up to build
 	//      22: no reuse of the draw before when nothing changed (m_last)
-	enum { kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4, kWaitEachFrame = 8, kNoReuse = 16 };
+	//  32  the eyes' depth is written back to memory after every pass, as up
+	//      to build 24
+	//  64  every pass reads its target back before a clear, as up to build 24
+	// 128  nothing is drawn into the eye images (for measuring what the rest
+	//      of a frame costs the GPU: the picture is wrong on purpose)
+	enum {
+		kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4, kWaitEachFrame = 8, kNoReuse = 16,
+		kEyeDepthStored = 32, kTargetsReadBack = 64, kNoEyeDraws = 128,
+	};
 	int m_cautious = 0;
 	std::unordered_map<uint64_t, uint32_t> m_vertexLayoutIds; // fvf and stride -> a number for the pipeline key
 	VkPipeline m_decorPipeline = VK_NULL_HANDLE, m_handPipeline = VK_NULL_HANDLE;
@@ -1274,12 +1323,13 @@ bool GXVkPipeline::createDevice()
 	// current desktop drivers. Push descriptors bind textures without
 	// descriptor-set bookkeeping; dynamic vertex input keeps the vertex format
 	// out of the pipeline key.
-	const char *extensions[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
+	const char *extensions[3] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, nullptr};
+	const char *const required[] = {extensions[0], extensions[1]};
 	uint32_t extCount = 0;
 	vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, nullptr);
 	std::vector<VkExtensionProperties> available(extCount);
 	vkEnumerateDeviceExtensionProperties(m_physical, nullptr, &extCount, available.data());
-	for (const char *name : extensions) {
+	for (const char *name : required) {
 		bool found = false;
 		for (const VkExtensionProperties &ext : available) found = found || strcmp(ext.extensionName, name) == 0;
 		if (!found) {
@@ -1291,9 +1341,83 @@ bool GXVkPipeline::createDevice()
 	vkGetPhysicalDeviceProperties(m_physical, &props);
 	m_uniformAlign = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 1;
 
+	// Fixed foveation: what the device has of the two ways, and the one asked for.
+	const auto hasExtension = [&available](const char *name) {
+		for (const VkExtensionProperties &ext : available) {
+			if (strcmp(ext.extensionName, name) == 0) return true;
+		}
+		return false;
+	};
+	const bool densityExt = hasExtension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+	const bool rateExt = hasExtension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT haveDensity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR haveRate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+	VkPhysicalDeviceFragmentDensityMapPropertiesEXT densityProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+	VkPhysicalDeviceFragmentShadingRatePropertiesKHR rateProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+	{
+		VkPhysicalDeviceFeatures2 more{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+		VkPhysicalDeviceProperties2 moreProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+		if (densityExt) {
+			more.pNext = &haveDensity;
+			moreProps.pNext = &densityProps;
+		}
+		if (rateExt) {
+			haveRate.pNext = more.pNext;
+			more.pNext = &haveRate;
+			rateProps.pNext = moreProps.pNext;
+			moreProps.pNext = &rateProps;
+		}
+		if (more.pNext) {
+			vkGetPhysicalDeviceFeatures2(m_physical, &more);
+			vkGetPhysicalDeviceProperties2(m_physical, &moreProps);
+		}
+		haveDensity.pNext = haveRate.pNext = nullptr;
+	}
+	VkFormatProperties densityFormat{}, rateFormat{};
+	vkGetPhysicalDeviceFormatProperties(m_physical, VK_FORMAT_R8G8_UNORM, &densityFormat);
+	vkGetPhysicalDeviceFormatProperties(m_physical, VK_FORMAT_R8_UINT, &rateFormat);
+	const bool densityUsable = densityExt && haveDensity.fragmentDensityMap && haveDensity.fragmentDensityMapNonSubsampledImages &&
+		have11.multiview && (densityFormat.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_DENSITY_MAP_BIT_EXT) &&
+		(densityFormat.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+	const bool rateUsable = rateExt && haveRate.pipelineFragmentShadingRate && haveRate.attachmentFragmentShadingRate &&
+		have11.multiview && (rateFormat.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
+		(rateFormat.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+		rateProps.minFragmentShadingRateAttachmentTexelSize.width > 0 && rateProps.minFragmentShadingRateAttachmentTexelSize.height > 0;
+	m_foveation = gxvkSetting("debug.gxvk.foveation", "GXVK_FOVEATION");
+	m_densityMap = m_foveation >= 1 && m_foveation <= 3 && densityUsable;
+	m_shadingRate = m_foveation >= 11 && m_foveation <= 13 && rateUsable;
+	if (m_densityMap) {
+		const VkExtent2D least = densityProps.minFragmentDensityTexelSize, most = densityProps.maxFragmentDensityTexelSize;
+		m_rateTexel = {std::max(16u, least.width), std::max(16u, least.height)};
+		if (most.width) m_rateTexel.width = std::min(m_rateTexel.width, most.width);
+		if (most.height) m_rateTexel.height = std::min(m_rateTexel.height, most.height);
+		m_rateLayers = 2;
+	} else if (m_shadingRate) {
+		m_rateTexel = rateProps.minFragmentShadingRateAttachmentTexelSize;
+		m_rateLayers = rateProps.layeredShadingRateAttachments ? 2 : 1;
+	}
+	gxvkLog("device: fixed foveation by density map %s (pattern texel %ux%u to %ux%u), by shading rate %s (texel %ux%u to %ux%u, up to %ux%u pixels a shade, a layer for each eye %s)",
+	        densityUsable ? "possible" : "not possible", densityProps.minFragmentDensityTexelSize.width,
+	        densityProps.minFragmentDensityTexelSize.height, densityProps.maxFragmentDensityTexelSize.width,
+	        densityProps.maxFragmentDensityTexelSize.height, rateUsable ? "possible" : "not possible",
+	        rateProps.minFragmentShadingRateAttachmentTexelSize.width, rateProps.minFragmentShadingRateAttachmentTexelSize.height,
+	        rateProps.maxFragmentShadingRateAttachmentTexelSize.width, rateProps.maxFragmentShadingRateAttachmentTexelSize.height,
+	        rateProps.maxFragmentSize.width, rateProps.maxFragmentSize.height, rateProps.layeredShadingRateAttachments ? "yes" : "no");
+	if (m_foveation) {
+		gxvkLog("debug.gxvk.foveation %d: %s", m_foveation,
+		        m_densityMap ? "the eye images are drawn through a density map" :
+		        m_shadingRate ? "the eye images are shaded at a rate set by an attachment" : "not available here, the eye images stay as they are");
+	}
+
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT wantDensity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+	wantDensity.fragmentDensityMap = wantDensity.fragmentDensityMapNonSubsampledImages = VK_TRUE;
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR wantRate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+	wantRate.pipelineFragmentShadingRate = wantRate.attachmentFragmentShadingRate = VK_TRUE;
 	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT wantVertexInput{
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
 	wantVertexInput.vertexInputDynamicState = VK_TRUE;
+	if (m_densityMap) wantVertexInput.pNext = &wantDensity;
+	if (m_shadingRate) wantVertexInput.pNext = &wantRate;
 	VkPhysicalDeviceVulkan13Features want13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &wantVertexInput};
 	want13.dynamicRendering = VK_TRUE;
 	want13.shaderDemoteToHelperInvocation = VK_TRUE; // what `discard` compiles to; required of every 1.3 device
@@ -1317,6 +1441,8 @@ bool GXVkPipeline::createDevice()
 	info.pQueueCreateInfos = &queue;
 	info.enabledExtensionCount = 2;
 	info.ppEnabledExtensionNames = extensions;
+	if (m_densityMap) extensions[info.enabledExtensionCount++] = VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME;
+	if (m_shadingRate) extensions[info.enabledExtensionCount++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
 	const VkResult created = m_hooks.createDevice ?
 		(VkResult)m_hooks.createDevice(m_hooks.user, reinterpret_cast<void *>(vkGetInstanceProcAddr), m_physical, &info,
 		                               reinterpret_cast<void **>(&m_device)) :
@@ -1560,6 +1686,9 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 		        (m_cautious & kLayoutWhileDrawing) ? " vertex layout set while drawing;" : "",
 		        (m_cautious & kWaitEachFrame) ? " every frame waits for the GPU;" : "");
 		if (m_cautious & kNoReuse) gxvkLog("debug.gxvk.cautious: every draw worked out afresh");
+		if (m_cautious & kEyeDepthStored) gxvkLog("debug.gxvk.cautious: the eyes' depth written back after every pass");
+		if (m_cautious & kTargetsReadBack) gxvkLog("debug.gxvk.cautious: targets read back before a clear");
+		if (m_cautious & kNoEyeDraws) gxvkLog("debug.gxvk.cautious: NOTHING DRAWN INTO THE EYE IMAGES (a measurement, not a picture)");
 	}
 	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
@@ -1761,6 +1890,7 @@ bool GXVkPipeline::finishPrevious()
 void GXVkPipeline::openGeneration(bool otherHalf)
 {
 	if (m_ringHead - m_ringBase > m_ringMost) m_ringMost = m_ringHead - m_ringBase;
+	m_ringLast = m_ringHead - m_ringBase;
 	if (otherHalf) m_ringBase = m_ringBase ? 0 : kRingHalf;
 	m_ringHead = m_ringBase;
 	if (m_staging.empty() && m_stagingSpare) {
@@ -1851,6 +1981,8 @@ void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayo
 			return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
 			return {VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT};
+		case VK_IMAGE_LAYOUT_GENERAL: // the foveation pattern: written once, then read by every eye pass
+			return {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
 		default: // UNDEFINED: nothing to wait for, contents are not kept
 			return {VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0};
 		}
@@ -1886,11 +2018,32 @@ void GXVkPipeline::beginPass()
 	VkRenderingAttachmentInfo depth = color;
 	depth.imageView = depthImage->view;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	VkRenderingAttachmentInfo stencil = depth;
+	// What a clear asked for before the pass began (see clear and beginXRUI).
+	if (m_loadClear.color) {
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		color.clearValue.color = m_loadClear.colorValue;
+	}
+	if (m_loadClear.depth) {
+		depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		depth.clearValue.depthStencil = {m_loadClear.z, m_loadClear.stencilValue};
+	}
+	if (m_loadClear.stencil) {
+		stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		stencil.clearValue.depthStencil = {m_loadClear.z, m_loadClear.stencilValue};
+	}
 	VkRenderingAttachmentInfo colors[2] = {color, color};
 	if (uiPass()) {
 		transition(m_xrUILayer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		colors[1].imageView = m_xrUILayer.view;
+		if (m_uiLayerClear) {
+			colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+			colors[1].clearValue = VkClearValue{};
+		}
 	}
+	m_ops.passes++;
+	if (color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) m_ops.loads++;
+	if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) m_ops.depthLoads++;
 
 	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
 	info.renderArea = {{0, 0}, {colorImage.width, colorImage.height}};
@@ -1898,7 +2051,7 @@ void GXVkPipeline::beginPass()
 	info.colorAttachmentCount = uiPass() ? 2 : 1;
 	info.pColorAttachments = colors;
 	info.pDepthAttachment = &depth;
-	info.pStencilAttachment = &depth;
+	info.pStencilAttachment = &stencil;
 	vkCmdBeginRendering(m_cmd, &info);
 	m_inPass = true;
 	if (m_target) {
@@ -2043,11 +2196,15 @@ bool GXVkPipeline::beginXRUI(bool elideWorldCopy)
 	}
 
 	m_xrUI = true;
+	m_uiLayerClear = !(m_cautious & kTargetsReadBack);
 	beginPass();
+	const bool cleared = m_uiLayerClear && m_inPass;
+	m_uiLayerClear = false;
 	if (!m_inPass) {
 		m_xrUI = false;
 		return false;
 	}
+	if (cleared) return true;
 	VkClearAttachment transparent{};
 	transparent.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	transparent.colorAttachment = 1;
@@ -2066,6 +2223,8 @@ void GXVkPipeline::destroyEyes()
 {
 	destroyImage(m_eyeColor);
 	destroyImage(m_eyeDepth);
+	destroyImage(m_eyeRate);
+	m_eyeRateValid = m_eyeRateTried = false;
 	m_eyeInPass = false;
 	m_xrStereoActive = m_xrStereoReady = m_xrStereoCoverage = false;
 	m_xrStereoProbeWait = 0;
@@ -2101,6 +2260,15 @@ bool GXVkPipeline::beginEyePass()
 	depth.imageView = m_eyeDepth.view;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	depth.clearValue.depthStencil = {1.0f, 0};
+	// A pass taken up again after one that did not keep its depth: defined, and counted.
+	if (!m_eyeClear && !m_eyeDepthKept) {
+		depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		m_ops.eyeDepthLost++;
+	}
+	m_eyeDepthKept = m_eyeKeepDepthFrames > 0 || m_captureEvery > 0 || (m_cautious & kEyeDepthStored) != 0 ||
+	                 (!m_xrStereoCoverage && m_xrStereoProbeWait == 0) || m_ringLast > kRingHalf / 2 ||
+	                 m_ringHead - m_ringBase > kRingHalf / 2;
+	if (!m_eyeDepthKept) depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
 	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
 	info.renderArea = {{0, 0}, {m_eyeColor.width, m_eyeColor.height}};
@@ -2110,9 +2278,23 @@ bool GXVkPipeline::beginEyePass()
 	info.pColorAttachments = &color;
 	info.pDepthAttachment = &depth;
 	info.pStencilAttachment = &depth;
+	VkRenderingFragmentDensityMapAttachmentInfoEXT density{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
+	VkRenderingFragmentShadingRateAttachmentInfoKHR rate{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
+	if (m_eyeRateValid && m_densityMap) {
+		density.imageView = m_eyeRate.view;
+		density.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		info.pNext = &density;
+	} else if (m_eyeRateValid && m_shadingRate) {
+		rate.imageView = m_eyeRate.view;
+		rate.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		rate.shadingRateAttachmentTexelSize = m_rateTexel;
+		info.pNext = &rate;
+	}
 	vkCmdBeginRendering(m_eyeCmd, &info);
 	m_eyeInPass = true;
 	m_eyeClear = false;
+	m_ops.eyePasses++;
+	m_eyePassesThisFrame++;
 	return true;
 }
 
@@ -2122,6 +2304,119 @@ void GXVkPipeline::endEyePass()
 	vkCmdEndRendering(m_eyeCmd);
 	m_eyeInPass = false;
 	transition(m_eyeCmd, m_eyeColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); // as the XR host samples it
+}
+
+// The foveation pattern for the eye images as they are now: full resolution
+// around where each eye looks straight ahead, a half and then a quarter each
+// way further out. The device reads a density map when a pass that names it
+// is begun, so the pattern is finished on the GPU before any such pass is
+// recorded: both waits here happen once for a size and a pair of axes.
+bool GXVkPipeline::buildEyeRate()
+{
+	const int level = m_foveation % 10;
+	// Distance from the axis, in half-images, where a half and where a quarter begins.
+	const float halfFrom = level >= 3 ? 0.40f : level == 2 ? 0.55f : 0.70f;
+	const float quarterFrom = level >= 3 ? 0.75f : level == 2 ? 0.90f : 1e9f;
+	const uint32_t width = (m_eyeColor.width + m_rateTexel.width - 1) / m_rateTexel.width;
+	const uint32_t height = (m_eyeColor.height + m_rateTexel.height - 1) / m_rateTexel.height;
+	m_eyeRateValid = false;
+	if (!width || !height || level < 1 || level > 3) return false;
+	submitAndWait(); // nothing recorded may still name the old pattern
+	if (m_eyeRate.width != width || m_eyeRate.height != height || m_eyeRate.layers != m_rateLayers) {
+		destroyImage(m_eyeRate);
+		const bool made = createImage(m_eyeRate, width, height, m_densityMap ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UINT,
+		                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+		                                  (m_densityMap ? VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT :
+		                                                  VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR),
+		                              VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, m_rateLayers);
+		if (!made) {
+			destroyImage(m_eyeRate);
+			gxvkLog("fixed foveation: no %ux%u pattern image, the eye images are drawn whole", width, height);
+			return false;
+		}
+	}
+	if (!beginCommands()) return false;
+	transition(m_eyeRate, VK_IMAGE_LAYOUT_GENERAL);
+	VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+	color.imageView = m_eyeRate.view;
+	color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+	info.renderArea = {{0, 0}, {width, height}};
+	info.layerCount = m_rateLayers;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	vkCmdBeginRendering(m_cmd, &info);
+	// Each row of each layer as runs of one zone; one clear for each zone.
+	std::vector<VkClearRect> runs[3];
+	unsigned tiles[3] = {0, 0, 0};
+	for (uint32_t layer = 0; layer < m_rateLayers; layer++) {
+		// One layer for both eyes: around the middle between their axes.
+		const float ax = m_rateLayers == 2 ? m_eyeAxes[layer * 2] : 0.5f * (m_eyeAxes[0] + m_eyeAxes[2]);
+		const float ay = m_rateLayers == 2 ? m_eyeAxes[layer * 2 + 1] : 0.5f * (m_eyeAxes[1] + m_eyeAxes[3]);
+		const float cx = (ax + 1.0f) * 0.5f * (float)m_eyeColor.width;
+		const float cy = (1.0f - ay) * 0.5f * (float)m_eyeColor.height; // the images are top row first
+		for (uint32_t y = 0; y < height; y++) {
+			const float dy = (((float)y + 0.5f) * (float)m_rateTexel.height - cy) / (0.5f * (float)m_eyeColor.height);
+			uint32_t start = 0;
+			int zone = -1;
+			for (uint32_t x = 0; x <= width; x++) {
+				int here = -1;
+				if (x < width) {
+					const float dx = (((float)x + 0.5f) * (float)m_rateTexel.width - cx) / (0.5f * (float)m_eyeColor.width);
+					const float distance = sqrtf(dx * dx + dy * dy);
+					here = distance < halfFrom ? 0 : distance < quarterFrom ? 1 : 2;
+					tiles[here]++;
+				}
+				if (here == zone) continue;
+				if (zone >= 0) {
+					VkClearRect run{};
+					run.rect = {{(int32_t)start, (int32_t)y}, {x - start, 1}};
+					run.baseArrayLayer = layer;
+					run.layerCount = 1;
+					runs[zone].push_back(run);
+				}
+				zone = here;
+				start = x;
+			}
+		}
+	}
+	for (int zone = 0; zone < 3; zone++) {
+		if (runs[zone].empty()) continue;
+		VkClearAttachment value{};
+		value.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		value.colorAttachment = 0;
+		if (m_densityMap) {
+			// Density each way: 1, 1/2, 1/4.
+			value.clearValue.color.float32[0] = value.clearValue.color.float32[1] = zone == 0 ? 1.0f : zone == 1 ? 0.5f : 0.25f;
+		} else {
+			// log2 of the width in bits 2 and 3, of the height in bits 0 and 1: 1x1, 2x2, 4x4 pixels a shade.
+			value.clearValue.color.uint32[0] = zone == 0 ? 0u : zone == 1 ? 5u : 10u;
+		}
+		vkCmdClearAttachments(m_cmd, 1, &value, (uint32_t)runs[zone].size(), runs[zone].data());
+	}
+	vkCmdEndRendering(m_cmd);
+	// A density map is read on the CPU side when a pass that names it is
+	// begun: what was written is made visible to that read before the wait.
+	VkImageMemoryBarrier seen{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	seen.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	seen.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	seen.oldLayout = seen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	seen.srcQueueFamilyIndex = seen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	seen.image = m_eyeRate.image;
+	seen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, m_rateLayers};
+	vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 0,
+	                     nullptr, 1, &seen);
+	if (!submitAndWait()) return false;
+	memcpy(m_eyeRateAxes, m_eyeAxes, sizeof(m_eyeAxes));
+	m_eyeRateValid = true;
+	const unsigned all = tiles[0] + tiles[1] + tiles[2];
+	gxvkLog("fixed foveation %d by %s: pattern %ux%u for a %ux%u image, %u layer(s); axes %.2f %.2f and %.2f %.2f; %u%% of the image whole, %u%% at a half each way, %u%% at a quarter",
+	        m_foveation, m_densityMap ? "density map" : "shading rate", width, height, m_eyeColor.width, m_eyeColor.height,
+	        m_rateLayers, m_eyeAxes[0], m_eyeAxes[1], m_eyeAxes[2], m_eyeAxes[3], all ? 100 * tiles[0] / all : 0,
+	        all ? 100 * tiles[1] / all : 0, all ? 100 * tiles[2] / all : 0);
+	return true;
 }
 
 bool GXVkPipeline::beginXRStereo(int width, int height, const float *left, const float *right, const float *board,
@@ -2159,6 +2454,14 @@ bool GXVkPipeline::beginXRStereo(int width, int height, const float *left, const
 	m_stereo.aspect = aspect;
 	m_blocks.stereoValid = false;
 
+	if ((m_densityMap || m_shadingRate) &&
+	    (!m_eyeRateTried || memcmp(m_eyeAxes, m_eyeRateAxes, sizeof(m_eyeAxes)) != 0)) {
+		// Once for a size and a pair of axes; if it fails the images are drawn whole.
+		buildEyeRate();
+		m_eyeRateTried = true;
+		memcpy(m_eyeRateAxes, m_eyeAxes, sizeof(m_eyeAxes));
+	}
+
 	// Opened now, so the images are emptied even if nothing is drawn into them.
 	endEyePass();
 	m_eyeClear = true;
@@ -2176,6 +2479,8 @@ void GXVkPipeline::endXRStereo()
 	// that were seen to hold something: looked at once when a pass first has
 	// draws, and again every 120 passes while they stay empty. A pass that is
 	// looked at costs a wait for the GPU; one that is trusted costs nothing.
+	// The measurement without eye draws shows its empty images all the same.
+	if (m_cautious & kNoEyeDraws) m_xrStereoCoverage = true;
 	if (m_xrStereoDraws && !m_xrStereoCoverage && m_xrStereoProbeWait == 0) {
 		bool covered = true;
 		std::vector<uint8_t> pixels;
@@ -2309,6 +2614,7 @@ VkPipeline GXVkPipeline::eyeOverlayPipeline(VkPipeline &cached, bool &failed, co
 void GXVkPipeline::drawEyeOverlay(VkPipeline pipeline, const float *vertices, uint32_t count, uint32_t floatsPerVertex,
                                   bool depthWrite, bool pulledForward, const GXVkHandBlock *hand)
 {
+	if (m_cautious & kNoEyeDraws) return; // the measurement leaves these out too
 	const VkDeviceSize bytes = (VkDeviceSize)count * floatsPerVertex * sizeof(float);
 	if (!reserveRing(bytes + sizeof(GXVkHandBlock) + m_uniformAlign + 64) || !beginEyePass()) return;
 	if (hand) {
@@ -2508,6 +2814,21 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 	}
 	if (count == 0) return;
 
+	// The whole target, before its pass has begun: the pass starts cleared,
+	// and nothing is read back from memory first.
+	if (!m_inPass && x0 == 0 && y0 == 0 && x1 == targetWidth && y1 == targetHeight && !(m_cautious & kTargetsReadBack)) {
+		m_loadClear = LoadClear();
+		m_loadClear.color = (flags & D3DCLEAR_TARGET) != 0;
+		m_loadClear.depth = (flags & D3DCLEAR_ZBUFFER) != 0;
+		m_loadClear.stencil = (flags & D3DCLEAR_STENCIL) != 0;
+		m_loadClear.colorValue = attachments[0].clearValue.color; // the first entry is the colour, if there is one
+		m_loadClear.z = z;
+		m_loadClear.stencilValue = (uint32_t)stencil;
+		beginPass();
+		m_loadClear = LoadClear();
+		return;
+	}
+
 	beginPass();
 	if (!m_inPass) return;
 	VkClearRect rect{};
@@ -2525,6 +2846,10 @@ void GXVkPipeline::present()
 		submit();
 	}
 	m_settleDue = true;
+	// A frame whose eye pass was taken up again: the next ones keep their depth.
+	if (m_eyePassesThisFrame > 1) m_eyeKeepDepthFrames = 600;
+	else if (m_eyeKeepDepthFrames) m_eyeKeepDepthFrames--;
+	m_eyePassesThisFrame = 0;
 	if (m_sampling) m_sampledFrames++;
 	m_frame++;
 	m_sampling = (m_frame & 7) == 0;
@@ -2571,6 +2896,11 @@ void GXVkPipeline::present()
 		        100.0 * per * m_ops.blocks, 100.0 * per * m_ops.scenes, 100.0 * per * m_ops.objects, 100.0 * per * m_ops.textures,
 		        100.0 * per * m_ops.worlds, 100.0 * per * m_ops.shrouds, 100.0 * per * m_ops.vertexBuffers,
 		        100.0 * per * m_ops.indexBuffers);
+		gxvkLog("frame %u: %.1f passes begun a frame on the frame's own targets (%.1f of them reading colour back first, %.1f depth or stencil) and %.2f on the eye images; %u eye passes went on without the depth of the one before%s",
+		        m_frame, (double)m_ops.passes / (frames ? frames : 1), (double)m_ops.loads / (frames ? frames : 1),
+		        (double)m_ops.depthLoads / (frames ? frames : 1),
+		        (double)m_ops.eyePasses / (frames ? frames : 1), m_ops.eyeDepthLost,
+		        m_eyeRateValid ? (m_densityMap ? "; eye images foveated by density map" : "; eye images foveated by shading rate") : "");
 		m_ops = Ops();
 		if (m_detailDraws) {
 			const double each = 1.0 / (double)m_detailDraws;
@@ -2993,6 +3323,17 @@ VkPipeline GXVkPipeline::buildPipeline(VkShaderModule vs, VkShaderModule fs, uns
 	info.pDynamicState = &dynamic;
 	info.pVertexInputState = vertexInput;
 	info.layout = m_layout;
+	// A pipeline of the eye pass says which foveation attachment that pass may
+	// have; with a shading rate, also that the attachment's rate is the one used.
+	VkPipelineFragmentShadingRateStateCreateInfoKHR shading{VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+	if (viewMask && m_densityMap) info.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
+	if (viewMask && m_shadingRate) {
+		info.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+		shading.fragmentSize = {1, 1};
+		shading.combinerOps[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+		shading.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+		rendering.pNext = &shading;
+	}
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	gxvkOk(vkCreateGraphicsPipelines(m_device, pipelineCache(), 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
 	m_pipelinesMade++;
@@ -3638,7 +3979,8 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 				if (m_inPass) recordDraw(dev, m_cmd, m_bound, m_last.desc, m_last.pipeline, call, false, false);
 			}
 			if (m_last.stereoDraw && m_last.eyePipeline != VK_NULL_HANDLE && beginEyePass()) {
-				recordDraw(dev, m_eyeCmd, m_eyeBound, m_last.eyeDesc, m_last.eyePipeline, call, true, m_last.shadow);
+				if (!(m_cautious & kNoEyeDraws))
+					recordDraw(dev, m_eyeCmd, m_eyeBound, m_last.eyeDesc, m_last.eyePipeline, call, true, m_last.shadow);
 				m_xrStereoDraws++;
 			}
 			laps.mark(kLapCommands);
@@ -3791,7 +4133,7 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		m_last.eyePipeline = pipeline;
 		laps.mark(kLapLookup);
 		if (pipeline != VK_NULL_HANDLE && beginEyePass()) {
-			recordDraw(dev, m_eyeCmd, m_eyeBound, eyeDesc, pipeline, call, true, shadow);
+			if (!(m_cautious & kNoEyeDraws)) recordDraw(dev, m_eyeCmd, m_eyeBound, eyeDesc, pipeline, call, true, shadow);
 			m_xrStereoDraws++;
 		}
 		laps.mark(kLapCommands);

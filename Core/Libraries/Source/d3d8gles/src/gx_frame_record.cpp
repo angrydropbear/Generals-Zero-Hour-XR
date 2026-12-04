@@ -429,6 +429,9 @@ public:
 	bool dumpXRStereo(const char *prefix) override { return m_real->dumpXRStereo(prefix); }
 	void setXRPerf(unsigned switches) override { m_real->setXRPerf(switches); }
 	unsigned long long drawTotal() const override { return m_real->drawTotal(); }
+	// Not written to the file: a frame played back has its foveation, if any,
+	// around the middle of each eye image.
+	void setXREyeAxes(const float *xy4) override { m_real->setXREyeAxes(xy4); }
 	void drawXRDecorations(const float *vertices, int count) override
 	{
 		if (m_file && vertices && count > 0) {

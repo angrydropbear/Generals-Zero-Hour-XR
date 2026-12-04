@@ -59,6 +59,7 @@
 	X(vkGetPhysicalDeviceFormatProperties) \
 	X(vkGetPhysicalDeviceMemoryProperties) \
 	X(vkGetPhysicalDeviceProperties) \
+	X(vkGetPhysicalDeviceProperties2) \
 	X(vkGetPhysicalDeviceQueueFamilyProperties)
 
 // Asked of the device. Core up to Vulkan 1.3 only; extension functions are

@@ -168,6 +168,11 @@ public:
 	virtual bool dumpXRStereo(const char *prefix) = 0;
 	virtual void setXRPerf(unsigned switches) = 0;
 	virtual unsigned long long drawTotal() const = 0;
+	// GeneralsX @feature Vulkan 04/12/2026 Where each eye looks straight ahead
+	// in its own image, for fixed foveation: x and y for the left eye, then
+	// the right, in clip space (-1 to 1, y up; 0 0 is the middle of the
+	// image). Given before beginXRStereo. A backend without foveation ignores it.
+	virtual void setXREyeAxes(const float *xy4) = 0;
 	virtual void drawXRDecorations(const float *vertices, int count) = 0;
 	virtual void drawXRHandShadow(const float *xyz, int count, const float *capA, const float *capB,
 	                              int capCount, float metre, float strength) = 0;

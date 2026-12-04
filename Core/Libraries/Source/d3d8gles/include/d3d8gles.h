@@ -149,6 +149,9 @@ enum : unsigned {
 	D3D8GLES_XRPERF_HYGIENE=16, // poll glGetError every 30th frame
 };
 extern "C" void d3d8gles_SetXRPerf(unsigned switches);
+// Where each eye looks straight ahead in its image (clip space x, y for the
+// left eye, then the right): the centre of fixed foveation where a backend has it.
+extern "C" void d3d8gles_SetXREyeAxes(const float *xy4);
 // The owed flat-framebuffer bind (XRDeferredTarget.h), kept by the GL call layer.
 extern "C" void d3d8gles_DeferFramebuffer(unsigned flat,unsigned stereo);
 extern "C" void d3d8gles_SettleFramebuffer();

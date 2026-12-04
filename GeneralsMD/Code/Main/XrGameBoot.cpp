@@ -883,6 +883,16 @@ void GX_XR_BeginStereoWorld() {
 	// head-relative so the fragment stage can test a horizontal horizon circle.
 	float shaderBoard[16];memcpy(shaderBoard,board,sizeof(shaderBoard));
 	if(s_worldFrame.observer) {shaderBoard[12]-=head.x;shaderBoard[13]-=head.y;shaderBoard[14]-=head.z;}
+	// GeneralsX @feature Vulkan 04/12/2026 Straight ahead of each eye, in that
+	// eye's clip space: where the projection built from its field of view puts
+	// the view axis. The centre of the renderer's fixed foveation.
+	float axes[4];
+	for(int eye=0;eye<2;++eye) {
+		const auto &v=s_worldFrame.fov[eye];
+		const float l=tanf(v.angleLeft),r=tanf(v.angleRight),d=tanf(v.angleDown),u=tanf(v.angleUp);
+		axes[eye*2]=fabsf(r-l)>.01f ? -(r+l)/(r-l):0;axes[eye*2+1]=fabsf(u-d)>.01f ? -(u+d)/(u-d):0;
+	}
+	d3d8gles_SetXREyeAxes(axes);
 	s_renderReady=d3d8gles_BeginXRStereo(s_worldFrame.width,s_worldFrame.height,clip[0],clip[1],shaderBoard,
 		s_worldFrame.observer ? -kXrObserverFarMetres:float(h)/w,camera,s_worldFrame.atlasStereo,s_worldFrame.multiviewStereo);
 }
