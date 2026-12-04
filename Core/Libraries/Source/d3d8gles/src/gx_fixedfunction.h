@@ -275,6 +275,12 @@ struct ProgramDesc {
 	// 3: placed by each eye's matrix, not cut off (shadow volumes: cutting one
 	// face would unbalance the stencil count).
 	int stereo = 0;
+	// stereo 1 on the tabletop: the board's edges cut the triangles themselves
+	// (clip planes written by the vertex shader), where otherwise every pixel
+	// beyond an edge is rasterised, shaded and then thrown away. The picture
+	// is the same; the GPU is spared what lies off the board, and a shader
+	// without `discard` lets it reject hidden pixels before shading them.
+	bool stereoClip = false;
 	bool stereoOpaque = false;    // alpha is coverage: an opaque draw writes 1
 	bool stereoViewSpace = false; // positions arrive in view space (particles): back to the world first
 	bool alphaTest = false;
@@ -352,6 +358,7 @@ inline void keyProgram(ProgramDesc *desc)
 	put(d.shroud);
 	put(d.uiLayer);
 	put((uint64_t)d.stereo);
+	put(d.stereoClip);
 	put(d.stereoOpaque);
 	put(d.stereoViewSpace);
 	put(d.alphaTest);
@@ -566,7 +573,7 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 		add(d.stageReadsTexture[1], 3, "vec2", "vUV1");
 		add(d.fog, 4, "float", "vFogDepth");
 		add(d.shroud, 5, "highp vec2", "vShroudUV");
-		add(d.stereo == 1, 6, "highp vec3", "vXrBoard");
+		add(d.stereo == 1 && !d.stereoClip, 6, "highp vec3", "vXrBoard");
 		return v;
 	};
 
@@ -609,7 +616,15 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 			vs += d.stereoViewSpace ? "  vec4 xp = uXrCamera * wpos;\n" : "  vec4 xp = wpos;\n";
 			vs += "  gl_Position = uXrEyes[gl_ViewIndex] * xp;\n";
 			vs += "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n"; // OpenGL's depth range to Vulkan's
-			if (d.stereo == 1) vs += "  vXrBoard = (uXrBoard * xp).xyz;\n";
+			if (d.stereo == 1 && d.stereoClip) {
+				// The six faces of the board's box, as in GX_XR_STEREO_FRAGMENT_BODY:
+				// a distance below zero is beyond that face.
+				vs += "  vec3 xb = (uXrBoard * xp).xyz;\n";
+				vs += "  gl_ClipDistance[0] = 0.5 - xb.x;\n  gl_ClipDistance[1] = 0.5 + xb.x;\n";
+				vs += "  gl_ClipDistance[2] = uXrAspect * 0.5 - xb.y;\n  gl_ClipDistance[3] = uXrAspect * 0.5 + xb.y;\n";
+				vs += "  gl_ClipDistance[4] = xb.z + 0.15;\n";
+				vs += "  gl_ClipDistance[5] = " GX_XR_BOARD_CEILING_GLSL("uXrBoard") " - xb.z;\n";
+			} else if (d.stereo == 1) vs += "  vXrBoard = (uXrBoard * xp).xyz;\n";
 		}
 	}
 	// Diffuse colour: lighting / vertex colour (stored BGRA) / white.
@@ -678,14 +693,15 @@ inline void generateShaders(const ProgramDesc &d, std::string *vertex, std::stri
 		snprintf(b, sizeof(b), "layout(set=1, binding=%d) uniform sampler2D uShroudTex;\n", kBindShroud);
 		fs += b;
 	}
-	if (d.stereo == 1) fs += kStereoBlock;
+	const bool edgesPerPixel = d.stereo == 1 && !d.stereoClip;
+	if (edgesPerPixel) fs += kStereoBlock;
 	fs += varyings("in");
 	fs += "layout(location=0) out vec4 fragColor;\n";
 	if (d.uiLayer) fs += "layout(location=1) out vec4 xrUI;\n";
 	// The board's edges, in the very words the GLES backend uses.
-	if (d.stereo == 1) fs += "const int uXrActive = 1;\n";
+	if (edgesPerPixel) fs += "const int uXrActive = 1;\n";
 	fs += "void main() {\n";
-	if (d.stereo == 1) fs += GX_XR_STEREO_FRAGMENT_BODY;
+	if (edgesPerPixel) fs += GX_XR_STEREO_FRAGMENT_BODY;
 	fs += "  vec4 cur = vCol;\n";
 	for (int s = 0; s < d.stagesUsed; s++) {
 		char texv[32], texa[32];
