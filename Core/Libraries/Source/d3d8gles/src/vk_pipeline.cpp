@@ -1123,11 +1123,13 @@ private:
 	//  64  every pass reads its target back before a clear, as up to build 24
 	// 128  nothing is drawn into the eye images (for measuring what the rest
 	//      of a frame costs the GPU: the picture is wrong on purpose)
-	// 256  the world is cut off at the board's edges pixel by pixel, as up
-	//      to build 25, not by clip planes
+	// 256  the world is cut off at the board's edges by clip planes in the
+	//      vertex shader, not pixel by pixel. The same picture, and on the
+	//      Quest 3 less than half the speed (28 frames a second against 65,
+	//      GPU 29 ms against 12.6 at zoom 3, build 26): kept for other GPUs
 	enum {
 		kCautiousNothingCarried = 2, kLayoutWhileDrawing = 4, kWaitEachFrame = 8, kNoReuse = 16,
-		kEyeDepthStored = 32, kTargetsReadBack = 64, kNoEyeDraws = 128, kBoardCutPerPixel = 256,
+		kEyeDepthStored = 32, kTargetsReadBack = 64, kNoEyeDraws = 128, kBoardClipPlanes = 256,
 	};
 	bool m_clipPlanes = false; // the device has six clip distances for a vertex shader
 	int m_cautious = 0;
@@ -1433,8 +1435,8 @@ bool GXVkPipeline::createDevice()
 	// The board's edges as clip planes (gxff::ProgramDesc::stereoClip).
 	m_clipPlanes = have.features.shaderClipDistance != VK_FALSE && props.limits.maxClipDistances >= 6;
 	want.features.shaderClipDistance = m_clipPlanes ? VK_TRUE : VK_FALSE;
-	gxvkLog("device: clip planes in the vertex shader %s (%u at most)",
-	        m_clipPlanes ? "yes" : "NO, the board's edges are cut pixel by pixel", props.limits.maxClipDistances);
+	gxvkLog("device: clip planes in the vertex shader %s (%u at most; used only with debug.gxvk.cautious 256)",
+	        m_clipPlanes ? "yes" : "no", props.limits.maxClipDistances);
 	m_anisotropy = have.features.samplerAnisotropy ? std::min(props.limits.maxSamplerAnisotropy, 16.0f) : 1.0f;
 
 	const float priority = 1.0f;
@@ -1697,7 +1699,7 @@ bool GXVkPipeline::initContext(int backbufferWidth, int backbufferHeight, SDL_Wi
 		if (m_cautious & kEyeDepthStored) gxvkLog("debug.gxvk.cautious: the eyes' depth written back after every pass");
 		if (m_cautious & kTargetsReadBack) gxvkLog("debug.gxvk.cautious: targets read back before a clear");
 		if (m_cautious & kNoEyeDraws) gxvkLog("debug.gxvk.cautious: NOTHING DRAWN INTO THE EYE IMAGES (a measurement, not a picture)");
-		if (m_cautious & kBoardCutPerPixel) gxvkLog("debug.gxvk.cautious: the board's edges cut pixel by pixel");
+		if (m_cautious & kBoardClipPlanes) gxvkLog("debug.gxvk.cautious: the board's edges cut by clip planes");
 	}
 	m_ready = (m_deviceReady || (createInstance() && pickPhysicalDevice() && createDevice())) &&
 	          createBackbuffer((uint32_t)backbufferWidth, (uint32_t)backbufferHeight) && createDrawResources();
@@ -4126,10 +4128,10 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 		                                              dev->getRenderState(D3DRS_DESTBLEND) == D3DBLEND_ONE);
 		eyeDesc.uiLayer = false;
 		eyeDesc.stereo = shadowFill ? 2 : shadow && colorless ? 3 : 1;
-		// On the tabletop (a positive aspect; the observer's round horizon is
-		// no plane) the board's edges clip the triangles.
+		// When asked for, on the tabletop (a positive aspect; the observer's
+		// round horizon is no plane) the board's edges clip the triangles.
 		eyeDesc.stereoClip = eyeDesc.stereo == 1 && m_clipPlanes && m_stereo.aspect > 0 && !eyeDesc.layout.xyzrhw &&
-		                     !(m_cautious & kBoardCutPerPixel);
+		                     (m_cautious & kBoardClipPlanes) != 0;
 		eyeDesc.stereoOpaque = !shadow && !blend;
 		// Particles arrive already in view space, with the view matrix left at
 		// identity: the head-centred camera takes them back to the world.

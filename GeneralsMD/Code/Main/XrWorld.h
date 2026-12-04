@@ -147,6 +147,23 @@ inline bool xrObserverValidGround(XrVector3f p,XrVector3f lo,XrVector3f hi,bool 
 inline float xrMapCoverage(float zoom,float tableWidth) {
 	return std::clamp(zoom,.5f,3.0f)*std::clamp(tableWidth/1.1f,.5f,3.64f);
 }
+// GeneralsX @performance Vulkan 05/12/2026 A rectangle of the world's ground
+// (any height) against the board, for leaving out terrain that cannot be seen:
+// 0 wholly beyond one edge of the board, with `margin` world units to spare,
+// 2 wholly on it, 1 anything else.
+inline int xrBoardRect(const float *mapping,float aspect,float x0,float y0,float x1,float y1,float margin) {
+	const float r=margin*sqrtf(mapping[0]*mapping[0]+mapping[1]*mapping[1]),half=aspect*.5f;
+	const float xs[]={x0,x1,x0,x1},ys[]={y0,y0,y1,y1};
+	int beyond[4]={},inside=0;
+	for(int i=0;i<4;++i) {
+		const float px=mapping[0]*xs[i]+mapping[4]*ys[i]+mapping[12],py=mapping[1]*xs[i]+mapping[5]*ys[i]+mapping[13];
+		if(!std::isfinite(px+py)) return 1;
+		beyond[0]+=px>.5f+r;beyond[1]+=px<-.5f-r;beyond[2]+=py>half+r;beyond[3]+=py<-half-r;
+		inside+=fabsf(px)<=.5f && fabsf(py)<=half;
+	}
+	if(beyond[0]==4 || beyond[1]==4 || beyond[2]==4 || beyond[3]==4) return 0;
+	return inside==4 ? 2:1;
+}
 inline bool xrBoardContainsSphere(const float *mapping,float aspect,XrVector3f center,float radius) {
 	const XrVector3f p={mapping[0]*center.x+mapping[4]*center.y+mapping[12],
 		mapping[1]*center.x+mapping[5]*center.y+mapping[13],mapping[10]*center.z+mapping[14]};

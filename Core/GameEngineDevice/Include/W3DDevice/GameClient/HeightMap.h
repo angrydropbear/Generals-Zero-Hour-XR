@@ -36,6 +36,7 @@
 #include "Common/GameType.h"
 #include "W3DDevice/GameClient/WorldHeightMap.h"
 #include "W3DDevice/GameClient/BaseHeightMap.h"
+#include "W3DDevice/GameClient/TerrainBoardRuns.h"
 
 
 // Adjust the triangles to make cliff sides most attractive.  jba.
@@ -118,6 +119,8 @@ protected:
 	///update vertex buffers associated with the given rectangle
 	void initDestAlphaLUT();	///<initialize water depth LUT stored in m_destAlphaTexture
 	void renderTerrainPass(CameraClass *pCamera);	///< renders additional terrain pass.
+	Bool drawBoardRuns();	///< XR: draws the patches the board shows; false when there is no board to cut by.
+	std::vector<GXTerrainRun> m_boardRuns;	///< what drawBoardRuns() found, kept for its storage
 	virtual Int	getNumExtraBlendTiles(Bool visible) override { return visible?m_numVisibleExtraBlendTiles:m_numExtraBlendTiles;}
 	void freeIndexVertexBuffers();
 	void renderExtraBlendTiles();	///< render 3-way blend tiles that have blend of 3 textures.

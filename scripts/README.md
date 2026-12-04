@@ -293,6 +293,9 @@ Utilities for large-scale code refactoring and fixes:
   battle; actual order execution still needs the game/headset acceptance test.
 - `xr-board-test.cpp` - Sampled cut-face mesh, finite bounds, closed base trim,
   vertex layout and maximum decoration budget. Use Main/OpenXR includes.
+- `xr-terrain-runs-test.cpp` - Which rows of which terrain patch the XR board shows
+  (`TerrainBoardRuns.h`) against a cell-by-cell count over random windows, origins and
+  boards, and the board's test of a rectangle of the ground. Use Main/OpenXR includes.
 - `xr-world-test.cpp` - World-to-board mapping, expanded map coverage/culling, uniform height/scale,
   rotation, invalid-input rejection, per-eye projection, stencil policy and
   spatial-ray clipping, beam endpoint geometry and bounded HQ eye extents.

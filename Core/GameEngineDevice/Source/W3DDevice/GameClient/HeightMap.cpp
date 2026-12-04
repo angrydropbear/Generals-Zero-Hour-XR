@@ -2093,6 +2093,9 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 		// GeneralsX @performance Codex 20/09/2026 P26-2 submits each shared
 		// terrain buffer once. The expanded 16-bit index buffer addresses every
 		// unchanged patch in the batch, eliminating up to nine calls/state binds.
+		// GeneralsX @performance Vulkan 05/12/2026 On the XR board, only what
+		// the board shows of each buffer.
+		if (!drawBoardRuns())
 		for (Int batch=0; batch<m_numVertexBufferBatches; ++batch)
 		{
 			const Int firstTile=batch*TERRAIN_TILES_PER_VERTEX_BUFFER;
@@ -2227,6 +2230,48 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 
 
 
+// GeneralsX @performance Vulkan 05/12/2026 The terrain window is drawn whole
+// whatever the XR board shows of it, and the renderer then cuts away what lies
+// beyond the board's edges: two thirds of the triangles of a recorded frame.
+// Here the patches wholly off the board are left out and a patch across an
+// edge is drawn from its first to its last row of cells on the board
+// (TerrainBoardRuns.h), in as many draws as there are unbroken index ranges.
+// The index and vertex buffers are bound by the caller as for the whole
+// window. Returns false, having drawn nothing, when there is no board to cut
+// by: the caller draws everything.
+Bool HeightMapRenderObjClass::drawBoardRuns()
+{
+#if defined(__ANDROID__)
+	extern int GX_XR_BoardRect(float x0, float y0, float x1, float y1);
+	if (!m_map || !m_vertexBufferTiles || GX_XR_BoardRect(0, 0, 0, 0) < 0)
+		return false;
+	// A cell of the window to the world, as updateVB() places its vertices.
+	const Real left = (m_map->getDrawOrgX() - m_map->getBorderSizeInline()) * MAP_XY_FACTOR;
+	const Real bottom = (m_map->getDrawOrgY() - m_map->getBorderSizeInline()) * MAP_XY_FACTOR;
+	const auto rect = [left, bottom](Int x0, Int y0, Int x1, Int y1) {
+		const Int seen = GX_XR_BoardRect(left + x0 * MAP_XY_FACTOR, bottom + y0 * MAP_XY_FACTOR,
+			left + x1 * MAP_XY_FACTOR, bottom + y1 * MAP_XY_FACTOR);
+		return seen < 0 ? 1 : seen;
+	};
+	if (!gxTerrainBoardRuns(m_x, m_y, m_originX, m_originY, m_numVBTilesX, m_numVBTilesY, VERTEX_BUFFER_TILE_LENGTH,
+			TERRAIN_TILES_PER_VERTEX_BUFFER, rect, m_boardRuns))
+		return false;
+	Int bound = -1;
+	for (const GXTerrainRun &run : m_boardRuns)
+	{
+		if (run.batch >= m_numVertexBufferBatches)
+			continue;
+		if (bound != run.batch)
+			DX8Wrapper::Set_Vertex_Buffer(m_vertexBufferTiles[bound = run.batch]);
+		if (Is_Hidden() == 0)
+			DX8Wrapper::Draw_Triangles(run.startIndex, run.polygons, run.minVertex, run.vertices);
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 ///Performs additional terrain rendering pass, blending in the black shroud texture.
 void HeightMapRenderObjClass::renderTerrainPass(CameraClass *pCamera)
 {
@@ -2237,6 +2282,7 @@ void HeightMapRenderObjClass::renderTerrainPass(CameraClass *pCamera)
 	DX8Wrapper::Set_Index_Buffer(m_indexBuffer,0);
 
 #if defined(__ANDROID__)
+	if (!drawBoardRuns())
 	for (Int batch=0; batch<m_numVertexBufferBatches; ++batch)
 	{
 		const Int firstTile=batch*TERRAIN_TILES_PER_VERTEX_BUFFER;

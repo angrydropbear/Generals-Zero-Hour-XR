@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -757,6 +758,22 @@ int GX_XR_CullSphere(const SphereClass &sphere) {
 		return xrObserverContainsSphere(eye,{sphere.Center.X,sphere.Center.Y,sphere.Center.Z},sphere.Radius) ? 0:1;
 	}
 	return xrBoardContainsSphere(s_worldMapping,s_worldAspect,{sphere.Center.X,sphere.Center.Y,sphere.Center.Z},sphere.Radius) ? 0:1;
+}
+// GeneralsX @performance Vulkan 05/12/2026 The terrain asks which of its
+// patches the board shows (TerrainBoardRuns.h): 0 none of this rectangle of
+// the ground, 1 some, 2 all of it, and -1 when there is no board to ask (no
+// stereo world being drawn, the observer's view with its round horizon, or
+// `adb shell setprop debug.gxvk.terraincull 0`, read once at start, for a
+// benchmark to compare the change with itself).
+int GX_XR_BoardRect(float x0,float y0,float x1,float y1) {
+	static int enabled=-1;
+	if(enabled<0) {
+		char value[96]="";
+		enabled=__system_property_get("debug.gxvk.terraincull",value)>0 ? atoi(value)!=0:1;
+		__android_log_print(ANDROID_LOG_INFO,"GeneralsX","XR terrain: patches off the board %s",enabled ? "left out":"DRAWN (debug.gxvk.terraincull 0)");
+	}
+	if(!enabled || !s_renderReady || s_worldFrame.observer) return -1;
+	return xrBoardRect(s_worldMapping,s_worldAspect,x0,y0,x1,y1,MAP_XY_FACTOR);
 }
 // Conservative table coverage, independent of either eye. Quantize allocation
 // to terrain tile blocks rather than reallocating on each tiny zoom change.

@@ -278,8 +278,8 @@ struct ProgramDesc {
 	// stereo 1 on the tabletop: the board's edges cut the triangles themselves
 	// (clip planes written by the vertex shader), where otherwise every pixel
 	// beyond an edge is rasterised, shaded and then thrown away. The picture
-	// is the same; the GPU is spared what lies off the board, and a shader
-	// without `discard` lets it reject hidden pixels before shading them.
+	// is the same, but the Quest 3's GPU took more than twice as long over it
+	// (build 26), so it is only used when asked for.
 	bool stereoClip = false;
 	bool stereoOpaque = false;    // alpha is coverage: an opaque draw writes 1
 	bool stereoViewSpace = false; // positions arrive in view space (particles): back to the world first
