@@ -58,6 +58,12 @@
 
 #include "Common/UnitTimings.h" //Contains the DO_UNIT_TIMINGS define jba.
 
+#ifdef __ANDROID__
+#include <stdlib.h>
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
 #define no_INTENSE_DEBUG
 
 #define DEBUG_QPF
@@ -1112,6 +1118,31 @@ PathfindCellInfo *PathfindCellInfo::s_firstFree = nullptr;
 // The pathfinding will then switch over to the corrected pathfinding code for SH clients
 Bool s_useFixedPathfinding = false;
 Bool s_forceCleanCells = false;
+
+// GeneralsX @feature Vulkan 05/12/2026 The corrected path finder from the first
+// frame of a match, when asked for: `adb shell setprop debug.gxvk.fastpath 1`,
+// read once at start. In a match of eight players path finding is a quarter of
+// the game thread's time on the headset, and four tenths of that is the retail
+// compatible insertion into the open list, which walks the list from its head
+// for every cell; the corrected code inserts from whichever end is nearer.
+// Units can take other paths with it, so a match no longer plays out as the
+// retail game's does, and a replay fits only the setting it was recorded with.
+// That is why it stays a switch and is off unless asked for.
+static Bool gxFixedPathfindingFromStart()
+{
+#ifdef __ANDROID__
+	static int asked = -1;
+	if (asked < 0) {
+		char value[PROP_VALUE_MAX] = {0};
+		asked = __system_property_get("debug.gxvk.fastpath", value) > 0 && atoi(value) != 0 ? 1 : 0;
+		__android_log_print(ANDROID_LOG_INFO, "GeneralsX", "Path finding: %s",
+			asked ? "the corrected path finder from the start (debug.gxvk.fastpath 1)" : "retail compatible");
+	}
+	return asked != 0;
+#else
+	return false;
+#endif
+}
 
 void PathfindCellInfo::forceCleanPathFindCellInfos()
 {
@@ -4100,7 +4131,7 @@ void Pathfinder::reset()
 	m_zoneManager.reset();
 
 #if RETAIL_COMPATIBLE_PATHFINDING
-	s_useFixedPathfinding = false;
+	s_useFixedPathfinding = gxFixedPathfindingFromStart();
 	s_forceCleanCells = false;
 #endif
 
