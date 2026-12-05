@@ -728,7 +728,7 @@ static void xrPerfScheduling(XrHello &x,bool wantThread,bool wantLevels,bool wan
 		threadResult=setThread ? int(setThread(x.session,XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,uint32_t(gettid()))):-1;
 		// GeneralsX @performance Vulkan 05/12/2026 Unless the Vulkan backend has a
 		// thread of its own that makes the driver's calls (debug.gxvk.thread,
-		// gxvk_host.h). 1: that one is the renderer's helper. 2: it is left to
+		// gxvk_host.h). 1: that one is the renderer's helper. 2, the default: it is left to
 		// the system. 3: it is the renderer, and this thread the application.
 		int recorderSetting=0;
 		const unsigned recorder=gxvk_RecorderThread(&recorderSetting);

@@ -10,9 +10,10 @@
 # The second form draws frame files (gx_frame_record.cpp), such as ones the
 # game recorded on the headset, instead of the test cases.
 #
-# GXVK_THREAD  1: with the backend's recording thread (debug.gxvk.thread on the
-#              headset). The pictures must come out the same as without it,
-#              and the validation layer watches what each thread touches.
+# GXVK_THREAD  0: without the backend's recording thread (debug.gxvk.thread on
+#              the headset), which is on unless this says otherwise. The
+#              pictures must come out the same both ways, and the validation
+#              layer watches what each thread touches.
 # VULKAN_SDK   SDK root (default E:/VulkanSDK/1.4.363.0)
 # CXX          compiler (default g++)
 # Captured frames (PNG) and the binary go to the output directory

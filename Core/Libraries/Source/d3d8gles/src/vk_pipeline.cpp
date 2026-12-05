@@ -82,8 +82,9 @@ static void gxvkLog(const char *fmt, ...)
 }
 
 // A number chosen at launch: an Android system property (adb shell setprop),
-// an environment variable elsewhere. 0 if it is not set.
-static int gxvkSetting(const char *property, const char *environment)
+// an environment variable elsewhere. If it is not set (or set to nothing):
+// unset, 0 for most.
+static int gxvkSetting(const char *property, const char *environment, int unset = 0)
 {
 	char value[96] = {0};
 #if defined(__ANDROID__)
@@ -94,7 +95,7 @@ static int gxvkSetting(const char *property, const char *environment)
 	const char *found = getenv(environment);
 	if (found) snprintf(value, sizeof(value), "%s", found);
 #endif
-	return atoi(value);
+	return value[0] ? atoi(value) : unset;
 }
 
 static bool gxvkOk(VkResult result, const char *what)
@@ -926,10 +927,10 @@ private:
 	void destroyEyes();
 
 	// ---- The recording thread ---------------------------------------------
-	// debug.gxvk.thread (GXVK_THREAD elsewhere), 0 by default: the driver's
-	// call for every command of the frame's command buffer and of the eyes'
-	// is made on the thread that asks for it, the game's. Above 0 a second
-	// thread makes those calls: the game's thread notes each command down
+	// debug.gxvk.thread (GXVK_THREAD elsewhere). At 0 the driver's call for
+	// every command of the frame's command buffer and of the eyes' is made
+	// on the thread that asks for it, the game's. Above 0 a second thread
+	// makes those calls: the game's thread notes each command down
 	// (record) and goes on to work out the next draw while the driver is
 	// still busy with this one. The driver is given the same calls in the
 	// same order either way (play).
@@ -943,7 +944,10 @@ private:
 	// their own and stay with the game's thread.
 	//
 	//   1  the thread is named to the headset's runtime as a renderer's helper
-	//   2  it is left to the system's scheduler
+	//   2  it is left to the system's scheduler (the default since build 31:
+	//      on the Quest 3 a match with seven computer players went from 36
+	//      to 46 frames a second, a quiet one lost nothing, and naming the
+	//      thread, 1 and 3, did no better)
 	//   3  it is named as the renderer, and the game's thread as the application
 	GXItemStream *m_stream = nullptr; // null: no recording thread
 	int m_threadSetting = 0;
@@ -1766,7 +1770,7 @@ bool GXVkPipeline::createDevice()
 	m_eyeCmd = freshCommands(false);
 	m_uploadCmd = freshCommands(true);
 	if (!m_cmd || !m_eyeCmd || !m_uploadCmd) return false;
-	m_threadSetting = gxvkSetting("debug.gxvk.thread", "GXVK_THREAD");
+	m_threadSetting = gxvkSetting("debug.gxvk.thread", "GXVK_THREAD", 2);
 	if (m_threadSetting > 0) startRecorder();
 	m_deviceReady = true;
 	return true;
