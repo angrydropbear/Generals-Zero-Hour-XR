@@ -28,6 +28,7 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/PathfindOpenListFast.h"
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -1144,6 +1145,165 @@ static Bool gxFixedPathfindingFromStart()
 #endif
 }
 
+// GeneralsX @feature Vulkan 05/12/2026 The retail compatible open list without
+// its walk. PathfindOpenListFast.h says how a cell's place is looked up; here
+// is what makes that safe to use in the retail compatible path finder, whose
+// lists are not always what they should be.
+//
+// The look-up is right as long as the open list is a proper list in order of
+// cost. Every way it can stop being one is watched for, by what the pointers
+// say and never by a cell's flags: a list reset while cells are still on it, a
+// cell taken off that is not on it, a cell put on the open or the closed list
+// while it is still linked into one, and an open list as long as the walk's
+// own limit. The first four leave cells behind that still point into lists, so
+// from then on and until the next map nothing but the retail walk is used
+// ("poisoned"); the last only until the list is empty again.
+//
+// `adb shell setprop debug.gxvk.pathinsert 0` leaves all of it out; 2 also does
+// the walk for every cell and counts the cells the look-up put elsewhere (there
+// should be none: the log line P1 says).
+static GXOpenListFast<PathfindCellInfo> s_gxOpenBooks;
+static const PathfindCellList* s_gxOpenList = nullptr;		///< the list the books are of
+static const PathfindCellList* s_gxClosedList = nullptr;
+static Bool s_gxListsPoisoned = false;
+static UnsignedInt s_gxLookedUp = 0, s_gxWalked = 0, s_gxElsewhere = 0, s_gxPoisonings = 0;
+
+static void gxListLog(const char* what)
+{
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_INFO, "gx-xr-boot", "P1 open list: %s; %u looked up, %u walked, %u put elsewhere, %u times stopped",
+		what, s_gxLookedUp, s_gxWalked, s_gxElsewhere, s_gxPoisonings);
+#else
+	(void)what;
+#endif
+}
+
+static int gxOpenListMode()
+{
+	static int mode = -1;
+	if (mode < 0) {
+		mode = 1;
+#ifdef __ANDROID__
+		char value[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.gxvk.pathinsert", value) > 0 && value[0] >= '0' && value[0] <= '2')
+			mode = value[0] - '0';
+#endif
+		gxListLog(mode == 0 ? "walked as retail (debug.gxvk.pathinsert 0)" : mode == 2 ? "looked up and checked against the walk" : "looked up");
+	}
+	return mode;
+}
+
+static void gxListsPoison(const char* why)
+{
+	if (!s_gxListsPoisoned) {
+		++s_gxPoisonings;
+		gxListLog(why);
+	}
+	s_gxListsPoisoned = true;
+	s_gxOpenBooks.fast = false;
+}
+
+void PathfindCell::gxListsNewMap()
+{
+	if (s_gxLookedUp || s_gxWalked)
+		gxListLog("new map");
+	s_gxListsPoisoned = false;
+	s_gxOpenList = nullptr;
+	s_gxClosedList = nullptr;
+	s_gxOpenBooks.restart(nullptr, false);
+}
+
+void PathfindCell::gxListReset(PathfindCellList& list, PathfindCell* newHead)
+{
+	if (s_useFixedPathfinding || gxOpenListMode() == 0)
+		return;
+	if (list.m_head != nullptr)
+		gxListsPoison("a list was reset with cells still on it");
+	// Only the open list is ever set to a cell.
+	if (newHead && !s_gxOpenList)
+		s_gxOpenList = &list;
+	if (&list == s_gxOpenList)
+		s_gxOpenBooks.restart(newHead ? newHead->m_info : nullptr, !s_gxListsPoisoned && (!newHead || newHead->m_info));
+}
+
+Bool PathfindCell::gxOpenListInsert(PathfindCellList& list)
+{
+	const int mode = gxOpenListMode();
+	if (mode == 0)
+		return false;
+	if (m_info->m_nextOpen || m_info->m_prevOpen || list.m_head == this || (s_gxClosedList && s_gxClosedList->m_head == this))
+		gxListsPoison("a cell was put on the open list while still on a list");
+	if (!s_gxOpenList) {
+		s_gxOpenList = &list;
+		s_gxOpenBooks.restart(nullptr, false);
+	}
+	PathfindCellInfo* head = nullptr;
+	Bool usable = !s_gxListsPoisoned && &list == s_gxOpenList;
+	if (usable && !list.m_head) {
+		if (s_gxOpenBooks.fast && s_gxOpenBooks.count != 0) {
+			gxListsPoison("the open list was emptied behind its books");
+			usable = false;
+		} else {
+			s_gxOpenBooks.restart(nullptr, true);
+		}
+	} else if (usable) {
+		head = list.m_head->m_info;
+		if (!head) {
+			s_gxOpenBooks.fast = false;
+			usable = false;
+		}
+	}
+	PathfindCellInfo* walkWouldPutItBefore = nullptr;
+	if (usable && mode == 2)
+		walkWouldPutItBefore = GXOpenListFast<PathfindCellInfo>::retailPlace(head, m_info->m_totalCost, PATHFIND_CELLS_PER_FRAME);
+	if (!usable || !s_gxOpenBooks.insert(m_info, head, PATHFIND_CELLS_PER_FRAME)) {
+		++s_gxWalked;
+		return false;
+	}
+	// what the walk does besides linking
+	m_info->m_open = true;
+	m_info->m_closed = false;
+	if (head == m_info)
+		list.m_head = this;
+	if (mode == 2 && m_info->m_nextOpen != walkWouldPutItBefore) {
+		if (++s_gxElsewhere <= 8)
+			gxListLog("a cell was NOT put where the walk puts it");
+	}
+	if ((++s_gxLookedUp & 0x1FFFFF) == 0)
+		gxListLog("so far");
+	return true;
+}
+
+void PathfindCell::gxOpenListRemoving(PathfindCellList& list)
+{
+	if (s_gxListsPoisoned || gxOpenListMode() == 0 || !m_info)
+		return;
+	const Bool member = (m_info->m_prevOpen ? m_info->m_prevOpen->m_nextOpen == m_info : list.m_head == this)
+		&& (m_info->m_nextOpen ? m_info->m_nextOpen->m_prevOpen == m_info : true);
+	if (!member) {
+		gxListsPoison("a cell was taken off the open list that is not on it");
+		return;
+	}
+	if (&list == s_gxOpenList && !s_gxOpenBooks.removing(m_info, list.m_head ? list.m_head->m_info : nullptr))
+		gxListsPoison("the open list and its books do not agree");
+}
+
+void PathfindCell::gxClosedListAdding(PathfindCellList& list)
+{
+	if (s_gxListsPoisoned || gxOpenListMode() == 0)
+		return;
+	s_gxClosedList = &list;
+	if (m_info->m_nextOpen || m_info->m_prevOpen || list.m_head == this || (s_gxOpenList && s_gxOpenList->m_head == this))
+		gxListsPoison("a cell was put on the closed list while still on a list");
+}
+
+void PathfindCellList::reset(PathfindCell* newHead)
+{
+	PathfindCell::gxListReset(*this, newHead);
+	m_head = newHead;
+	m_tail = nullptr;
+}
+
 void PathfindCellInfo::forceCleanPathFindCellInfos()
 {
 	for (Int i = 0; i < CELL_INFOS_TO_ALLOCATE - 1; i++) {
@@ -1884,7 +2044,9 @@ void PathfindCell::putOnSortedOpenList( PathfindCellList &list )
 {
 #if RETAIL_COMPATIBLE_PATHFINDING
 	if (!s_useFixedPathfinding) {
-		forwardInsertionSortRetailCompatible(list);
+		// GeneralsX @feature Vulkan 05/12/2026 Looked up where that can be trusted, walked where not.
+		if (!gxOpenListInsert(list))
+			forwardInsertionSortRetailCompatible(list);
 		return;
 	}
 #endif
@@ -1905,6 +2067,10 @@ void PathfindCell::removeFromOpenList( PathfindCellList &list )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding)
+		gxOpenListRemoving(list);
+#endif
 	if (m_info->m_nextOpen)
 		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
 	else {
@@ -1947,6 +2113,7 @@ Int PathfindCell::releaseOpenList( PathfindCellList &list )
 		if (curInfo->m_nextOpen) {
 			list.m_head = curInfo->m_nextOpen->m_cell;
 		} else {
+			list.m_head = nullptr;	// GeneralsX: the last cell is let go here, so the reset leaves none behind (gxListReset)
 			list.reset();
 		}
 		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
@@ -1982,6 +2149,7 @@ Int PathfindCell::releaseClosedList( PathfindCellList &list )
 		if (curInfo->m_nextOpen) {
 			list.m_head = curInfo->m_nextOpen->m_cell;
 		} else {
+			list.m_head = nullptr;	// GeneralsX: as in releaseOpenList
 			list.reset();
 		}
 		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
@@ -2001,6 +2169,10 @@ void PathfindCell::putOnClosedList( PathfindCellList &list )
 	// only put on list if not already on it
 	if (m_info->m_closed == FALSE)
 	{
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (!s_useFixedPathfinding)
+			gxClosedListAdding(list);
+#endif
 		m_info->m_closed = FALSE;
 		m_info->m_closed = TRUE;
 
@@ -4133,6 +4305,7 @@ void Pathfinder::reset()
 #if RETAIL_COMPATIBLE_PATHFINDING
 	s_useFixedPathfinding = gxFixedPathfindingFromStart();
 	s_forceCleanCells = false;
+	PathfindCell::gxListsNewMap();
 #endif
 
 #if RTS_ZEROHOUR && RETAIL_COMPATIBLE_CRC

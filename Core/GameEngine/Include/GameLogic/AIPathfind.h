@@ -205,9 +205,12 @@ protected:
 // Fits in 4 bits for now
 enum {MAX_WALL_PIECES = 128};
 
+template<class Info> struct GXOpenListFast;	// GeneralsX: PathfindOpenListFast.h
+
 class PathfindCellInfo
 {
 	friend class PathfindCell;
+	template<class Info> friend struct GXOpenListFast;
 public:
 #if RETAIL_COMPATIBLE_PATHFINDING
 	static void forceCleanPathFindCellInfos();
@@ -246,6 +249,8 @@ protected:
 	/// @todo Do we need both mark values in this cell?  Can't store a single value and compare it?
 	UnsignedInt m_open:1;													///< place for marking this cell as on the open list
 	UnsignedInt m_closed:1;												///< place for marking this cell as on the closed list
+	// GeneralsX @feature Vulkan 05/12/2026 In bits this word had to spare, so the record keeps its size.
+	UnsignedInt m_gxListCost:16;									///< the cost this cell was put on the open list with (PathfindOpenListFast.h)
 };
 
 // TheSuperHackers @info The PathfindCellList class acts as a new management class for the pathfindcell open and closed lists
@@ -257,7 +262,9 @@ public:
 	PathfindCellList() : m_head(nullptr), m_tail(nullptr) {}
 
 #if RETAIL_COMPATIBLE_PATHFINDING
-	void reset(PathfindCell* newHead = nullptr) { m_head = newHead; m_tail = nullptr; }
+	// GeneralsX @feature Vulkan 05/12/2026 Out of line, in AIPathfind.cpp: it sets the same two
+	// pointers as before, and tells the open list's books (PathfindOpenListFast.h) first.
+	void reset(PathfindCell* newHead = nullptr);
 #else
 	void reset() { m_head = nullptr; m_tail = nullptr; }
 #endif
@@ -336,6 +343,14 @@ public:
 #if RETAIL_COMPATIBLE_PATHFINDING
 	// Forward insertion sort that is 100% retail compatible
 	void forwardInsertionSortRetailCompatible(PathfindCellList& list);
+
+	// GeneralsX @feature Vulkan 05/12/2026 The retail compatible open list without the walk
+	// (PathfindOpenListFast.h). The list that comes out is the same; see AIPathfind.cpp.
+	Bool gxOpenListInsert(PathfindCellList& list);							///< put self where the walk would; false when the walk has to do it
+	void gxOpenListRemoving(PathfindCellList& list);						///< before self is taken off the open list
+	void gxClosedListAdding(PathfindCellList& list);						///< before self is linked into the closed list
+	static void gxListReset(PathfindCellList& list, PathfindCell* newHead);	///< before a list is set to nothing or to one cell
+	static void gxListsNewMap();															///< a new map: nothing known, nothing wrong
 #endif
 
 	// Forward insertion sort, in ascending cost order
