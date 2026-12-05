@@ -438,21 +438,20 @@ bool GXVkPipeline::hostBeginEye(VkImage image, VkFormat format, int width, int h
 	depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 	depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	depth.clearValue.depthStencil = {1.0f, 0};
-	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-	info.renderArea = {{0, 0}, {(uint32_t)width, (uint32_t)height}};
-	info.layerCount = 1;
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
-	info.pDepthAttachment = &depth;
-	info.pStencilAttachment = &depth;
-	vkCmdBeginRendering(m_cmd, &info);
+	GXVkRecBeginRendering begin{};
+	begin.cmd = m_cmd;
+	begin.area = {{0, 0}, {(uint32_t)width, (uint32_t)height}};
+	begin.layers = 1;
+	begin.colorCount = 1;
+	begin.colors[0] = color;
+	begin.depth = begin.stencil = depth;
+	record(begin);
 
 	// +y up on screen, as the host's OpenGL matrices have it; the image is
 	// stored top row first, which is what a Vulkan swapchain wants.
 	const VkViewport viewport{0.0f, (float)height, (float)width, -(float)height, 0.0f, 1.0f};
-	vkCmdSetViewport(m_cmd, 0, 1, &viewport);
 	const VkRect2D scissor{{0, 0}, {(uint32_t)width, (uint32_t)height}};
-	vkCmdSetScissor(m_cmd, 0, 1, &scissor);
+	record(GXVkRecViewport{m_cmd, viewport, scissor});
 	m_bound = Bound{}; // none of it is the game's state
 	m_hostInPass = true;
 	m_hostEye = &eye;
@@ -502,32 +501,24 @@ void GXVkPipeline::hostDraw(const GXVkHostDraw &draw)
 	if (pipeline == VK_NULL_HANDLE) return;
 	const VkCommandBuffer cmd = m_cmd;
 	if (m_bound.pipeline != pipeline) {
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		record(GXVkRecBindPipeline{cmd, pipeline}, false);
 		m_bound.pipeline = pipeline;
 	}
-	vkCmdSetDepthTestEnable(cmd, draw.depthTest != GXVK_HOST_DEPTH_OFF ? VK_TRUE : VK_FALSE);
-	vkCmdSetDepthWriteEnable(cmd, draw.depthWrite ? VK_TRUE : VK_FALSE);
-	vkCmdSetDepthCompareOp(cmd, draw.depthTest == GXVK_HOST_DEPTH_LESS ? VK_COMPARE_OP_LESS :
-	                            draw.depthTest == GXVK_HOST_DEPTH_EQUAL ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL);
+	record(GXVkRecDepthState{cmd, draw.depthTest != GXVK_HOST_DEPTH_OFF ? VK_TRUE : VK_FALSE, draw.depthWrite ? VK_TRUE : VK_FALSE,
+	                         draw.depthTest == GXVK_HOST_DEPTH_LESS ? VK_COMPARE_OP_LESS :
+	                         draw.depthTest == GXVK_HOST_DEPTH_EQUAL ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL},
+	       false);
 	if (draw.constants && draw.constantBytes > 0) {
 		const uint32_t bytes = (uint32_t)(draw.constantBytes > 128 ? 128 : draw.constantBytes) & ~3u;
-		vkCmdPushConstants(cmd, m_hostLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, bytes, draw.constants);
+		recordConstants(cmd, m_hostLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, bytes, draw.constants);
 	}
-	if (texture) {
-		VkDescriptorImageInfo image{sampler, texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-		VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-		write.dstBinding = 0;
-		write.descriptorCount = 1;
-		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		write.pImageInfo = &image;
-		m_pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_hostLayout, 0, 1, &write);
-	}
-	vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &vertexAt);
+	if (texture) record(GXVkRecTexture{cmd, m_hostLayout, 0, 0, sampler, texture->view}, false);
+	record(GXVkRecVertexBuffer{cmd, vertices, vertexAt}, false);
 	if (indices != VK_NULL_HANDLE) {
-		vkCmdBindIndexBuffer(cmd, indices, 0, VK_INDEX_TYPE_UINT32);
-		vkCmdDrawIndexed(cmd, (uint32_t)draw.count, 1, (uint32_t)draw.first, 0, 0);
+		record(GXVkRecIndexBuffer{cmd, indices, 0, VK_INDEX_TYPE_UINT32}, false);
+		record(GXVkRecDrawIndexed{cmd, (uint32_t)draw.count, (uint32_t)draw.first, 0});
 	} else {
-		vkCmdDraw(cmd, (uint32_t)draw.count, 1, (uint32_t)draw.first, 0);
+		record(GXVkRecDraw{cmd, (uint32_t)draw.count, (uint32_t)draw.first});
 	}
 }
 
@@ -537,14 +528,18 @@ void GXVkPipeline::hostClearDepth()
 	VkClearAttachment clear{};
 	clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	clear.clearValue.depthStencil = {1.0f, 0};
-	const VkClearRect rect{{{0, 0}, {m_hostDepth.width, m_hostDepth.height}}, 0, 1};
-	vkCmdClearAttachments(m_cmd, 1, &clear, 1, &rect);
+	GXVkRecClear clearing{};
+	clearing.cmd = m_cmd;
+	clearing.count = 1;
+	clearing.attachments[0] = clear;
+	clearing.rect = {{{0, 0}, {m_hostDepth.width, m_hostDepth.height}}, 0, 1};
+	record(clearing);
 }
 
 bool GXVkPipeline::hostEndEye()
 {
 	if (!m_hostInPass) return false;
-	vkCmdEndRendering(m_cmd);
+	record(GXVkRecEndRendering{m_cmd});
 	m_hostInPass = false;
 	HostEye *eye = m_hostEye;
 	m_hostEye = nullptr;
@@ -623,6 +618,13 @@ extern "C" void gxvk_WriteCapture(const char *name, const unsigned char *rgba, i
 	if (!name || !rgba || width <= 0 || height <= 0 || width > 8192 || height > 8192) return;
 	const std::vector<uint8_t> copy(rgba, rgba + (size_t)width * (size_t)height * 4);
 	GXVkPipeline::get()->writePPM(name, copy, width, height);
+}
+
+extern "C" unsigned gxvk_RecorderThread(int *setting)
+{
+	if (setting) *setting = 0;
+	GXVkPipeline *host = gxvkHost();
+	return host ? host->recorderThread(setting) : 0;
 }
 
 extern "C" bool gxvk_CreateDevice(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info)

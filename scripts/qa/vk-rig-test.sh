@@ -10,6 +10,9 @@
 # The second form draws frame files (gx_frame_record.cpp), such as ones the
 # game recorded on the headset, instead of the test cases.
 #
+# GXVK_THREAD  1: with the backend's recording thread (debug.gxvk.thread on the
+#              headset). The pictures must come out the same as without it,
+#              and the validation layer watches what each thread touches.
 # VULKAN_SDK   SDK root (default E:/VulkanSDK/1.4.363.0)
 # CXX          compiler (default g++)
 # Captured frames (PNG) and the binary go to the output directory
@@ -34,7 +37,7 @@ mkdir -p "$out"
 	-I "$layer/include" -I "$layer/src" -I "$sdk/Include" -I "$root/GeneralsMD/Code/Main" \
 	"$layer/src/d3d8gles.cpp" "$root/scripts/qa/vk-rig-test.cpp" \
 	"$sdk/Bin/glslang.dll" "$sdk/Bin/glslang-default-resource-limits.dll" \
-	-static-libgcc -static-libstdc++ \
+	-static-libgcc -static-libstdc++ -pthread \
 	-o "$out/vk-rig-test.exe"
 
 # Validation on and fatal. Only the SDK's layers: the overlay layers that

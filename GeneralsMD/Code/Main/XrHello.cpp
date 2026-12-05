@@ -726,6 +726,24 @@ static void xrPerfScheduling(XrHello &x,bool wantThread,bool wantLevels,bool wan
 		xrGetInstanceProcAddr(x.instance,"xrSetAndroidApplicationThreadKHR",reinterpret_cast<PFN_xrVoidFunction *>(&setThread));
 		// The game, its renderer and the frame loop all run on this one thread.
 		threadResult=setThread ? int(setThread(x.session,XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,uint32_t(gettid()))):-1;
+		// GeneralsX @performance Vulkan 05/12/2026 Unless the Vulkan backend has a
+		// thread of its own that makes the driver's calls (debug.gxvk.thread,
+		// gxvk_host.h). 1: that one is the renderer's helper. 2: it is left to
+		// the system. 3: it is the renderer, and this thread the application.
+		int recorderSetting=0;
+		const unsigned recorder=gxvk_RecorderThread(&recorderSetting);
+		if(setThread && recorder && (recorderSetting==1 || recorderSetting==3)) {
+			int recorderResult=0,mainResult=0;
+			if(recorderSetting==3) {
+				mainResult=int(setThread(x.session,XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,uint32_t(gettid())));
+				recorderResult=int(setThread(x.session,XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,recorder));
+			} else {
+				recorderResult=int(setThread(x.session,XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR,recorder));
+			}
+			XR_LOG("D0 perf scheduling: the Vulkan backend's recording thread %u named to the runtime as %s=%d%s%d",recorder,
+				recorderSetting==3 ? "renderer":"renderer worker",recorderResult,
+				recorderSetting==3 ? ", this thread as application=":" (this thread stays renderer) ",mainResult);
+		}
 	}
 #endif
 #ifdef XR_EXT_performance_settings

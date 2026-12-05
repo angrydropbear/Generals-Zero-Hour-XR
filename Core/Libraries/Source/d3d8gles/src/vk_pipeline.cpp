@@ -50,7 +50,13 @@
 #include "XRStereoPolicy.h"
 #include "XRHandShadowShader.h" // GX_XR_HAND_SHADOW_CAPSULES
 #include "gxvk_host.h"
+#include "gx_item_stream.h"
 
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <unistd.h>
+#endif
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -58,10 +64,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
-static int g_gxvkValidationErrors = 0;
+// Counted from whichever thread the validation layer reports on.
+static std::atomic<int> g_gxvkValidationErrors{0};
 
 static void gxvkLog(const char *fmt, ...)
 {
@@ -256,6 +264,136 @@ struct GXVkDynamicState {
 	float vpMinZ, vpMaxZ;
 	unsigned topology;
 	bool operator==(const GXVkDynamicState &) const = default;
+};
+
+// ---------------------------------------------------------------------------
+// Commands, as they are noted down
+// ---------------------------------------------------------------------------
+//
+// GeneralsX @feature Vulkan 05/12/2026 Every command the backend records into
+// the frame's command buffer or the eyes' is first one of these: what the
+// driver's call needs, by value, nothing pointing anywhere. Without a
+// recording thread the call is made on the spot; with one
+// (GXVkPipeline::m_stream) the item is handed to it and it makes the call.
+// Either way GXVkPipeline::play is the one place that makes it, so the driver
+// is given the same calls in the same order.
+struct GXVkRecBindPipeline {
+	enum { kOp = 1 };
+	VkCommandBuffer cmd;
+	VkPipeline pipeline;
+};
+struct GXVkRecDynamic {
+	enum { kOp = 2 };
+	VkCommandBuffer cmd;
+	GXVkDynamicState state;
+	VkExtent2D target;
+};
+struct GXVkRecDepthBias {
+	enum { kOp = 3 };
+	VkCommandBuffer cmd;
+	float constant, clamp, slope;
+};
+struct GXVkRecBlocks {
+	enum { kOp = 4 };
+	VkCommandBuffer cmd;
+	uint32_t offsets[4];
+};
+struct GXVkRecTexture {
+	enum { kOp = 5 };
+	VkCommandBuffer cmd;
+	VkPipelineLayout layout;
+	uint32_t set, binding;
+	VkSampler sampler;
+	VkImageView view;
+};
+// Handed over only as far as its bytes go (GXVkPipeline::recordConstants).
+struct GXVkRecConstants {
+	enum { kOp = 6 };
+	VkCommandBuffer cmd;
+	VkPipelineLayout layout;
+	uint32_t stages, offset, size;
+	uint8_t data[128];
+};
+struct GXVkRecVertexBuffer {
+	enum { kOp = 7 };
+	VkCommandBuffer cmd;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+};
+struct GXVkRecIndexBuffer {
+	enum { kOp = 8 };
+	VkCommandBuffer cmd;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	VkIndexType type;
+};
+struct GXVkRecDraw {
+	enum { kOp = 9 };
+	VkCommandBuffer cmd;
+	uint32_t count, first;
+};
+struct GXVkRecDrawIndexed {
+	enum { kOp = 10 };
+	VkCommandBuffer cmd;
+	uint32_t count, first;
+	int32_t baseVertex;
+};
+struct GXVkRecVertexPart {
+	uint32_t location;
+	VkFormat format;
+	uint32_t offset;
+};
+struct GXVkRecVertexInput {
+	enum { kOp = 11 };
+	VkCommandBuffer cmd;
+	uint32_t stride, count;
+	GXVkRecVertexPart parts[6];
+};
+// A pass with one or two colour images and a depth-stencil image.
+struct GXVkRecBeginRendering {
+	enum { kOp = 12 };
+	VkCommandBuffer cmd;
+	VkRect2D area;
+	uint32_t layers, viewMask, colorCount;
+	VkRenderingAttachmentInfo colors[2], depth, stencil;
+	int rate; // the foveation pattern: 0 none, 1 a density map, 2 a shading rate image
+	VkImageView rateView;
+	VkExtent2D rateTexel;
+};
+struct GXVkRecEndRendering {
+	enum { kOp = 13 };
+	VkCommandBuffer cmd;
+};
+struct GXVkRecBarrier {
+	enum { kOp = 14 };
+	VkCommandBuffer cmd;
+	VkPipelineStageFlags from, to;
+	VkImageMemoryBarrier barrier;
+};
+struct GXVkRecClear {
+	enum { kOp = 15 };
+	VkCommandBuffer cmd;
+	uint32_t count;
+	VkClearAttachment attachments[3];
+	VkClearRect rect;
+};
+struct GXVkRecCopyImage {
+	enum { kOp = 16 };
+	VkCommandBuffer cmd;
+	VkImage from, to; // TRANSFER_SRC and TRANSFER_DST layouts
+	VkImageCopy region;
+};
+struct GXVkRecViewport {
+	enum { kOp = 17 };
+	VkCommandBuffer cmd;
+	VkViewport viewport;
+	VkRect2D scissor;
+};
+struct GXVkRecDepthState {
+	enum { kOp = 18 };
+	VkCommandBuffer cmd;
+	VkBool32 test, write;
+	VkCompareOp compare;
 };
 
 static VkCompareOp gxvkCompareOp(DWORD cmp)
@@ -707,6 +845,13 @@ public:
 	size_t pipelineCacheRead() const { return m_pipelineCacheRead; }
 	unsigned pipelinesMade() const { return m_pipelinesMade; }
 	unsigned drawCount() const { return m_draws; }
+	// The recording thread as the scheduler knows it (0: there is none, or it
+	// has no such name here), and what debug.gxvk.thread was set to.
+	unsigned recorderThread(int *setting) const
+	{
+		if (setting) *setting = m_threadSetting;
+		return m_recorderThread.load();
+	}
 
 private:
 	GXVkPipeline() = default;
@@ -766,7 +911,7 @@ private:
 	void nextGeneration();
 	void openGeneration(bool otherHalf);
 	bool finishPrevious();
-	VkCommandBuffer freshCommands();
+	VkCommandBuffer freshCommands(bool upload);
 	VkFence freshFence();
 	void beginPass();              // open a rendering pass on the current target, keeping its contents
 	void endPass();
@@ -779,6 +924,143 @@ private:
 	bool beginEyePass();
 	void endEyePass();
 	void destroyEyes();
+
+	// ---- The recording thread ---------------------------------------------
+	// debug.gxvk.thread (GXVK_THREAD elsewhere), 0 by default: the driver's
+	// call for every command of the frame's command buffer and of the eyes'
+	// is made on the thread that asks for it, the game's. Above 0 a second
+	// thread makes those calls: the game's thread notes each command down
+	// (record) and goes on to work out the next draw while the driver is
+	// still busy with this one. The driver is given the same calls in the
+	// same order either way (play).
+	//
+	// What a driver must never be given is two threads at one command buffer,
+	// or at the pool its buffers come from. So everything else that touches
+	// them (beginning, ending and resetting a buffer, taking one from the
+	// pool, the few commands that have no item) first waits until the thread
+	// has caught up (caughtUp); from there until the next command is noted
+	// down the thread only looks for work. The upload commands have a pool of
+	// their own and stay with the game's thread.
+	//
+	//   1  the thread is named to the headset's runtime as a renderer's helper
+	//   2  it is left to the system's scheduler
+	//   3  it is named as the renderer, and the game's thread as the application
+	GXItemStream *m_stream = nullptr; // null: no recording thread
+	int m_threadSetting = 0;
+	std::atomic<unsigned> m_recorderThread{0}; // as the scheduler knows it (gettid), where there is such a thing
+	std::atomic<bool> m_recorderStarted{false};
+	void startRecorder();
+	void caughtUp()
+	{
+		if (m_stream) m_stream->drain();
+	}
+	// For a command that has no item: the buffer, once it is this thread's.
+	VkCommandBuffer direct(VkCommandBuffer cmd)
+	{
+		caughtUp();
+		return cmd;
+	}
+	// commit: false while more of the same draw follows. Whatever is noted
+	// down is handed over at the latest by the draw's own command.
+	template<class Item> void record(const Item &item, bool commit = true)
+	{
+		if (!m_stream || item.cmd == m_uploadCmd) {
+			play(item);
+			return;
+		}
+		memcpy(m_stream->put(Item::kOp, (uint32_t)((sizeof(Item) + 7) / 8)), &item, sizeof(Item));
+		if (commit) m_stream->commit();
+	}
+	void recordConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
+	                     uint32_t size, const void *data);
+	void replay(uint32_t op, const uint64_t *words); // the recording thread's side
+	void play(const GXVkRecBindPipeline &r) { vkCmdBindPipeline(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline); }
+	void play(const GXVkRecDynamic &r) { emitDynamicState(r.cmd, r.state, r.target); }
+	void play(const GXVkRecDepthBias &r)
+	{
+		vkCmdSetDepthBiasEnable(r.cmd, VK_TRUE);
+		vkCmdSetDepthBias(r.cmd, r.constant, r.clamp, r.slope);
+	}
+	void play(const GXVkRecBlocks &r)
+	{
+		vkCmdBindDescriptorSets(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 4, r.offsets);
+	}
+	void play(const GXVkRecTexture &r)
+	{
+		const VkDescriptorImageInfo image{r.sampler, r.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+		write.dstBinding = r.binding;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo = &image;
+		m_pushDescriptorSet(r.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, r.set, 1, &write);
+	}
+	void play(const GXVkRecVertexBuffer &r) { vkCmdBindVertexBuffers(r.cmd, 0, 1, &r.buffer, &r.offset); }
+	void play(const GXVkRecIndexBuffer &r) { vkCmdBindIndexBuffer(r.cmd, r.buffer, r.offset, r.type); }
+	void play(const GXVkRecDraw &r) { vkCmdDraw(r.cmd, r.count, 1, r.first, 0); }
+	void play(const GXVkRecDrawIndexed &r) { vkCmdDrawIndexed(r.cmd, r.count, 1, r.first, r.baseVertex, 0); }
+	void play(const GXVkRecVertexInput &r)
+	{
+		VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
+		binding.stride = r.stride;
+		binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+		binding.divisor = 1;
+		VkVertexInputAttributeDescription2EXT attributes[6];
+		for (uint32_t i = 0; i < r.count; i++) {
+			attributes[i] = VkVertexInputAttributeDescription2EXT{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
+			attributes[i].location = r.parts[i].location;
+			attributes[i].format = r.parts[i].format;
+			attributes[i].offset = r.parts[i].offset;
+		}
+		m_setVertexInput(r.cmd, 1, &binding, r.count, attributes);
+	}
+	void play(const GXVkRecBeginRendering &r)
+	{
+		VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+		info.renderArea = r.area;
+		info.layerCount = r.layers;
+		info.viewMask = r.viewMask;
+		info.colorAttachmentCount = r.colorCount;
+		info.pColorAttachments = r.colors;
+		info.pDepthAttachment = &r.depth;
+		info.pStencilAttachment = &r.stencil;
+		VkRenderingFragmentDensityMapAttachmentInfoEXT density{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
+		VkRenderingFragmentShadingRateAttachmentInfoKHR rate{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
+		if (r.rate == 1) {
+			density.imageView = r.rateView;
+			density.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			info.pNext = &density;
+		} else if (r.rate == 2) {
+			rate.imageView = r.rateView;
+			rate.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			rate.shadingRateAttachmentTexelSize = r.rateTexel;
+			info.pNext = &rate;
+		}
+		vkCmdBeginRendering(r.cmd, &info);
+	}
+	void play(const GXVkRecEndRendering &r) { vkCmdEndRendering(r.cmd); }
+	void play(const GXVkRecBarrier &r) { vkCmdPipelineBarrier(r.cmd, r.from, r.to, 0, 0, nullptr, 0, nullptr, 1, &r.barrier); }
+	void play(const GXVkRecClear &r) { vkCmdClearAttachments(r.cmd, r.count, r.attachments, 1, &r.rect); }
+	void play(const GXVkRecCopyImage &r)
+	{
+		vkCmdCopyImage(r.cmd, r.from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+		               &r.region);
+	}
+	void play(const GXVkRecViewport &r)
+	{
+		vkCmdSetViewport(r.cmd, 0, 1, &r.viewport);
+		vkCmdSetScissor(r.cmd, 0, 1, &r.scissor);
+	}
+	void play(const GXVkRecDepthState &r)
+	{
+		vkCmdSetDepthTestEnable(r.cmd, r.test);
+		vkCmdSetDepthWriteEnable(r.cmd, r.write);
+		vkCmdSetDepthCompareOp(r.cmd, r.compare);
+	}
+	// The stream's counts as of the last statistics line.
+	struct StreamSeen {
+		uint64_t items = 0, busyNanos = 0, drains = 0, drainNanos = 0, wakes = 0, fullWaits = 0;
+	} m_streamSeen;
 
 	// Draw path.
 	bool createDrawResources();
@@ -905,6 +1187,7 @@ private:
 		VkFence fence = VK_NULL_HANDLE;
 		VkCommandBuffer buffers[3]{};
 		uint32_t count = 0;
+		uint32_t uploads = 0; // bit i: buffers[i] is one of the upload pool's
 	};
 	std::vector<Submission> m_inFlight; // the generation being recorded: what it has handed over so far
 	// The generation before, as it was left at the boundary.
@@ -917,7 +1200,7 @@ private:
 	Flight m_previous;
 	bool finish(std::vector<Submission> &submissions);
 	void release(std::vector<GXVkBuffer *> &retired, std::vector<GXVkTexture *> &retiredTextures, std::vector<GXVkBuffer *> &staging);
-	std::vector<VkCommandBuffer> m_freeCommands;
+	std::vector<VkCommandBuffer> m_freeCommands, m_freeUploadCommands; // by pool
 	std::vector<VkFence> m_freeFences;
 	static constexpr size_t kMostInFlight = 16;
 	bool m_settleDue = false;
@@ -1031,7 +1314,8 @@ private:
 	VkDevice m_device = VK_NULL_HANDLE;
 	uint32_t m_queueFamily = 0;
 	VkQueue m_queue = VK_NULL_HANDLE;
-	VkCommandPool m_pool = VK_NULL_HANDLE;
+	VkCommandPool m_pool = VK_NULL_HANDLE;       // the frame's command buffers and the eyes'
+	VkCommandPool m_uploadPool = VK_NULL_HANDLE; // the upload command buffers
 	VkCommandBuffer m_cmd = VK_NULL_HANDLE;
 	bool m_recording = false;
 	bool m_inPass = false;
@@ -1473,17 +1757,17 @@ bool GXVkPipeline::createDevice()
 	VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
 	pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	pool.queueFamilyIndex = m_queueFamily;
+	// Two pools: a pool and its buffers are one thread's at a time, and the
+	// upload commands are recorded by the game's thread while the recording
+	// thread may be busy with the others (see m_stream).
 	if (!gxvkOk(vkCreateCommandPool(m_device, &pool, nullptr, &m_pool), "vkCreateCommandPool")) return false;
-
-	VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-	alloc.commandPool = m_pool;
-	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	alloc.commandBufferCount = 3;
-	VkCommandBuffer buffers[3];
-	if (!gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, buffers), "vkAllocateCommandBuffers")) return false;
-	m_cmd = buffers[0];
-	m_uploadCmd = buffers[1];
-	m_eyeCmd = buffers[2];
+	if (!gxvkOk(vkCreateCommandPool(m_device, &pool, nullptr, &m_uploadPool), "vkCreateCommandPool(upload)")) return false;
+	m_cmd = freshCommands(false);
+	m_eyeCmd = freshCommands(false);
+	m_uploadCmd = freshCommands(true);
+	if (!m_cmd || !m_eyeCmd || !m_uploadCmd) return false;
+	m_threadSetting = gxvkSetting("debug.gxvk.thread", "GXVK_THREAD");
+	if (m_threadSetting > 0) startRecorder();
 	m_deviceReady = true;
 	return true;
 }
@@ -1724,6 +2008,7 @@ bool GXVkPipeline::beginCommands()
 {
 	if (m_recording) return true;
 	settleIfDue();
+	caughtUp(); // the eyes' commands may be on their way into a buffer of the same pool
 	VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	if (!gxvkOk(vkBeginCommandBuffer(m_cmd, &begin), "vkBeginCommandBuffer")) return false;
@@ -1732,15 +2017,17 @@ bool GXVkPipeline::beginCommands()
 	return true;
 }
 
-VkCommandBuffer GXVkPipeline::freshCommands()
+VkCommandBuffer GXVkPipeline::freshCommands(bool upload)
 {
-	if (!m_freeCommands.empty()) {
-		const VkCommandBuffer commands = m_freeCommands.back();
-		m_freeCommands.pop_back();
+	std::vector<VkCommandBuffer> &spare = upload ? m_freeUploadCommands : m_freeCommands;
+	if (!spare.empty()) {
+		const VkCommandBuffer commands = spare.back();
+		spare.pop_back();
 		return commands;
 	}
+	if (!upload) caughtUp(); // the pool is the recording thread's while it has work
 	VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-	alloc.commandPool = m_pool;
+	alloc.commandPool = upload ? m_uploadPool : m_pool;
 	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	alloc.commandBufferCount = 1;
 	VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -1764,6 +2051,7 @@ bool GXVkPipeline::submit()
 	if (!m_recording && !m_uploading && !m_eyeRecording) return true;
 	endPass();
 	endEyePass();
+	caughtUp(); // every command is in its buffer before the buffers are closed
 	// Uploads first: every draw recorded here expects its textures filled.
 	// The eyes last: their draws sample what the frame's passes drew.
 	Submission sent;
@@ -1773,6 +2061,7 @@ bool GXVkPipeline::submit()
 		m_uploading = false;
 		ok = gxvkOk(vkEndCommandBuffer(m_uploadCmd), "vkEndCommandBuffer(upload)") && ok;
 		recorder[sent.count] = &m_uploadCmd;
+		sent.uploads |= 1u << sent.count;
 		sent.buffers[sent.count++] = m_uploadCmd;
 	}
 	if (m_recording) {
@@ -1818,13 +2107,13 @@ bool GXVkPipeline::submit()
 	// the ones just handed over.
 	bool have = true;
 	for (uint32_t i = 0; i < sent.count; i++) {
-		*recorder[i] = freshCommands();
+		*recorder[i] = freshCommands((sent.uploads >> i & 1) != 0);
 		have = have && *recorder[i] != VK_NULL_HANDLE;
 	}
 	if (have && m_inFlight.size() + m_previous.submissions.size() < kMostInFlight) return true;
 	const bool done = waitForGpu();
 	for (uint32_t i = 0; i < sent.count; i++) {
-		if (*recorder[i] == VK_NULL_HANDLE) *recorder[i] = freshCommands();
+		if (*recorder[i] == VK_NULL_HANDLE) *recorder[i] = freshCommands((sent.uploads >> i & 1) != 0);
 	}
 	return done;
 }
@@ -1834,6 +2123,7 @@ bool GXVkPipeline::submit()
 bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 {
 	if (submissions.empty()) return true;
+	caughtUp(); // their buffers are reset: in a pool the recording thread may be at work in
 	const auto began = std::chrono::steady_clock::now();
 	std::vector<VkFence> fences;
 	for (const Submission &sent : submissions) fences.push_back(sent.fence);
@@ -1851,7 +2141,7 @@ bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 	for (const Submission &sent : submissions) {
 		for (uint32_t i = 0; i < sent.count; i++) {
 			vkResetCommandBuffer(sent.buffers[i], 0);
-			m_freeCommands.push_back(sent.buffers[i]);
+			((sent.uploads >> i & 1) ? m_freeUploadCommands : m_freeCommands).push_back(sent.buffers[i]);
 		}
 		m_freeFences.push_back(sent.fence);
 	}
@@ -1973,6 +2263,94 @@ void GXVkPipeline::settleIfDue()
 	if (m_settleDue && !m_hostRecording) frameBoundary();
 }
 
+// ---------------------------------------------------------------------------
+// The recording thread
+// ---------------------------------------------------------------------------
+
+void GXVkPipeline::startRecorder()
+{
+	// How long the thread looks for the next command before it sleeps, in
+	// microseconds (debug.gxvk.threadspin). Between two draws of a frame the
+	// game's thread is away for a few microseconds at a time; a thread asleep
+	// by then would have to be woken for every draw.
+	int spin = gxvkSetting("debug.gxvk.threadspin", "GXVK_THREADSPIN");
+	if (spin <= 0) spin = 200;
+	if (spin > 20000) spin = 20000;
+	m_stream = new GXItemStream(1u << 19, (unsigned)spin); // 4 MB: several frames' worth
+	std::thread([this] {
+#if defined(__ANDROID__)
+		pthread_setname_np(pthread_self(), "gxvk-record");
+		m_recorderThread.store((unsigned)gettid());
+#endif
+		m_recorderStarted.store(true);
+		m_stream->run([this](uint32_t op, const uint64_t *words) { replay(op, words); });
+	}).detach();
+	// Whoever asks for its id next gets it: the host does, once, right after this.
+	while (!m_recorderStarted.load()) std::this_thread::yield();
+	gxvkLog("recording thread started (debug.gxvk.thread %d): the driver's command calls are made on it; it looks %d microseconds for more before it sleeps",
+	        m_threadSetting, spin);
+}
+
+void GXVkPipeline::recordConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
+                                   uint32_t size, const void *data)
+{
+	if (size > sizeof(GXVkRecConstants::data)) return; // no caller has that much
+	if (!m_stream || cmd == m_uploadCmd) {
+		vkCmdPushConstants(cmd, layout, stages, offset, size, data);
+		return;
+	}
+	GXVkRecConstants head;
+	head.cmd = cmd;
+	head.layout = layout;
+	head.stages = stages;
+	head.offset = offset;
+	head.size = size;
+	const size_t lead = offsetof(GXVkRecConstants, data);
+	uint8_t *words = (uint8_t *)m_stream->put(GXVkRecConstants::kOp, (uint32_t)((lead + size + 7) / 8));
+	memcpy(words, &head, lead);
+	memcpy(words + lead, data, size);
+}
+
+void GXVkPipeline::replay(uint32_t op, const uint64_t *words)
+{
+	switch (op) {
+#define GXVK_REPLAY(Item) \
+	case Item::kOp: { \
+		Item item; \
+		memcpy(&item, words, sizeof(Item)); \
+		play(item); \
+		break; \
+	}
+	GXVK_REPLAY(GXVkRecBindPipeline)
+	GXVK_REPLAY(GXVkRecDynamic)
+	GXVK_REPLAY(GXVkRecDepthBias)
+	GXVK_REPLAY(GXVkRecBlocks)
+	GXVK_REPLAY(GXVkRecTexture)
+	GXVK_REPLAY(GXVkRecVertexBuffer)
+	GXVK_REPLAY(GXVkRecIndexBuffer)
+	GXVK_REPLAY(GXVkRecDraw)
+	GXVK_REPLAY(GXVkRecDrawIndexed)
+	GXVK_REPLAY(GXVkRecVertexInput)
+	GXVK_REPLAY(GXVkRecBeginRendering)
+	GXVK_REPLAY(GXVkRecEndRendering)
+	GXVK_REPLAY(GXVkRecBarrier)
+	GXVK_REPLAY(GXVkRecClear)
+	GXVK_REPLAY(GXVkRecCopyImage)
+	GXVK_REPLAY(GXVkRecViewport)
+	GXVK_REPLAY(GXVkRecDepthState)
+#undef GXVK_REPLAY
+	case GXVkRecConstants::kOp: {
+		const size_t lead = offsetof(GXVkRecConstants, data);
+		GXVkRecConstants head;
+		memcpy(&head, words, lead);
+		vkCmdPushConstants(head.cmd, head.layout, head.stages, head.offset, head.size, (const uint8_t *)words + lead);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayout to, bool again)
 {
 	if (image.layout == to && !again) return;
@@ -2008,7 +2386,7 @@ void GXVkPipeline::transition(VkCommandBuffer cmd, GXVkImage &image, VkImageLayo
 	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = image.image;
 	barrier.subresourceRange = {image.aspect, 0, image.levels, 0, image.layers};
-	vkCmdPipelineBarrier(cmd, from.stage, dest.stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+	record(GXVkRecBarrier{cmd, from.stage, dest.stage, barrier});
 	image.layout = to;
 }
 
@@ -2056,14 +2434,16 @@ void GXVkPipeline::beginPass()
 	if (color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) m_ops.loads++;
 	if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) m_ops.depthLoads++;
 
-	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-	info.renderArea = {{0, 0}, {colorImage.width, colorImage.height}};
-	info.layerCount = 1;
-	info.colorAttachmentCount = uiPass() ? 2 : 1;
-	info.pColorAttachments = colors;
-	info.pDepthAttachment = &depth;
-	info.pStencilAttachment = &stencil;
-	vkCmdBeginRendering(m_cmd, &info);
+	GXVkRecBeginRendering begin{};
+	begin.cmd = m_cmd;
+	begin.area = {{0, 0}, {colorImage.width, colorImage.height}};
+	begin.layers = 1;
+	begin.colorCount = uiPass() ? 2 : 1;
+	begin.colors[0] = colors[0];
+	begin.colors[1] = colors[1];
+	begin.depth = depth;
+	begin.stencil = stencil;
+	record(begin);
 	m_inPass = true;
 	if (m_target) {
 		m_target->usedSubmit = m_submitSerial;
@@ -2074,7 +2454,7 @@ void GXVkPipeline::beginPass()
 void GXVkPipeline::endPass()
 {
 	if (!m_inPass) return;
-	vkCmdEndRendering(m_cmd);
+	record(GXVkRecEndRendering{m_cmd});
 	m_inPass = false;
 	// A texture target is sampled between its passes; the backbuffer is not.
 	if (m_target) transition(m_target->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2201,8 +2581,7 @@ bool GXVkPipeline::beginXRUI(bool elideWorldCopy)
 		VkImageCopy region{};
 		region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 		region.extent = {m_backColor.width, m_backColor.height, 1};
-		vkCmdCopyImage(m_cmd, m_backColor.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_xrWorld.image,
-		               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		record(GXVkRecCopyImage{m_cmd, m_backColor.image, m_xrWorld.image, region});
 		transition(m_xrWorld, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
 
@@ -2222,7 +2601,12 @@ bool GXVkPipeline::beginXRUI(bool elideWorldCopy)
 	VkClearRect all{};
 	all.rect = {{0, 0}, {m_xrUILayer.width, m_xrUILayer.height}};
 	all.layerCount = 1;
-	vkCmdClearAttachments(m_cmd, 1, &transparent, 1, &all);
+	GXVkRecClear clearing{};
+	clearing.cmd = m_cmd;
+	clearing.count = 1;
+	clearing.attachments[0] = transparent;
+	clearing.rect = all;
+	record(clearing);
 	return true;
 }
 
@@ -2247,6 +2631,7 @@ bool GXVkPipeline::beginEyePass()
 	if (!m_eyeColor.image || !m_eyeDepth.image) return false;
 	if (!m_eyeRecording) {
 		settleIfDue();
+		caughtUp(); // the frame's commands may be on their way into a buffer of the same pool
 		VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		if (!gxvkOk(vkBeginCommandBuffer(m_eyeCmd, &begin), "vkBeginCommandBuffer(eyes)")) return false;
@@ -2281,27 +2666,20 @@ bool GXVkPipeline::beginEyePass()
 	                 m_ringHead - m_ringBase > kRingHalf / 2;
 	if (!m_eyeDepthKept) depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
-	VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-	info.renderArea = {{0, 0}, {m_eyeColor.width, m_eyeColor.height}};
-	info.layerCount = 1;
-	info.viewMask = 3; // both layers, one draw each
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
-	info.pDepthAttachment = &depth;
-	info.pStencilAttachment = &depth;
-	VkRenderingFragmentDensityMapAttachmentInfoEXT density{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
-	VkRenderingFragmentShadingRateAttachmentInfoKHR rate{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
-	if (m_eyeRateValid && m_densityMap) {
-		density.imageView = m_eyeRate.view;
-		density.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		info.pNext = &density;
-	} else if (m_eyeRateValid && m_shadingRate) {
-		rate.imageView = m_eyeRate.view;
-		rate.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		rate.shadingRateAttachmentTexelSize = m_rateTexel;
-		info.pNext = &rate;
+	GXVkRecBeginRendering begin{};
+	begin.cmd = m_eyeCmd;
+	begin.area = {{0, 0}, {m_eyeColor.width, m_eyeColor.height}};
+	begin.layers = 1;
+	begin.viewMask = 3; // both layers, one draw each
+	begin.colorCount = 1;
+	begin.colors[0] = color;
+	begin.depth = begin.stencil = depth;
+	if (m_eyeRateValid && (m_densityMap || m_shadingRate)) {
+		begin.rate = m_densityMap ? 1 : 2;
+		begin.rateView = m_eyeRate.view;
+		begin.rateTexel = m_rateTexel;
 	}
-	vkCmdBeginRendering(m_eyeCmd, &info);
+	record(begin);
 	m_eyeInPass = true;
 	m_eyeClear = false;
 	m_ops.eyePasses++;
@@ -2312,7 +2690,7 @@ bool GXVkPipeline::beginEyePass()
 void GXVkPipeline::endEyePass()
 {
 	if (!m_eyeInPass) return;
-	vkCmdEndRendering(m_eyeCmd);
+	record(GXVkRecEndRendering{m_eyeCmd});
 	m_eyeInPass = false;
 	transition(m_eyeCmd, m_eyeColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); // as the XR host samples it
 }
@@ -2358,7 +2736,7 @@ bool GXVkPipeline::buildEyeRate()
 	info.layerCount = m_rateLayers;
 	info.colorAttachmentCount = 1;
 	info.pColorAttachments = &color;
-	vkCmdBeginRendering(m_cmd, &info);
+	vkCmdBeginRendering(direct(m_cmd), &info);
 	// Each row of each layer as runs of one zone; one clear for each zone.
 	std::vector<VkClearRect> runs[3];
 	unsigned tiles[3] = {0, 0, 0};
@@ -2405,9 +2783,9 @@ bool GXVkPipeline::buildEyeRate()
 			// log2 of the width in bits 2 and 3, of the height in bits 0 and 1: 1x1, 2x2, 4x4 pixels a shade.
 			value.clearValue.color.uint32[0] = zone == 0 ? 0u : zone == 1 ? 5u : 10u;
 		}
-		vkCmdClearAttachments(m_cmd, 1, &value, (uint32_t)runs[zone].size(), runs[zone].data());
+		vkCmdClearAttachments(direct(m_cmd), 1, &value, (uint32_t)runs[zone].size(), runs[zone].data());
 	}
-	vkCmdEndRendering(m_cmd);
+	vkCmdEndRendering(direct(m_cmd));
 	// A density map is read on the CPU side when a pass that names it is
 	// begun: what was written is made visible to that read before the wait.
 	VkImageMemoryBarrier seen{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2417,7 +2795,7 @@ bool GXVkPipeline::buildEyeRate()
 	seen.srcQueueFamilyIndex = seen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	seen.image = m_eyeRate.image;
 	seen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, m_rateLayers};
-	vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 0,
+	vkCmdPipelineBarrier(direct(m_cmd), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 0,
 	                     nullptr, 1, &seen);
 	if (!submitAndWait()) return false;
 	memcpy(m_eyeRateAxes, m_eyeAxes, sizeof(m_eyeAxes));
@@ -2637,7 +3015,7 @@ void GXVkPipeline::drawEyeOverlay(VkPipeline pipeline, const float *vertices, ui
 
 	const VkCommandBuffer cmd = m_eyeCmd;
 	Bound &bound = m_eyeBound;
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	record(GXVkRecBindPipeline{cmd, pipeline}, false);
 	bound.pipeline = pipeline;
 
 	GXVkDynamicState state{};
@@ -2651,34 +3029,28 @@ void GXVkPipeline::drawEyeOverlay(VkPipeline pipeline, const float *vertices, ui
 	state.vpH = m_eyeColor.height;
 	state.vpMaxZ = 1.0f;
 	state.topology = D3DPT_TRIANGLELIST;
-	emitDynamicState(cmd, state, {m_eyeColor.width, m_eyeColor.height});
+	record(GXVkRecDynamic{cmd, state, {m_eyeColor.width, m_eyeColor.height}}, false);
 	if (pulledForward) {
 		// The GLES backend's glPolygonOffset(-2, -2): a patch lying on the
 		// terrain must win against the terrain it lies on.
-		vkCmdSetDepthBiasEnable(cmd, VK_TRUE);
-		vkCmdSetDepthBias(cmd, -2.0f, 0.0f, -2.0f);
+		record(GXVkRecDepthBias{cmd, -2.0f, 0.0f, -2.0f}, false);
 	}
 	bound.dynamicValid = false; // not a state Direct3D could have asked for
 	bindBlocks(cmd, bound);
 
-	VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
-	binding.stride = floatsPerVertex * sizeof(float);
-	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	binding.divisor = 1;
-	VkVertexInputAttributeDescription2EXT attributes[2]{};
-	attributes[0].sType = attributes[1].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
-	attributes[0].location = 0;
-	attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-	attributes[1].location = 1;
-	attributes[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	attributes[1].offset = 3 * sizeof(float);
-	m_setVertexInput(cmd, 1, &binding, floatsPerVertex >= 7 ? 2 : 1, attributes);
+	GXVkRecVertexInput input{};
+	input.cmd = cmd;
+	input.stride = floatsPerVertex * (uint32_t)sizeof(float);
+	input.count = floatsPerVertex >= 7 ? 2 : 1;
+	input.parts[0] = {0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+	input.parts[1] = {1, VK_FORMAT_R32G32B32A32_SFLOAT, 3 * (uint32_t)sizeof(float)};
+	record(input, false);
 	bound.vertexInput = ~0ull;
 
-	vkCmdBindVertexBuffers(cmd, 0, 1, &m_ring.buffer, &at);
+	record(GXVkRecVertexBuffer{cmd, m_ring.buffer, at}, false);
 	bound.vertexBuffer = m_ring.buffer;
 	bound.vertexOffset = at;
-	vkCmdDraw(cmd, count, 1, 0, 0);
+	record(GXVkRecDraw{cmd, count, 0});
 }
 
 // Seven floats a vertex: position, then colour with alpha saying whether the
@@ -2770,7 +3142,7 @@ bool GXVkPipeline::readImage(GXVkImage &image, std::vector<uint8_t> &bytes, uint
 		VkBufferImageCopy region{};
 		region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
 		region.imageExtent = {image.width, image.height, 1};
-		vkCmdCopyImageToBuffer(m_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &region);
+		vkCmdCopyImageToBuffer(direct(m_cmd), image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &region);
 		if (before != VK_IMAGE_LAYOUT_UNDEFINED) transition(image, before);
 		ok = submitAndWait();
 	}
@@ -2845,7 +3217,12 @@ void GXVkPipeline::clear(WebGLDevice *dev, unsigned flags, uint32_t argb, float 
 	VkClearRect rect{};
 	rect.rect = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
 	rect.layerCount = 1;
-	vkCmdClearAttachments(m_cmd, count, attachments, 1, &rect);
+	GXVkRecClear clearing{};
+	clearing.cmd = m_cmd;
+	clearing.count = count;
+	for (uint32_t i = 0; i < count; i++) clearing.attachments[i] = attachments[i];
+	clearing.rect = rect;
+	record(clearing);
 }
 
 void GXVkPipeline::present()
@@ -2925,6 +3302,21 @@ void GXVkPipeline::present()
 		}
 		gxvkLog("frame %u: %.1f textures filled a frame (%u KB at full size)", m_frame,
 		        (double)m_texturesFilled / (frames ? frames : 1), (unsigned)(m_textureBytesFilled / (frames ? frames : 1) >> 10));
+		if (m_stream) {
+			StreamSeen now;
+			now.items = m_stream->itemsPut();
+			now.busyNanos = m_stream->busyNanos();
+			now.drains = m_stream->drains();
+			now.drainNanos = m_stream->drainNanos();
+			now.wakes = m_stream->wakes();
+			now.fullWaits = m_stream->fullWaits();
+			const double each = 1.0 / (double)(frames ? frames : 1);
+			gxvkLog("frame %u: recording thread: %.0f commands a frame, %.2f ms a frame making the driver's calls for them; the game's thread waited for it %.1f times a frame, %.2f ms a frame in all; woken %.1f times a frame; its queue was full %u times",
+			        m_frame, each * (double)(now.items - m_streamSeen.items), each * (double)(now.busyNanos - m_streamSeen.busyNanos) / 1e6,
+			        each * (double)(now.drains - m_streamSeen.drains), each * (double)(now.drainNanos - m_streamSeen.drainNanos) / 1e6,
+			        each * (double)(now.wakes - m_streamSeen.wakes), (unsigned)(now.fullWaits - m_streamSeen.fullWaits));
+			m_streamSeen = now;
+		}
 		for (uint64_t &ns : m_nsLaps) ns = 0;
 		m_nsDetail = 0;
 		m_detailDraws = 0;
@@ -3796,7 +4188,7 @@ void GXVkPipeline::applyDynamicState(WebGLDevice *dev, unsigned primType, VkComm
 	bound.dynamic = s;
 	bound.dynamicValid = true;
 	m_ops.dynamic++;
-	emitDynamicState(cmd, s, target);
+	record(GXVkRecDynamic{cmd, s, target}, false);
 }
 
 void GXVkPipeline::emitDynamicState(VkCommandBuffer cmd, const GXVkDynamicState &s, VkExtent2D target)
@@ -3907,9 +4299,8 @@ void GXVkPipeline::bindBlocks(VkCommandBuffer cmd, Bound &bound)
 	const uint32_t stereoAt = m_blocks.stereoValid ? m_blocks.stereoAt : 0;
 	if (bound.blocksBound && bound.sceneAt == m_blocks.sceneAt && bound.objectAt == m_blocks.objectAt &&
 	    bound.stereoAt == stereoAt && bound.handAt == m_blocks.handAt) return;
-	const uint32_t offsets[4] = {m_blocks.sceneAt, m_blocks.objectAt, stereoAt, m_blocks.handAt};
 	m_ops.blocks++;
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 0, 1, &m_blockSet, 4, offsets);
+	record(GXVkRecBlocks{cmd, {m_blocks.sceneAt, m_blocks.objectAt, stereoAt, m_blocks.handAt}}, false);
 	bound.blocksBound = true;
 	bound.sceneAt = m_blocks.sceneAt;
 	bound.objectAt = m_blocks.objectAt;
@@ -3924,21 +4315,13 @@ void GXVkPipeline::applyVertexInput(const gxff::FVFLayout &l, unsigned fvf, unsi
 	if (bound.vertexInput == key) return;
 	bound.vertexInput = key;
 
-	VkVertexInputBindingDescription2EXT binding{VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT};
-	binding.stride = stride;
-	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	binding.divisor = 1;
-
 	GXVkVertexAttribute parts[6];
-	const uint32_t count = gxvkVertexAttributes(l, parts);
-	VkVertexInputAttributeDescription2EXT attributes[6];
-	for (uint32_t i = 0; i < count; i++) {
-		attributes[i] = VkVertexInputAttributeDescription2EXT{VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
-		attributes[i].location = parts[i].location;
-		attributes[i].format = parts[i].format;
-		attributes[i].offset = parts[i].offset;
-	}
-	m_setVertexInput(cmd, 1, &binding, count, attributes);
+	GXVkRecVertexInput input{};
+	input.cmd = cmd;
+	input.stride = stride;
+	input.count = gxvkVertexAttributes(l, parts);
+	for (uint32_t i = 0; i < input.count; i++) input.parts[i] = {parts[i].location, parts[i].format, parts[i].offset};
+	record(input, false);
 }
 
 void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned primCount, unsigned fvf, unsigned stride,
@@ -4194,7 +4577,7 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 	m_ops.recorded++;
 	if (bound.pipeline != pipeline) {
 		m_ops.pipelines++;
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		record(GXVkRecBindPipeline{cmd, pipeline}, false);
 		bound.pipeline = pipeline;
 	}
 	applyDynamicState(dev, d.primType, cmd, bound, eyes, eyeShadow);
@@ -4204,14 +4587,8 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 		if (!d.textures[s]) continue;
 		const VkImageView view = d.textures[s]->image.view;
 		if (bound.textureView[s] == view && bound.textureSampler[s] == d.samplers[s]) continue;
-		const VkDescriptorImageInfo image{d.samplers[s], view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-		VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-		write.dstBinding = (uint32_t)(gxff::kBindTex0 + s);
-		write.descriptorCount = 1;
-		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		write.pImageInfo = &image;
 		m_ops.textures++;
-		m_pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_layout, 1, 1, &write);
+		record(GXVkRecTexture{cmd, m_layout, 1, (uint32_t)(gxff::kBindTex0 + s), d.samplers[s], view}, false);
 		bound.textureView[s] = view;
 		bound.textureSampler[s] = d.samplers[s];
 	}
@@ -4219,17 +4596,17 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 	// The world matrix changes on nearly every draw: a push constant.
 	if (!desc.layout.xyzrhw) {
 		m_ops.worlds++;
-		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
+		recordConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &dev->getTransform(D3DTS_WORLD));
 	}
 	if (desc.shroud) {
 		m_ops.shrouds++;
-		vkCmdPushConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST),
-		                   sizeof(m_shroudST), m_shroudST);
+		recordConstants(cmd, m_layout, VK_SHADER_STAGE_VERTEX_BIT, offsetof(gxff::DrawBlock, shroudST), sizeof(m_shroudST),
+		                m_shroudST);
 	}
 
 	if (bound.vertexBuffer != d.vertexBuffer || bound.vertexOffset != d.vertexOffset) {
 		m_ops.vertexBuffers++;
-		vkCmdBindVertexBuffers(cmd, 0, 1, &d.vertexBuffer, &d.vertexOffset);
+		record(GXVkRecVertexBuffer{cmd, d.vertexBuffer, d.vertexOffset}, false);
 		bound.vertexBuffer = d.vertexBuffer;
 		bound.vertexOffset = d.vertexOffset;
 	}
@@ -4238,14 +4615,14 @@ void GXVkPipeline::recordDraw(WebGLDevice *dev, VkCommandBuffer cmd, Bound &boun
 		const VkIndexType type = d.indexFormat == D3DFMT_INDEX32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
 		if (bound.indexBuffer != d.indexBuffer || bound.indexOffset != d.indexOffset || bound.indexType != type) {
 			m_ops.indexBuffers++;
-			vkCmdBindIndexBuffer(cmd, d.indexBuffer, d.indexOffset, type);
+			record(GXVkRecIndexBuffer{cmd, d.indexBuffer, d.indexOffset, type}, false);
 			bound.indexBuffer = d.indexBuffer;
 			bound.indexOffset = d.indexOffset;
 			bound.indexType = type;
 		}
-		vkCmdDrawIndexed(cmd, count, 1, d.first, d.baseVertex, 0);
+		record(GXVkRecDrawIndexed{cmd, count, d.first, d.baseVertex});
 	} else {
-		vkCmdDraw(cmd, count, 1, d.first, 0);
+		record(GXVkRecDraw{cmd, count, d.first});
 	}
 }
 

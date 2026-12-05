@@ -299,6 +299,9 @@ Utilities for large-scale code refactoring and fixes:
 - `pathfind-open-list-test.cpp` - The path finder's open list filled by look-up
   (`PathfindOpenListFast.h`) against the retail walk, step for step, with lists longer
   than the walk's limit and with lists gone wrong. Use `-ICore/GameEngine/Include/GameLogic`.
+- `item-stream-test.cpp` - The queue that carries the Vulkan backend's commands to its
+  recording thread (`gx_item_stream.h`): every item once, whole and in order, with the
+  ring full, wrapped and the taker asleep. Use `-pthread -ICore/Libraries/Source/d3d8gles/src`.
 - `xr-world-test.cpp` - World-to-board mapping, expanded map coverage/culling, uniform height/scale,
   rotation, invalid-input rejection, per-eye projection, stencil policy and
   spatial-ray clipping, beam endpoint geometry and bounded HQ eye extents.

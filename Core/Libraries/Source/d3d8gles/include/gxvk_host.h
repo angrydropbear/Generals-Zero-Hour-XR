@@ -43,6 +43,13 @@ typedef struct GXVkDeviceInfo {
 // usable device came of it; the reason is in the log.
 bool gxvk_CreateDevice(const GXVkDeviceHooks *hooks, GXVkDeviceInfo *info);
 
+// The backend's own second thread, which makes the driver's calls for the
+// commands the game's thread works out (debug.gxvk.thread): its id as the
+// system's scheduler knows it (gettid), for a host that can tell the runtime
+// which threads matter. 0 if there is none, or before gxvk_CreateDevice.
+// setting, if not null, gets what debug.gxvk.thread was set to.
+unsigned gxvk_RecorderThread(int *setting);
+
 // ---- 2. The host's drawing -------------------------------------------------
 
 // A shader pair in Vulkan GLSL (#version 450), compiled here. Conventions:
