@@ -2598,7 +2598,9 @@ static bool displayFrame(unsigned *serial, const float *reaim)
 		}
 	}
 	gxvk_DisplayEndEye();
-	return gxvk_DisplaySubmit() && eye;
+	const bool handed = gxvk_DisplaySubmit();
+	gxvk_DisplayAfterFrame(); // (the rig has no runtime whose frame would end in between)
+	return handed && eye;
 }
 
 // The world picture of one eye over the whole eye, as the host shows it.
@@ -2891,7 +2893,6 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 				if (now != last) changes++;
 				last = now;
 			}
-			gxvk_DisplayAfterFrame();
 			std::this_thread::sleep_for(std::chrono::microseconds(13889));
 		}
 		// Twice more: the first hands over what the game's thread left waiting

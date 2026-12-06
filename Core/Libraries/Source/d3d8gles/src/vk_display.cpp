@@ -100,16 +100,26 @@ void GXVkPipeline::displayForget(const std::vector<VkFence> &fences)
 // waits for the eyes after these with whatever is behind it.
 void GXVkPipeline::displayFlushParked(bool all)
 {
-	// (gateone 2: nothing goes on while the GPU is at work on the game's
-	// commands, and then one Present with what follows it.)
-	if (!all && m_gateOne >= 2 && !displayGpuIdle()) return;
+	if (all) m_gateShut = false;
+	if (!all && m_gateOne >= 2) {
+		// What is not a frame's end waited only for the eyes' frame to end.
+		// Then one Present with what follows it, and that only with the GPU
+		// free of the game's commands.
+		const bool idle = displayGpuIdle();
+		size_t sent = 0;
+		while (sent < m_parked.size() && !m_parked[sent].present) displaySend(m_parked[sent++]);
+		if (idle && sent < m_parked.size()) {
+			displaySend(m_parked[sent++]);
+			while (sent < m_parked.size() && !m_parked[sent].present) displaySend(m_parked[sent++]);
+		}
+		m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
+		if (sent && !m_parked.empty()) m_parkedSince = gxvkNanos();
+		return;
+	}
 	size_t sent = 0;
-	bool one = false;
 	for (; sent < m_parked.size(); sent++) {
-		const bool present = m_parked[sent].present;
-		if (!all && present && ((m_gateOne == 1 && m_presentsSinceComposite > 0) || (m_gateOne >= 2 && one))) break;
+		if (!all && m_gateOne == 1 && m_parked[sent].present && m_presentsSinceComposite > 0) break;
 		displaySend(m_parked[sent]);
-		one = one || present;
 	}
 	m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
 	if (!m_parked.empty()) m_parkedSince = gxvkNanos();
@@ -129,8 +139,10 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	}
 	// Behind something that waits, everything waits: the order is the game's.
 	bool park = !m_parked.empty();
-	if (!park && m_gatePresent && m_gateWindow >= 0) {
-		const int64_t since = now - m_lastComposite;
+	const int64_t since = now - m_lastComposite;
+	if (!park && m_gateShut && since < 30000000) {
+		park = true; // whatever it is: the eyes' frame has not ended
+	} else if (!park && m_gatePresent && m_gateWindow >= 0) {
 		if (since >= 30000000) park = false; // the display thread is not drawing
 		else if (m_gateOne >= 2) park = since > m_gateWindow || !displayGpuIdle();
 		else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
@@ -782,7 +794,9 @@ bool GXVkPipeline::displaySubmit()
 		if (m_sinceComposite > 1) m_gateStacked++;
 		if (m_sinceComposite > m_gateMost) m_gateMost = m_sinceComposite;
 		m_sinceComposite = m_presentsSinceComposite = 0;
-		displayFlushParked(false);
+		// (gateone 2: not before the frame has ended, displayAfterFrame.)
+		if (ok && m_gateOne >= 2 && m_gateWindow >= 0) m_gateShut = true;
+		else displayFlushParked(false);
 		held = m_gateHeld;
 		direct = m_gateDirect;
 		forced = m_gateForced;
@@ -808,6 +822,7 @@ void GXVkPipeline::displayRest()
 {
 	Display &d = m_display;
 	if (d.open) displaySubmit();
+	displayIdle(); // no frame's end will come for what waits
 	displayCollect(true);
 	if (d.submitted != d.reported) {
 		unsigned held = 0, direct = 0, forced = 0;
@@ -844,6 +859,7 @@ void GXVkPipeline::displayIdle()
 {
 	{
 		std::lock_guard<std::mutex> hold(m_gate);
+		m_gateShut = false;
 		if (m_parked.empty()) return;
 		displayFlushParked();
 	}
@@ -936,23 +952,28 @@ int GXVkPipeline::displayWaitEyes(int microseconds)
 }
 
 // The display thread, with its frame ended and nothing to do until the next
-// wake-up (gateone 2): while the window after its eyes is open it watches for
-// the GPU to finish the game's commands, and puts what waits on the queue
-// at that moment.
+// wake-up (gateone 2). The runtime has the frame now, so what the game's
+// thread left waiting may follow the eyes onto the queue; and while the
+// window after the eyes is open the thread watches for the GPU to finish the
+// game's commands, and puts a Present that waits on the queue at that moment.
 void GXVkPipeline::displayAfterFrame()
 {
 	if (m_gateOne < 2 || m_gateWindow < 0) return;
 	for (;;) {
-		bool sent = false;
+		bool sent = false, open = false;
 		{
 			std::lock_guard<std::mutex> hold(m_gate);
-			if (gxvkNanos() - m_lastComposite > m_gateWindow) return;
-			if (!m_parked.empty() && displayGpuIdle()) {
+			const bool ended = m_gateShut; // the first look after a frame's end
+			m_gateShut = false;
+			open = gxvkNanos() - m_lastComposite <= m_gateWindow;
+			if (!m_parked.empty() && (ended || open)) {
+				const size_t before = m_parked.size();
 				displayFlushParked(false);
-				sent = true;
+				sent = m_parked.size() != before;
 			}
 		}
 		if (sent) m_gateTaken.notify_all();
+		if (!open) return;
 		std::this_thread::sleep_for(std::chrono::microseconds(250));
 	}
 }

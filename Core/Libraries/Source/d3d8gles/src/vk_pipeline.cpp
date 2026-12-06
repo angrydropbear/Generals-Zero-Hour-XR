@@ -1585,14 +1585,20 @@ private:
 	int64_t m_gateWindow = 4000000;
 	bool m_gatePresent = false; // the submission being made is a Present's
 	unsigned m_gateHeld = 0, m_gateDirect = 0, m_gateForced = 0;
-	// debug.gxvk.gateone. 1: between two frames of eyes at most one Present
-	// goes onto the queue (a second one waits for the eyes after). 2: a Present
-	// goes onto the queue only when the GPU has finished everything of the
-	// game's that is there, and only in the window after the eyes; the display
-	// thread watches for that moment while the window is open
-	// (displayAfterFrame). So the eyes never wait for more than the end of one
-	// frame's commands that began just after the eyes before them.
-	int m_gateOne = 0;
+	// debug.gxvk.gateone, the rule of the queue in display mode.
+	// 2 (as it is unless set): a Present goes onto the queue only when the GPU
+	// has finished everything of the game's that is there, and only in the
+	// window after the eyes; the display thread watches for that moment while
+	// the window is open (displayAfterFrame). And nothing of the game's goes
+	// on between the eyes and the end of their frame (m_gateShut): the runtime
+	// takes a frame for finished when the queue has come as far as the frame's
+	// end, so a world picture put there behind the eyes made every frame as
+	// late as itself (measured, build 36: 12 ms a frame against 2 ms).
+	// 1: between two frames of eyes at most one Present goes onto the queue (a
+	// second one waits for the eyes after), right behind the eyes. 0: right
+	// behind the eyes, or at once inside the window.
+	int m_gateOne = 2;
+	bool m_gateShut = false; // eyes are on the queue and their frame has not ended
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
 	bool displayGpuIdle();
 	void displayForget(const std::vector<VkFence> &fences);
@@ -1928,11 +1934,11 @@ bool GXVkPipeline::createDevice()
 	// Display mode (vk_display.cpp): off unless asked for.
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
-	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE");
+	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 2);
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
 		        (int)(m_gateWindow / 1000),
-		        m_gateOne >= 2 ? "; and only when the GPU has finished the game's commands before them" :
+		        m_gateOne >= 2 ? "; after the end of the eyes' frame, and only when the GPU has finished the game's commands before them" :
 		        m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
 	m_deviceReady = true;
 	return true;
