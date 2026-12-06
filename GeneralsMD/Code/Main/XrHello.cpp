@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "XrGameBoot.h"
@@ -401,6 +402,8 @@ static constexpr float kGamePanelPitchRad = -3.14159265f * 0.5f;
 
 static std::atomic<bool> g_stopFlag(false);
 
+#include "XrDisplayThread.h"
+
 struct XrHello {
 	XrInstance instance = XR_NULL_HANDLE;
 	XrSession session = XR_NULL_HANDLE;
@@ -539,7 +542,12 @@ struct XrHello {
 	bool lastFrameShouldRender = false;
 	XrResult lastLocateResult = XR_SUCCESS;
 	uint32_t lastViewCount = 0;
+	// GeneralsX @feature Vulkan 06/12/2026 Display mode (debug.gxvk.present).
+	XrDisplayThread display;
 };
+// XrDisplayLoop.h
+static void xrDisplayStart(XrHello &x);
+static void xrDisplayPause(XrHello &x);
 
 static bool initEgl(XrHello &x)
 {
@@ -1152,6 +1160,7 @@ static void pollEvents(XrHello &x, bool &quit)
 			if (sc->session != x.session)
 				continue;
 			x.state = sc->state;
+			x.display.sessionState.store(int(x.state));
 			if(x.state!=XR_SESSION_STATE_FOCUSED && x.observer.mode!=XrObserverMode::Off) {
 				x.observer.cancel();x.controlsArmed=false;x.inputArmed=false;
 			}
@@ -1167,10 +1176,12 @@ static void pollEvents(XrHello &x, bool &quit)
 				if (XR_SUCCEEDED(xrBeginSession(x.session, &bi))) {
 					x.sessionRunning = true;
 					XR_LOG("session begun");
+					xrDisplayStart(x); // display mode: its thread makes the frames from here on
 				} else {
 					XR_LOGE("xrBeginSession failed");
 				}
 			} else if (x.state == XR_SESSION_STATE_STOPPING && x.sessionRunning) {
+				xrDisplayPause(x); // display mode: no frame is begun when the session ends
 				xrEndSession(x.session);
 				x.sessionRunning = false;
 				XR_LOG("session ended");
@@ -1442,16 +1453,20 @@ static void captureEyeGL(XrHello &x, int eye)
 
 static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fov)
 {
+	// GeneralsX @feature Vulkan 06/12/2026 Display mode: the eye's draws are kept
+	// for the display thread, which has the runtime's images (XrDisplayLoop.h).
+	// Nothing of OpenXR and no eye pass happens here then.
+	const bool keep=g_xrVk.keep!=nullptr;
 	XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, nullptr };
 	uint32_t imgIndex = 0;
-	XrResult r = xrAcquireSwapchainImage(x.swapchains[eye].handle, &acquireInfo, &imgIndex);
+	XrResult r = keep ? XR_SUCCESS:xrAcquireSwapchainImage(x.swapchains[eye].handle, &acquireInfo, &imgIndex);
 	if (!XR_SUCCEEDED(r)) {
 		XR_LOGE("xrAcquireSwapchainImage(eye %d) failed: %d", eye, (int)r);
 		return false;
 	}
 	XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr };
 	waitInfo.timeout = XR_INFINITE_DURATION;
-	r = xrWaitSwapchainImage(x.swapchains[eye].handle, &waitInfo);
+	r = keep ? XR_SUCCESS:xrWaitSwapchainImage(x.swapchains[eye].handle, &waitInfo);
 	if (!XR_SUCCEEDED(r)) {
 		XR_LOGE("xrWaitSwapchainImage(eye %d) failed: %d", eye, (int)r);
 		return false;
@@ -1468,7 +1483,9 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	const float clearColor[4]={observing ? .055f:0.0f,observing ? .085f:0.0f,
 		observing ? .11f:0.0f,observing ? 1.0f:0.0f};
 	const bool vk=g_xrVk.active;
-	if (vk) {
+	if (keep) {
+		memcpy(x.display.keeping->clear,clearColor,sizeof(clearColor));
+	} else if (vk) {
 		// One pass on the runtime's image, cleared to that colour, with a
 		// depth buffer of its own at 1 (gxvk_host.h).
 		if (!gxvk_HostBeginEye(reinterpret_cast<void *>(x.swapchains[eye].vkImages[imgIndex].image),
@@ -1502,8 +1519,15 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	}
 
 	float proj[16], view[16], model[16], viewModel[16], mvp[16];
-	matPerspectiveFromFov(proj, fov, 0.05f, 100.0f);
-	matViewFromPose(view, pose);
+	if (keep) {
+		// Each matrix kept places its model in the room and no more; the display
+		// thread puts the eye's view and projection before it, with these same
+		// functions in this same order (xrDisplayEye).
+		matScale(proj,1,1,1);matScale(view,1,1,1);
+	} else {
+		matPerspectiveFromFov(proj, fov, 0.05f, 100.0f);
+		matViewFromPose(view, pose);
+	}
 	if (x.gameBooted && x.quadProgram != 0) {
 		// Game panel: world-locked quad (placePanel() in runLoop keeps
 		// x.panelModel current), sampling the live game frame on texture
@@ -1686,12 +1710,21 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 			int states[2]={};
 			for(int i=0;i<2 && x.diag.visible;++i)
 				states[i]=x.handInput.touching[i] ? 2:x.handInput.gestures.hands[i].hover ? 1:0;
-			x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost,states);
+			if(keep) {
+				// Built to face the eye: the display thread makes them, from these.
+				auto &scene=*x.display.keeping;
+				scene.hands=true;scene.ghost=ghost;
+				scene.hand[0]=x.handTrail.delayed(0,lag);scene.hand[1]=x.handTrail.delayed(1,lag);
+				scene.handStates[0]=states[0];scene.handStates[1]=states[1];
+				g_xrVk.keep->mark(XR_VK_KEPT_HANDS);
+			} else x.handRender.draw(x.handTrail.delayed(0,lag),x.handTrail.delayed(1,lag),proj,view,pose.position,ghost,states);
 			quadRebind(x);
 		}
 		// P7.4 Always show the tracked right aim, including misses. UI is an
 		// overlay, so the pointer is drawn last and stops at its selected surface.
 		if(x.rayVisible && !observing && xrRayRibbon(model,x.rayStart,x.rayEnd,pose.position,aspect)) {
+			// (Kept: the ribbon and its end are turned to the eye by the display thread.)
+			if(keep) {auto &scene=*x.display.keeping;scene.rayStart=x.rayStart;scene.rayEnd=x.rayEnd;scene.aspect=aspect;}
 			quadDepth(false);quadBlend(false);
 			matMultiply(viewModel,view,model);matMultiply(mvp,proj,viewModel);
 			quadMvp(x,mvp);quadLayer(x,5);
@@ -1727,13 +1760,14 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 		}
 	}
 	// The eye is submitted and finished before the runtime gets its image back.
-	if (vk && !gxvk_HostEndEye()) {
+	if (vk && !keep && !gxvk_HostEndEye()) {
 		XR_LOGE("eye %d: the Vulkan pass was not submitted", eye);
 		XrSwapchainImageReleaseInfo abandon = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
 		xrReleaseSwapchainImage(x.swapchains[eye].handle, &abandon);
 		return false;
 	}
 	if (!vk) captureEyeGL(x, eye);
+	if (keep) return true;
 
 	XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, nullptr };
 	r = xrReleaseSwapchainImage(x.swapchains[eye].handle, &releaseInfo);
@@ -1744,6 +1778,7 @@ static bool renderEye(XrHello &x, int eye, const XrPosef &pose, const XrFovf &fo
 	return true;
 }
 
+#include "XrDisplayLoop.h"
 #include "XrLoadingFrame.h"
 
 // GeneralsX @bugfix Codex 14/09/2026 Campaign loading is synchronous in the
@@ -1777,13 +1812,17 @@ struct XrLoadingPresenter {
 		passthrough.flags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
 		passthrough.layerHandle=x.passthroughLayer;
 		const XrCompositionLayerBaseHeader *layers[2]={};uint32_t count=0;
+		// Display mode: the display thread has the runtime's frames; each loading
+		// frame is published to it like a frame of the game's.
+		const bool display=x.display.on;
+		std::unique_ptr<XrDisplayScene> scene;
 		const bool ok=frame.pump([&] {
 			XR_LOG("P11.1 loading presenter: conventional video panel, outer frame yielded");
 			// End the already-begun outer frame exactly once. It must not later
 			// submit stale eye poses or an incomplete game-world capture.
 			XrFrameEndInfo end={XR_TYPE_FRAME_END_INFO,nullptr};end.displayTime=outerTime;
 			end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-			const bool ended=XR_SUCCEEDED(xrEndFrame(x.session,&end));
+			const bool ended=display || XR_SUCCEEDED(xrEndFrame(x.session,&end));
 			x.splitVisible=false;x.stereoVisible=false;x.diorama=false;
 			x.loadingPresentation=true;x.previousInputTime=0;
 			x.menu.open=false;x.keyboard.hide();
@@ -1802,6 +1841,16 @@ struct XrLoadingPresenter {
 			}
 			return true;
 		},[&] {
+			if(display) {
+				// Up to ten seconds for the display thread's next frame (its first
+				// may wait for a shader to be built).
+				bool failed=false;
+				for(int tries=0;tries<40;++tries) {
+					if(xrDisplayWait(x,state,failed)) return true;
+					if(failed) break;
+				}
+				return false;
+			}
 			XrFrameWaitInfo wait={XR_TYPE_FRAME_WAIT_INFO,nullptr};
 			if(!XR_SUCCEEDED(xrWaitFrame(x.session,&wait,&state)))return false;
 			XrFrameBeginInfo begin={XR_TYPE_FRAME_BEGIN_INFO,nullptr};
@@ -1831,7 +1880,8 @@ struct XrLoadingPresenter {
 			if(x.recoveryVisible) {d3d8gles_RequireXRFullWorld();updateMenuTextures(x,state.predictedDisplayTime);}
 			applyWorkspaceReference(x,views,state.predictedDisplayTime);
 			bool drawn=true;
-			for(int eye=0;eye<2 && drawn;++eye)drawn=renderEye(x,eye,views[eye].pose,views[eye].fov);
+			if(display) {scene.reset(new XrDisplayScene());drawn=xrDisplayKeep(x,*scene,views);}
+			else for(int eye=0;eye<2 && drawn;++eye)drawn=renderEye(x,eye,views[eye].pose,views[eye].fov);
 			d3d8gles_InvalidateCachedState();
 			if(!drawn)return false;
 			for(int eye=0;eye<2;++eye) {
@@ -1846,7 +1896,13 @@ struct XrLoadingPresenter {
 		},[&] {
 			XrFrameEndInfo end={XR_TYPE_FRAME_END_INFO,nullptr};end.displayTime=state.predictedDisplayTime;
 			end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=count;end.layers=layers;
-			const bool ended=XR_SUCCEEDED(xrEndFrame(x.session,&end));
+			if(display) {
+				if(!scene) scene.reset(new XrDisplayScene());
+				scene->passthrough=count>0 && layers[0]==reinterpret_cast<const XrCompositionLayerBaseHeader *>(&passthrough);
+				scene->drawn=scene->drawn && projection.viewCount==2;
+				gxvk_Publish(scene.release(),xrDisplayRelease);
+			}
+			const bool ended=display || XR_SUCCEEDED(xrEndFrame(x.session,&end));
 			++x.frame;if(x.frame%120==0)XR_LOG("P11.1 loading XR frame %u",x.frame);
 			return ended;
 		});
@@ -1955,13 +2011,25 @@ static void runLoop(XrHello &x)
 		XrFrameWaitInfo waitInfo = { XR_TYPE_FRAME_WAIT_INFO, nullptr };
 		XrFrameState frameState = { XR_TYPE_FRAME_STATE, nullptr };
 		const double perfFrameStart=xrPerfNow();
+		// GeneralsX @feature Vulkan 06/12/2026 Display mode: the display thread has
+		// the runtime's frame loop (XrDisplayLoop.h). This frame begins with the
+		// newest frame the runtime asked for, and ends by publishing its picture.
+		const bool display=x.display.on;
+		std::unique_ptr<XrDisplayScene> scene;
+		if (display) {
+			bool failed=false;
+			if (!xrDisplayWait(x,frameState,failed)) {
+				if (failed) break;
+				continue;
+			}
+		} else
 		if (!XR_SUCCEEDED(xrWaitFrame(x.session, &waitInfo, &frameState)))
 			break;
 		const double perfWait=xrPerfNow()-perfFrameStart;
 		bool perfMeasured=false;double perfEngine=0,perfEyes=0;
 		x.diag.perf.frame(perfFrameStart+perfWait,perfWait,double(frameState.predictedDisplayPeriod)*1e-6);
 		XrFrameBeginInfo beginInfo = { XR_TYPE_FRAME_BEGIN_INFO, nullptr };
-		if (!XR_SUCCEEDED(xrBeginFrame(x.session, &beginInfo)))
+		if (!display && !XR_SUCCEEDED(xrBeginFrame(x.session, &beginInfo)))
 			break;
 
 		const bool shouldRender =
@@ -2255,6 +2323,10 @@ static void runLoop(XrHello &x)
 				layerCount=layerBase;
 				bool ok = true;
 				const double perfEyeStart=xrPerfNow();
+				if (display) {
+					scene.reset(new XrDisplayScene());
+					ok = xrDisplayKeep(x, *scene, views);
+				} else
 				for (int eye = 0; eye < 2 && ok; eye++)
 					ok = renderEye(x, eye, views[eye].pose, views[eye].fov);
 				perfEyes=xrPerfNow()-perfEyeStart;
@@ -2305,6 +2377,14 @@ static void runLoop(XrHello &x)
 		endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 		endInfo.layerCount = layerCount;
 		endInfo.layers = layers + (layerBase ? 0 : 1);
+		if (display) {
+			// The picture, with what goes around it, to the display thread; a frame
+			// that drew no eyes says so, and the room alone is shown.
+			if (!scene) scene.reset(new XrDisplayScene());
+			scene->passthrough = layerBase != 0;
+			scene->drawn = scene->drawn && layerCount == layerBase + 1;
+			gxvk_Publish(scene.release(), xrDisplayRelease);
+		} else
 		if (!XR_SUCCEEDED(xrEndFrame(x.session, &endInfo)))
 			break;
 		if(perfMeasured) {
@@ -2352,6 +2432,8 @@ static void runLoop(XrHello &x)
 				x.panelPos[0], x.panelPos[1], x.panelPos[2], ndcX, ndcY, eyeSep);
 		}
 	}
+	// Display mode: its thread is done before the game's renderer shuts down.
+	xrDisplayStop(x);
 }
 
 static void shutdownXr(XrHello &x)
@@ -2554,6 +2636,14 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 			x.dioramaReady=buildDioramaResources(x);
 			if(!x.dioramaReady) XR_LOGE("P6 unavailable; existing game presentation preserved");
 			d3d8gles_InvalidateCachedState();
+		}
+		// GeneralsX @feature Vulkan 06/12/2026 debug.gxvk.present (the backend read
+		// it when it made its device): the eyes are drawn by a display thread.
+		x.display.on=g_xrVk.active && gxvk_DisplayMode()!=0;
+		if(x.display.on) {
+			char value[PROP_VALUE_MAX]={};
+			x.display.reaim=!(property("debug.gxvk.reaim",value,sizeof(value)) && atoi(value)==0);
+			XR_LOG("display: debug.gxvk.present is set: a display thread draws the eyes at every refresh; re-aim %s",x.display.reaim ? "on":"off (debug.gxvk.reaim=0)");
 		}
 		runLoop(x);
 		x.keyboard.hide();

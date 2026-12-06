@@ -121,6 +121,7 @@
 	X(vkFreeMemory) \
 	X(vkGetBufferMemoryRequirements) \
 	X(vkGetDeviceQueue) \
+	X(vkGetFenceStatus) \
 	X(vkGetImageMemoryRequirements) \
 	X(vkGetPipelineCacheData) \
 	X(vkMapMemory) \

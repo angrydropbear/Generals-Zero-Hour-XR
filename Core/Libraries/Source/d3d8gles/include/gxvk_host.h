@@ -115,6 +115,55 @@ bool gxvk_HostEndEye(void);
 // Forgets every swapchain image seen so far; call before destroying them.
 void gxvk_HostForgetImages(void);
 
+// ---- 3. Display mode (debug.gxvk.present; vk_display.cpp) -------------------
+//
+// With the switch set, the eyes are not drawn with the calls above. The
+// game's thread publishes, and a display thread of the host's draws the eyes
+// at every refresh from the newest publication, at its own pace.
+
+// 1 if the backend was started in display mode, else 0.
+int gxvk_DisplayMode(void);
+
+// The game's thread, once a frame of the host's (after the game's frame, if
+// there was one, and after the host's own texture and mesh calls): what the
+// last Present produced, the host's textures and meshes as they are now, and
+// `payload` (what the host wants drawn) become one publication. `release` is
+// called with the payload, on the game's thread, at some later call into this
+// header, when the display thread has done with it.
+void gxvk_Publish(void *payload, void (*release)(void *payload));
+
+// Everything below: the display thread only.
+
+// Makes the newest publication that can be drawn the current one and returns
+// its payload (null before the first). The payload stays good until the next
+// call. serial, if not null, gets a number that grows with each publication.
+void *gxvk_DisplayAcquire(unsigned *serial);
+// One frame: Begin, then for each eye BeginEye, draws, EndEye, then Submit.
+// Draws name textures and meshes as the game's thread does; they are the
+// current publication's. The eye images are as for gxvk_HostBeginEye. After
+// Submit the images may be released.
+bool gxvk_DisplayBegin(void);
+bool gxvk_DisplayBeginEye(void *image, int format, int width, int height, const float *clearRGBA);
+void gxvk_DisplayDraw(const GXVkHostDraw *draw);
+void gxvk_DisplayClearDepth(void);
+void gxvk_DisplayEndEye(void);
+bool gxvk_DisplaySubmit(void);
+// Waits for everything the display thread handed over and lets go of the
+// current publication: before the thread stops drawing for a while.
+void gxvk_DisplayRest(void);
+// A refresh of the display thread's without eyes: what the game's thread
+// left waiting for the eyes goes onto the queue now.
+void gxvk_DisplayIdle(void);
+// DisplayRest, and every eye image seen so far is forgotten: before a
+// swapchain is destroyed.
+void gxvk_DisplayForgetImages(void);
+
+// Either thread. Both threads use one queue, and an OpenXR runtime uses it
+// too inside xrBeginFrame, xrEndFrame and the calls that acquire, wait for
+// and release a swapchain image: those calls go between these two.
+void gxvk_QueueLock(void);
+void gxvk_QueueUnlock(void);
+
 // ---- Checking --------------------------------------------------------------
 
 // Writes an RGBA8 image (top row first) as <name>.ppm where the backend's own
@@ -128,6 +177,9 @@ void *gxvk_TestEyeImage(int format, int width, int height);
 // The contents of an image given to gxvk_HostBeginEye, as stored (RGBA8, top
 // row first). False if it does not fit or is not known.
 bool gxvk_ReadEyeImage(void *image, unsigned char *rgba, int capacityBytes, int *width, int *height);
+// The same for a gxvk_TestEyeImage the display thread drew into; called on
+// the game's thread while the display thread rests.
+bool gxvk_DisplayReadEye(void *image, unsigned char *rgba, int capacityBytes, int *width, int *height);
 
 #ifdef __cplusplus
 }

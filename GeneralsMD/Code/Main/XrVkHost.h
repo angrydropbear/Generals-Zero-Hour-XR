@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 // The one push-constant block every host program declares. What uA, uB and uI
 // mean is up to each program.
@@ -180,9 +181,112 @@ static const char *const kXrVkHandFrag =
 	" if(cover<=uParams.z)discard;\n"
 	" oColor=uColor*mix(cover,1.0,uParams.w);}\n";
 
+// GeneralsX @feature Vulkan 06/12/2026 Display mode (debug.gxvk.present): the
+// world picture, drawn for where the eye was, shown from where the eye is
+// now. A point of the board that the eye sees at `now` was at `then` in the
+// picture as drawn; the two are tied by one 3x3 matrix (XrReaim.h), which
+// arrives by rows in uA, uC and (the ninth element, as bits) uI.w. Otherwise the stereo build
+// of the quad shader above at its layer 3, line for line.
+static const char *const kXrVkReaimFrag =
+	"#version 450\n"
+	"layout(push_constant) uniform Host {\n"
+	"  mat4 uMVP;\n"
+	"  vec4 uA;\n"
+	"  vec4 uB;\n"
+	"  ivec4 uI;\n"
+	"  vec4 uC;\n"
+	"};\n"
+	"#define uUVRect uB\n"
+	"layout(set=0, binding=0) uniform sampler2DArray uStereoArray;\n"
+	"layout(location=0) in vec2 vUV;\n"
+	"layout(location=0) out vec4 oColor;\n"
+	XR_DISPLAY_TO_LINEAR_GLSL
+	"void main() {\n"
+	"  vec2 now=vUV*2.0-1.0;\n"
+	"  vec3 then=vec3(uA.x*now.x+uA.y*now.y+uA.z,uA.w*now.x+uC.x*now.y+uC.y,uC.z*now.x+uC.w*now.y+intBitsToFloat(uI.w));\n"
+	"  if(then.z<=0.0) discard;\n" // behind the eye the picture was drawn for
+	"  vec2 was=then.xy/then.z*0.5+0.5;\n"
+	"  if(was.x<0.0 || was.x>1.0 || was.y<0.0 || was.y>1.0) discard;\n" // the picture ends here
+	"  vec2 texSize = vec2(textureSize(uStereoArray,0).xy);\n"
+	"  vec2 uv = uUVRect.xy+was*uUVRect.zw;\n"
+	"  vec2 halfTexel=.5/texSize;\n"
+	"  uv=clamp(uv,uUVRect.xy+halfTexel,uUVRect.xy+uUVRect.zw-halfTexel);\n"
+	"  if(uI.z!=0) uv.y=1.0-uv.y;\n"
+	"  vec4 sampleColor = texture(uStereoArray,vec3(uv,float(uI.y)));\n"
+	"  float alpha=sampleColor.a;\n"
+	"  if (alpha < 0.001) discard;\n"
+	"  oColor = vec4(xrDisplayToLinear(sampleColor.rgb/alpha)*alpha, alpha);\n"
+	"}\n";
+// The re-aim shader's constants: the quad's, then the rest of the matrix.
+struct XrVkReaimConstants {
+	XrVkConstants quad;
+	float c[4];
+	// rows: the matrix by rows (XrReaim.h); its ninth element goes in uI.w, which this shader has no other use for.
+	void set(const XrVkConstants &kept,const float *rows) {
+		quad=kept;memcpy(quad.a,rows,sizeof(quad.a));memcpy(c,rows+4,sizeof(c));memcpy(&quad.i[3],rows+8,sizeof(float));
+	}
+};
+
+// GeneralsX @feature Vulkan 06/12/2026 Display mode: the game's thread does
+// not make the host's draws, it keeps them, and a display thread makes them
+// at every refresh for where the eyes are then (gxvk_host.h, part 3). What
+// the display thread does to a kept draw first:
+enum {
+	XR_VK_KEPT_MODEL=0,    // its matrix places a model in the room: the eye's view and projection go before it
+	XR_VK_KEPT_SCREEN,     // nothing: it is placed on the screen (the fade veil)
+	XR_VK_KEPT_STEREO,     // the world picture: as kept if the eye is where the picture was drawn from, else re-aimed
+	XR_VK_KEPT_RAY,        // the pointer's ribbon, and
+	XR_VK_KEPT_CURSOR,     // its end: both are turned to face the eye
+	XR_VK_KEPT_HANDS,      // not a draw: the hands, which are built for the eye, go here
+	XR_VK_KEPT_CLEAR_DEPTH // not a draw: the depth buffer back to 1
+};
+struct XrVkKept {
+	int kind=XR_VK_KEPT_MODEL;
+	GXVkHostDraw draw{}; // without its constants and vertices: those are below and in the list
+	XrVkConstants constants{};
+	size_t vertexAt=0;
+};
+struct XrVkList {
+	std::vector<XrVkKept> items;
+	std::vector<unsigned char> vertices; // of the draws that brought their own
+	void add(const GXVkHostDraw &draw,int kind) {
+		XrVkKept kept;kept.kind=kind;kept.draw=draw;
+		kept.draw.constants=nullptr;kept.draw.constantBytes=0;kept.draw.vertices=nullptr;
+		if(draw.constants && draw.constantBytes>0)
+			memcpy(&kept.constants,draw.constants,size_t(draw.constantBytes)<sizeof(kept.constants) ? size_t(draw.constantBytes):sizeof(kept.constants));
+		if(!draw.mesh && draw.vertices && draw.vertexBytes>0) {
+			const auto *bytes=static_cast<const unsigned char *>(draw.vertices);
+			kept.vertexAt=vertices.size();vertices.insert(vertices.end(),bytes,bytes+draw.vertexBytes);
+		}
+		items.push_back(kept);
+	}
+	void mark(int kind) {XrVkKept kept;kept.kind=kind;items.push_back(kept);}
+	// The display thread, inside an eye: a kept draw made with these constants
+	// (and, if not 0, this program in place of its own).
+	void play(const XrVkKept &kept,const void *constants,int constantBytes,unsigned program=0) const {
+		if(kept.kind==XR_VK_KEPT_CLEAR_DEPTH) {gxvk_DisplayClearDepth();return;}
+		if(kept.kind==XR_VK_KEPT_HANDS) return;
+		GXVkHostDraw draw=kept.draw;
+		if(program) draw.program=program;
+		draw.constants=constants;draw.constantBytes=constantBytes;
+		if(!draw.mesh) draw.vertices=vertices.data()+kept.vertexAt;
+		gxvk_DisplayDraw(&draw);
+	}
+};
+
 struct XrVkHost {
 	bool active=false; // this session draws with Vulkan
 	unsigned flat=0,quad=0,quadArray=0,triangle=0,diorama=0,hand=0; // programs
+	unsigned reaim=0; // display mode only: kXrVkReaimFrag
+	// Display mode, the game's thread: not null while an eye's draws are kept
+	// in it and not made.
+	XrVkList *keep=nullptr;
+	void emit(const GXVkHostDraw &draw,int kind=XR_VK_KEPT_MODEL) {
+		if(keep) keep->add(draw,kind);else gxvk_HostDraw(&draw);
+	}
+	void clearDepth() {
+		if(keep) keep->mark(XR_VK_KEPT_CLEAR_DEPTH);else gxvk_HostClearDepth();
+	}
 	unsigned quadMesh=0,triangleMesh=0,dioramaMesh=0;
 
 	// The quad's uniforms and state, set piece by piece like the OpenGL ES
@@ -205,6 +309,10 @@ struct XrVkHost {
 		diorama=gxvk_HostProgram(kXrVkDioramaVert,kXrVkTriangleFrag,threeVectors,3);
 		hand=gxvk_HostProgram(kXrVkHandVert,kXrVkHandFrag,positionShape,2);
 		q.i[1]=-1;
+		if(gxvk_DisplayMode()) {
+			reaim=gxvk_HostProgram(kXrVkQuadVert,kXrVkReaimFrag,positionUV,2);
+			if(!reaim) return false;
+		}
 		return triangle && flat && quad && quadArray && diorama && hand;
 	}
 
@@ -223,7 +331,8 @@ struct XrVkHost {
 		draw.blend=blend;
 		draw.depthTest=depth ? GXVK_HOST_DEPTH_LEQUAL:GXVK_HOST_DEPTH_OFF;
 		draw.depthWrite=depth ? 1:0;draw.colorWrite=1;
-		gxvk_HostDraw(&draw);
+		emit(draw,layer==3 ? XR_VK_KEPT_STEREO:layer==10 ? XR_VK_KEPT_SCREEN:layer==5 ? XR_VK_KEPT_RAY:
+			layer==4 ? XR_VK_KEPT_CURSOR:XR_VK_KEPT_MODEL);
 	}
 
 	// A static mesh with one matrix and nothing else: triangle, diorama.
@@ -233,7 +342,7 @@ struct XrVkHost {
 		draw.program=program;draw.mesh=mesh;draw.count=count;
 		draw.constants=&constants;draw.constantBytes=int(sizeof(constants));
 		draw.depthTest=GXVK_HOST_DEPTH_LEQUAL;draw.depthWrite=1;draw.colorWrite=1;
-		gxvk_HostDraw(&draw);
+		emit(draw);
 	}
 };
 static XrVkHost g_xrVk;

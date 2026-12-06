@@ -14,6 +14,9 @@
 // game on the headset, and saves the pictures.
 
 #include <d3d8.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 #include <direct.h>
 #include <cmath>
@@ -28,6 +31,7 @@
 #include "d3d8gles.h"
 #include "gxvk_host.h"
 #include "XrVkHost.h" // the XR host's real Vulkan shaders and quad state
+#include "XrReaim.h" // and its arithmetic for moving the world picture
 #include "gx_vk_memory.h" // the bookkeeping of one block of device memory
 
 #define VK_NO_PROTOTYPES // only the types: every call goes through a function fetched at run time
@@ -1103,12 +1107,9 @@ static void hostSetup()
 	check(g_hostEye != nullptr, "host: an image to draw an eye into");
 }
 
-// Everything the host draws around the game image, into one eye.
-static void caseHost(IDirect3DDevice8 *dev)
+// A game frame for the host to show: red top left, green bottom right.
+static void hostGameFrame(IDirect3DDevice8 *dev, const char *name)
 {
-	const char *n = "host-eye";
-	const float aspect = (float)kHeight / (float)kWidth;
-
 	// A game frame to show: red top left, green bottom right.
 	beginFrame(dev, 0xFF204080);
 	dev->SetVertexShader(kScreenFVF);
@@ -1122,22 +1123,15 @@ static void caseHost(IDirect3DDevice8 *dev)
 	dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, green, sizeof(ScreenVertex));
 	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
 	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
-	endFrame(dev, "host-game");
-	check(d3d8gles_GetGameTexture() == GXVK_HOST_IMAGE_COMPOSED, "%s: the game frame has a name the host can draw", n);
+	endFrame(dev, name);
+}
 
-	// A panel texture of the host's own: row 0 white, the rest blue.
-	uint8_t texels[4 * 4 * 4];
-	for (int i = 0; i < 16; i++) {
-		const bool first = i < 4;
-		texels[i * 4 + 0] = texels[i * 4 + 1] = first ? 255 : 0;
-		texels[i * 4 + 2] = texels[i * 4 + 3] = 255;
-	}
-	const unsigned panel = gxvk_HostTexture(0, 4, 4, texels, 1);
-	check(panel != 0, "%s: a host texture", n);
-	check(gxvk_HostTexture(panel, 4, 4, texels, 1) == panel, "%s: refilling a host texture keeps its name", n);
-
-	const float transparent[4] = {0, 0, 0, 0};
-	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+// The draws of one eye: the game frame, an outline, a panel, the veil, the
+// triangle, the diorama's program and hands. Inside an eye pass, or with
+// g_xrVk.keep set (display mode), when they are kept instead of made.
+static void hostEyeScene(unsigned panel)
+{
+	const float aspect = (float)kHeight / (float)kWidth;
 	XrVkHost &vk = g_xrVk;
 	auto uniforms = [&](int layer, float px, float py, float pz, float pw) {
 		vk.q.i[0] = layer;
@@ -1199,7 +1193,7 @@ static void caseHost(IDirect3DDevice8 *dev)
 		draw.constantBytes = sizeof(constants);
 		draw.depthTest = GXVK_HOST_DEPTH_LEQUAL;
 		draw.depthWrite = draw.colorWrite = 1;
-		gxvk_HostDraw(&draw);
+		vk.emit(draw);
 	}
 
 	// Hands, as XrHandRender.h draws them. Each vertex: position, then the
@@ -1229,7 +1223,7 @@ static void caseHost(IDirect3DDevice8 *dev)
 		draw.depthTest = depthTest;
 		draw.depthWrite = depthWrite;
 		draw.colorWrite = colorWrite;
-		gxvk_HostDraw(&draw);
+		vk.emit(draw);
 	};
 	// Ghost: two bones that overlap, the second one behind. Depth first, then
 	// colour only where a bone is the nearest, so the overlap is tinted once.
@@ -1237,7 +1231,7 @@ static void caseHost(IDirect3DDevice8 *dev)
 	billboard(ghost, -0.9f, -0.9f, -0.5f, -0.5f, 0.0f);
 	billboard(ghost + 6 * 7, -0.8f, -0.8f, -0.4f, -0.4f, 0.5f);
 	const float none[4] = {0, 0, 0, 0}, tint[4] = {0.10f, 0.26f, 0.34f, 0.42f}, ghostParams[4] = {0.0005f, 0.0012f, 0.5f, 1.0f};
-	gxvk_HostClearDepth();
+	vk.clearDepth();
 	hand(ghost, 12, 0, 12, none, ghostParams, GXVK_HOST_BLEND_OFF, GXVK_HOST_DEPTH_LESS, true, false);
 	hand(ghost, 12, 0, 6, tint, ghostParams, GXVK_HOST_BLEND_OVER, GXVK_HOST_DEPTH_EQUAL, false, true);
 	hand(ghost, 12, 6, 6, tint, ghostParams, GXVK_HOST_BLEND_OVER, GXVK_HOST_DEPTH_EQUAL, false, true);
@@ -1246,6 +1240,30 @@ static void caseHost(IDirect3DDevice8 *dev)
 	billboard(cutout, 0.3f, -0.45f, 0.45f, -0.3f, 0.0f);
 	const float black[4] = {0, 0, 0, 1}, cutParams[4] = {0.009f, 0.021f, 0.002f, 0.0f};
 	hand(cutout, 6, 0, 6, black, cutParams, GXVK_HOST_BLEND_CUT, GXVK_HOST_DEPTH_OFF, false, true);
+}
+
+// Everything the host draws around the game image, into one eye.
+static void caseHost(IDirect3DDevice8 *dev)
+{
+	const char *n = "host-eye";
+
+	hostGameFrame(dev, "host-game");
+	check(d3d8gles_GetGameTexture() == GXVK_HOST_IMAGE_COMPOSED, "%s: the game frame has a name the host can draw", n);
+
+	// A panel texture of the host's own: row 0 white, the rest blue.
+	uint8_t texels[4 * 4 * 4];
+	for (int i = 0; i < 16; i++) {
+		const bool first = i < 4;
+		texels[i * 4 + 0] = texels[i * 4 + 1] = first ? 255 : 0;
+		texels[i * 4 + 2] = texels[i * 4 + 3] = 255;
+	}
+	const unsigned panel = gxvk_HostTexture(0, 4, 4, texels, 1);
+	check(panel != 0, "%s: a host texture", n);
+	check(gxvk_HostTexture(panel, 4, 4, texels, 1) == panel, "%s: refilling a host texture keeps its name", n);
+
+	const float transparent[4] = {0, 0, 0, 0};
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+	hostEyeScene(panel);
 	check(gxvk_HostEndEye(), "an eye pass is submitted");
 
 	const Frame eye = captureEye(g_hostEye, n);
@@ -2528,6 +2546,383 @@ static int replayFiles(IDirect3DDevice8 *dev, int count, char **paths)
 	return failed || gxvk_ValidationErrors() ? 1 : 0;
 }
 
+// ---- Display mode (GXVK_PRESENT=1) -----------------------------------------
+//
+// The eyes drawn by a second thread from what the game's thread published, as
+// the XR host does with debug.gxvk.present set (gxvk_host.h, part 3).
+
+static void *g_displayEye = nullptr; // what the display thread draws into
+static std::atomic<int> g_displayReleased{0};
+static void displayRelease(void *payload)
+{
+	delete (XrVkList *)payload;
+	g_displayReleased++;
+}
+
+static Frame captureDisplayEye(const char *name)
+{
+	Frame frame;
+	int w = 0, h = 0;
+	frame.rgba.resize((size_t)kMaxFramePixels * 4);
+	const bool ok = gxvk_DisplayReadEye(g_displayEye, frame.rgba.data(), (int)frame.rgba.size(), &w, &h) && w > 0 && h > 0;
+	check(ok, "%s: readback of the eye the display thread drew", name);
+	if (!ok) {
+		frame.rgba.assign(4, 0);
+		frame.width = frame.height = 1;
+		return frame;
+	}
+	frame.rgba.resize((size_t)w * h * 4);
+	frame.width = w;
+	frame.height = h;
+	const std::string path = g_outDir + "/" + name + ".png";
+	check(writePng(path, frame.rgba, w, h), "%s: write %s", name, path.c_str());
+	return frame;
+}
+
+// One frame of the display thread's: the newest publication, its draws made
+// as they were kept; the world picture re-aimed if a matrix is given.
+static bool displayFrame(unsigned *serial, const float *reaim)
+{
+	const XrVkList *list = (const XrVkList *)gxvk_DisplayAcquire(serial);
+	if (!list) return false;
+	const float transparent[4] = {0, 0, 0, 0};
+	if (!gxvk_DisplayBegin()) return false;
+	const bool eye = gxvk_DisplayBeginEye(g_displayEye, kFormatSRGB, kHostEye, kHostEye, transparent);
+	for (const XrVkKept &kept : list->items) {
+		if (reaim && kept.kind == XR_VK_KEPT_STEREO) {
+			XrVkReaimConstants constants;
+			constants.set(kept.constants, reaim);
+			list->play(kept, &constants, sizeof(constants), g_xrVk.reaim);
+		} else {
+			list->play(kept, &kept.constants, sizeof(kept.constants));
+		}
+	}
+	gxvk_DisplayEndEye();
+	return gxvk_DisplaySubmit() && eye;
+}
+
+// The world picture of one eye over the whole eye, as the host shows it.
+static void hostStereoQuad(int eye)
+{
+	const float aspect = (float)kHeight / (float)kWidth;
+	XrVkHost &vk = g_xrVk;
+	placeMatrix(vk.q.mvp, 2.0f, 2.0f / aspect, 0, 0);
+	vk.q.i[0] = 3;
+	vk.q.i[1] = eye;
+	const float nothing[4] = {0, 0, 0, 0}, whole[4] = {0, 0, 1, 1};
+	memcpy(vk.q.a, nothing, sizeof(nothing));
+	memcpy(vk.q.b, whole, sizeof(whole));
+	vk.texture = d3d8gles_XRStereoTexture(eye);
+	vk.blend = GXVK_HOST_BLEND_OVER;
+	vk.depth = false;
+	vk.drawQuad();
+	vk.q.i[1] = -1;
+}
+
+// World to OpenGL clip space, column-major, for an eye at e that looks at t,
+// its head tilted by `roll`.
+static void eyeMatrix(float *out, float ex, float ey, float ez, float tx, float ty, float tz, float roll)
+{
+	float f[3] = {tx - ex, ty - ey, tz - ez};
+	const float length = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+	for (float &c : f) c /= length;
+	const float up[3] = {sinf(roll), cosf(roll), 0.0f};
+	float s[3] = {f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]};
+	const float sl = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+	for (float &c : s) c /= sl;
+	const float u[3] = {s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]};
+	const float view[16] = {s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0,
+	                        -(s[0] * ex + s[1] * ey + s[2] * ez), -(u[0] * ex + u[1] * ey + u[2] * ez), f[0] * ex + f[1] * ey + f[2] * ez, 1};
+	// Wide enough for the whole board from 150 units away, with room to spare.
+	const float tangent = 0.45f, n = 10.0f, distant = 1000.0f;
+	float proj[16] = {};
+	proj[0] = proj[5] = 1.0f / tangent;
+	proj[10] = -(distant + n) / (distant - n);
+	proj[11] = -1.0f;
+	proj[14] = -2.0f * distant * n / (distant - n);
+	for (int c = 0; c < 4; c++) {
+		for (int r = 0; r < 4; r++)
+			out[c * 4 + r] = proj[r] * view[c * 4] + proj[4 + r] * view[c * 4 + 1] + proj[8 + r] * view[c * 4 + 2] + proj[12 + r] * view[c * 4 + 3];
+	}
+}
+
+// A stereo frame of a flat board: a chequer of 8 by 4 fields in the plane
+// z = 0 that fills the board, its colours moved on by `turn`.
+static void displayBoardFrame(IDirect3DDevice8 *dev, const float *left, const float *right, int turn)
+{
+	D3DMATRIX world = identity(), view = identity(), proj{};
+	view._43 = 200.0f;
+	proj._11 = 2.0f;
+	proj._22 = 2.0f;
+	proj._33 = 1000.0f / 999.0f;
+	proj._34 = 1.0f;
+	proj._43 = -1000.0f / 999.0f;
+	float board[16] = {}, camera[16] = {};
+	board[0] = board[5] = board[10] = 0.01f;
+	board[15] = 1.0f;
+	camera[0] = camera[5] = camera[10] = camera[15] = 1.0f;
+	camera[14] = -200.0f;
+
+	d3d8gles_BeginXRFrame(true, false);
+	beginFrame(dev, 0xFF102040);
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(kWorldFVF);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+	dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	check(d3d8gles_BeginXRStereo(kHostEye, kHostEye, left, right, board, 0.5f, camera, false, true), "display: BeginXRStereo");
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_MODELS);
+	static const D3DCOLOR colours[8] = {0xFFE03020, 0xFF20C040, 0xFF3050E0, 0xFFE0C020, 0xFFC030C0, 0xFF20C0C0, 0xFFF0F0F0, 0xFF404040};
+	for (int row = 0; row < 4; row++) {
+		for (int col = 0; col < 8; col++) {
+			const D3DCOLOR color = colours[(col + row * 3 + turn) % 8];
+			const float x0 = -50.0f + (float)col * 12.5f, y0 = -25.0f + (float)row * 12.5f, x1 = x0 + 12.5f, y1 = y0 + 12.5f;
+			const WorldVertex v[4] = {{x0, y1, 0, color}, {x1, y1, 0, color}, {x0, y0, 0, color}, {x1, y0, 0, color}};
+			dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(WorldVertex));
+		}
+	}
+	d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_OTHER);
+	d3d8gles_EndXRStereo();
+	d3d8gles_BeginXRUI(true);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	dev->EndScene();
+	dev->Present(nullptr, nullptr, nullptr, nullptr);
+}
+
+// How far `got` is from `want` wherever `want` is plain: at every pixel whose
+// surroundings, two pixels each way, are one colour in `want`. (At an edge
+// between two colours a picture that was moved differs by its resampling.)
+// Returns the worst difference of a channel there; count gets how many such
+// pixels there are, over how many of them differ by more than `limit`.
+static int plainError(const Frame &want, const Frame &got, int limit, int &count, int &over)
+{
+	int worst = 0;
+	count = over = 0;
+	if (want.width != got.width || want.height != got.height) return 255;
+	for (int y = 2; y < want.height - 2; y++) {
+		for (int x = 2; x < want.width - 2; x++) {
+			const uint32_t here = want.at(x, y);
+			bool plain = true;
+			for (int dy = -2; dy <= 2 && plain; dy++) {
+				for (int dx = -2; dx <= 2 && plain; dx++) plain = want.at(x + dx, y + dy) == here;
+			}
+			if (!plain) continue;
+			count++;
+			const uint32_t there = got.at(x, y);
+			int most = 0;
+			for (int shift = 0; shift < 32; shift += 8) {
+				const int a = (int)((here >> shift) & 0xFF), b = (int)((there >> shift) & 0xFF);
+				most = (a > b ? a - b : b - a) > most ? (a > b ? a - b : b - a) : most;
+			}
+			if (most > limit) over++;
+			if (most > worst) worst = most;
+		}
+	}
+	return worst;
+}
+
+static void caseDisplay(IDirect3DDevice8 *dev)
+{
+	const char *n = "display";
+	const float transparent[4] = {0, 0, 0, 0};
+	g_displayEye = gxvk_TestEyeImage(kFormatSRGB, kHostEye, kHostEye);
+	check(g_displayEye != nullptr && g_xrVk.reaim != 0, "%s: an image for the display thread's eye, and the re-aim program", n);
+	int published = 0;
+	const auto publish = [&](XrVkList *list) {
+		gxvk_Publish(list, displayRelease);
+		published++;
+	};
+	// One frame on a thread of its own, which then rests.
+	const auto show = [&](const float *reaim, unsigned *serial) {
+		bool shown = false;
+		std::thread([&] {
+			shown = displayFrame(serial, reaim);
+			gxvk_DisplayRest();
+		}).join();
+		return shown;
+	};
+
+	// ---- Everything the host draws, by the game's thread and by the display thread
+	hostGameFrame(dev, "display-game");
+	uint8_t texels[4 * 4 * 4];
+	for (int i = 0; i < 16; i++) {
+		const bool first = i < 4;
+		texels[i * 4 + 0] = texels[i * 4 + 1] = first ? 255 : 0;
+		texels[i * 4 + 2] = texels[i * 4 + 3] = 255;
+	}
+	unsigned panel = gxvk_HostTexture(0, 4, 4, texels, 1);
+	check(panel != 0, "%s: a host texture", n);
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+	hostEyeScene(panel);
+	check(gxvk_HostEndEye(), "%s: the game's thread's eye is submitted", n);
+	const Frame byGame = captureEye(g_hostEye, "display-eye-game-thread");
+
+	XrVkList *list = new XrVkList();
+	g_xrVk.keep = list;
+	hostEyeScene(panel);
+	g_xrVk.keep = nullptr;
+	check(list->items.size() == 12, "%s: the eye's draws were kept (%d)", n, (int)list->items.size());
+	publish(list);
+	// What a publication names stays as it was, whatever the game's thread does
+	// to it afterwards: the panel is painted over, then deleted.
+	for (int i = 0; i < 16; i++) texels[i * 4 + 0] = 255, texels[i * 4 + 1] = texels[i * 4 + 2] = 0;
+	check(gxvk_HostTexture(panel, 4, 4, texels, 1) == panel, "%s: a published texture is filled again under its name", n);
+	gxvk_HostDeleteTexture(panel);
+	unsigned serial = 0;
+	check(show(nullptr, &serial) && serial == 1, "%s: the display thread drew the first publication (%u)", n, serial);
+	const Frame byDisplay = captureDisplayEye("display-eye");
+	check(byDisplay.rgba == byGame.rgba, "%s: the eye the display thread drew is byte for byte the one the game's thread drew", n);
+
+	// ---- The world picture: handed over, shown as it is, and re-aimed ---------
+	// The left eye is drawn from one place and the right eye from another, a
+	// head's movement away: so the right eye's picture is what the left eye's,
+	// re-aimed to the second place, ought to be.
+	float eyeA[16], eyeB[16];
+	eyeMatrix(eyeA, 0, -10, -150, 0, 0, 0, 0.0f);
+	eyeMatrix(eyeB, 9, -5, -145, 3, 2, 0, 0.04f);
+	displayBoardFrame(dev, eyeA, eyeB, 0);
+	check(d3d8gles_XRStereoTexture(0) == GXVK_HOST_IMAGE_STEREO, "%s: the eye images have a name after they changed hands", n);
+	Frame from[2];
+	for (int eye = 0; eye < 2; eye++) {
+		check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+		hostStereoQuad(eye);
+		check(gxvk_HostEndEye(), "%s: the game's thread's eye is submitted", n);
+		from[eye] = captureEye(g_hostEye, eye ? "display-board-direct" : "display-board-game-thread");
+	}
+	const auto keepWorld = [&]() {
+		XrVkList *world = new XrVkList();
+		g_xrVk.keep = world;
+		hostStereoQuad(0);
+		g_xrVk.keep = nullptr;
+		publish(world);
+	};
+	keepWorld();
+	check(show(nullptr, &serial) && serial == 2, "%s: the display thread drew the world picture (%u)", n, serial);
+	const Frame unmoved = captureDisplayEye("display-board");
+	check(unmoved.rgba == from[0].rgba, "%s: the world picture the display thread shows is byte for byte the game's thread's", n);
+
+	const float origin[3] = {0, 0, 0}, alongX[3] = {1, 0, 0}, alongY[3] = {0, 1, 0};
+	double planeA[9], planeB[9];
+	float rows[9] = {};
+	xrReaimPlane(eyeA, origin, alongX, alongY, planeA);
+	xrReaimPlane(eyeB, origin, alongX, alongY, planeB);
+	check(xrReaimMatrix(planeA, planeB, rows), "reaim: a matrix from the second place to the first");
+	keepWorld();
+	check(show(rows, &serial) && serial == 3, "%s: the display thread drew the world picture re-aimed (%u)", n, serial);
+	const Frame reaimed = captureDisplayEye("display-board-reaimed");
+	int count = 0, over = 0, countUnmoved = 0, overUnmoved = 0;
+	const int kLimit = 3;
+	const int worst = plainError(from[1], reaimed, kLimit, count, over);
+	plainError(from[1], unmoved, kLimit, countUnmoved, overUnmoved);
+	printf("reaim: worst error %d of 255 over %d pixels away from edges, limit %d (%d over it); not re-aimed %d of %d are over it\n", worst,
+	       count, kLimit, over, overUnmoved, countUnmoved);
+	check(count > kHostEye * kHostEye / 2 && worst <= kLimit,
+	      "reaim: the picture drawn from one place and re-aimed is the picture drawn from the other (worst %d of 255 over %d pixels, limit %d)",
+	      worst, count, kLimit);
+	check(overUnmoved > countUnmoved / 50, "reaim: the two places are far enough apart to tell (%d of %d pixels differ unmoved)", overUnmoved,
+	      countUnmoved);
+	float same[9] = {};
+	check(xrReaimMatrix(planeA, planeA, same) && fabsf(same[0] - 1) < 1e-5f && fabsf(same[4] - 1) < 1e-5f && fabsf(same[8] - 1) < 1e-5f &&
+	          fabsf(same[1]) + fabsf(same[2]) + fabsf(same[3]) + fabsf(same[5]) + fabsf(same[6]) + fabsf(same[7]) < 1e-5f,
+	      "reaim: from a place to itself nothing moves");
+	{
+		// The board low in the view and the middle of the view looking past its
+		// plane (looking up from a table): the matrix still puts every point of
+		// the board where the first eye had it, in front.
+		float eyeC[16], eyeD[16], lifted[9] = {};
+		eyeMatrix(eyeC, 0, -150, -90, 0, 0, 0, 1.5708f);
+		eyeMatrix(eyeD, 6, -150, -92, 6, 0, -95, 1.5708f);
+		double planeC[9], planeD[9];
+		xrReaimPlane(eyeC, origin, alongX, alongY, planeC);
+		xrReaimPlane(eyeD, origin, alongX, alongY, planeD);
+		bool found = xrReaimMatrix(planeC, planeD, lifted), front = true;
+		double miss = 0;
+		const auto seen = [](const float *clip, double x, double y, double out[3]) {
+			out[0] = clip[0] * x + clip[4] * y + clip[12];
+			out[1] = clip[1] * x + clip[5] * y + clip[13];
+			out[2] = clip[3] * x + clip[7] * y + clip[15];
+		};
+		for (int ix = -1; ix <= 1; ix++) {
+			for (int iy = -1; iy <= 1; iy++) {
+				double c[3], d[3];
+				seen(eyeC, ix * 50.0, iy * 25.0, c);
+				seen(eyeD, ix * 50.0, iy * 25.0, d);
+				const double x = d[0] / d[2], y = d[1] / d[2];
+				const double then[3] = {lifted[0] * x + lifted[1] * y + lifted[2], lifted[3] * x + lifted[4] * y + lifted[5],
+				                        lifted[6] * x + lifted[7] * y + lifted[8]};
+				front = front && c[2] > 0 && d[2] > 0 && then[2] > 0;
+				miss = std::max(miss, std::max(fabs(then[0] / then[2] - c[0] / c[2]), fabs(then[1] / then[2] - c[1] / c[2])));
+			}
+		}
+		check(found && front && miss < 1e-4, "reaim: with the middle of the view off the board's plane the board is still found (worst miss %.6f of the view)", miss);
+		// What is far away, after a turn right round: a matrix, and it says of
+		// the middle of the view that the first eye had it behind it.
+		float back[16], turned[9] = {};
+		eyeMatrix(back, 0, -10, -150, 0, -20, -300, 0.0f);
+		double farA[9], farBack[9];
+		xrReaimFar(eyeA, farA);
+		xrReaimFar(back, farBack);
+		check(xrReaimMatrix(farA, farBack, turned) && turned[8] < 0, "reaim: turned right round, the old picture is behind (%f)", turned[8]);
+	}
+
+	// ---- Both threads at once -------------------------------------------------
+	// The display thread draws at a headset's pace while the game's thread
+	// draws and publishes frames at its own; the validation layer watches what
+	// each touches. In the end the eye shows the last frame published.
+	std::atomic<bool> stop{false};
+	std::atomic<int> frames{0}, changes{0};
+	unsigned lastShown = 0;
+	std::thread display([&] {
+		unsigned last = 0;
+		while (!stop.load()) {
+			unsigned now = 0;
+			if (displayFrame(&now, nullptr)) {
+				frames++;
+				if (now != last) changes++;
+				last = now;
+			}
+			std::this_thread::sleep_for(std::chrono::microseconds(13889));
+		}
+		// Twice more: the first hands over what the game's thread left waiting
+		// for it, after which the second can take the newest publication.
+		for (int i = 0; i < 2; i++) {
+			displayFrame(&lastShown, nullptr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		gxvk_DisplayRest();
+	});
+	const int kFrames = 24;
+	for (int i = 0; i < kFrames; i++) {
+		displayBoardFrame(dev, eyeA, eyeB, i + 1);
+		keepWorld();
+		std::this_thread::sleep_for(std::chrono::milliseconds(i % 3 == 0 ? 2 : 9));
+	}
+	stop.store(true);
+	display.join();
+	check(lastShown == (unsigned)published, "%s: the last picture shown is the last one published (%u of %d)", n, lastShown, published);
+	check(frames.load() >= 8 && changes.load() >= 4, "%s: the display thread drew %d frames from %d different publications while %d were made", n,
+	      frames.load(), changes.load(), kFrames);
+	const Frame last = captureDisplayEye("display-live");
+	check(gxvk_HostBeginEye(g_hostEye, kFormatSRGB, kHostEye, kHostEye, transparent), "%s: BeginEye", n);
+	hostStereoQuad(0);
+	check(gxvk_HostEndEye(), "%s: the game's thread's eye is submitted", n);
+	const Frame lastByGame = captureEye(g_hostEye, "display-live-game-thread");
+	check(last.rgba == lastByGame.rgba, "%s: after %d frames with both threads at work the eye shows the last frame, byte for byte", n, kFrames);
+	check(g_displayReleased.load() >= published - 2, "%s: publications the display thread is done with come back (%d of %d)", n,
+	      g_displayReleased.load(), published);
+	d3d8gles_BeginXRFrame(false, false);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) g_outDir = argv[1];
@@ -2639,6 +3034,9 @@ int main(int argc, char **argv)
 		check(d3d8gles_ReplayFrame(dev, (frames + "/drawn-5.gxf").c_str()) > 0, "replay: and the whole one still draws after it");
 		remove(cut.c_str());
 	}
+
+	// With GXVK_PRESENT=1: the eyes drawn by a second thread (nothing above used it).
+	if (gxvk_DisplayMode()) caseDisplay(dev);
 
 	check(gxvk_ValidationErrors() == 0, "%d Vulkan validation errors", gxvk_ValidationErrors());
 	check(gxvk_NotYetCalls() == 0, "%u calls reached parts of the backend that are not implemented", gxvk_NotYetCalls());

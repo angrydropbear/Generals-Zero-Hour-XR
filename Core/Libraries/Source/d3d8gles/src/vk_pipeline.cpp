@@ -59,10 +59,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -170,6 +172,10 @@ struct GXVkTexture {
 	// The view a pass attaches, when image.view cannot be it (a view that
 	// rearranges channels may not be an attachment). Null: use image.view.
 	VkImageView targetView = VK_NULL_HANDLE;
+	// A host texture the display thread may still draw from (vk_display.cpp):
+	// how many publications name it, and whether the host has let go of it.
+	unsigned displayRefs = 0;
+	bool displayOrphan = false;
 };
 
 // A host-visible buffer, mapped for its whole life.
@@ -179,6 +185,8 @@ struct GXVkBuffer {
 	uint8_t *mapped = nullptr;
 	VkDeviceSize size = 0;
 	unsigned usedSubmit = 0; // generation (m_submitSerial) of the last commands that drew from it
+	unsigned displayRefs = 0; // as GXVkTexture's: a host mesh the display thread may still draw
+	bool displayOrphan = false;
 };
 
 // Adds the time a scope takes to a total, on the frames that are sampled.
@@ -757,6 +765,22 @@ public:
 	unsigned hostMesh(unsigned name, const void *vertices, int vertexBytes, const uint32_t *indices, int indexCount);
 	void hostDeleteMesh(unsigned name);
 	bool hostBeginEye(VkImage image, VkFormat format, int width, int height, const float *clear);
+	// ---- The display thread (gxvk_host.h, vk_display.cpp) -------------------
+	int displayMode() const { return m_present; }
+	void displayPublish(void *payload, void (*release)(void *));
+	void *displayAcquire(unsigned *serial);
+	bool displayBegin();
+	bool displayBeginEye(VkImage image, VkFormat format, int width, int height, const float *clear);
+	void displayDraw(const GXVkHostDraw &draw);
+	void displayClearDepth();
+	void displayEndEye();
+	bool displaySubmit();
+	void displayRest();
+	void displayIdle();
+	void displayForgetImages();
+	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
+	void queueLock() { m_gate.lock(); }
+	void queueUnlock() { m_gate.unlock(); }
 	void hostDraw(const GXVkHostDraw &draw);
 	void hostClearDepth();
 	bool hostEndEye();
@@ -1194,6 +1218,7 @@ private:
 		VkCommandBuffer buffers[3]{};
 		uint32_t count = 0;
 		uint32_t uploads = 0; // bit i: buffers[i] is one of the upload pool's
+		uint64_t serial = 0;  // display mode: its place in the order the game handed things over
 	};
 	std::vector<Submission> m_inFlight; // the generation being recorded: what it has handed over so far
 	// The generation before, as it was left at the boundary.
@@ -1445,6 +1470,18 @@ private:
 	};
 	bool createHostResources();
 	VkPipeline hostPipeline(unsigned program, int blend, bool colorWrite, VkFormat format);
+	VkPipeline makeHostPipeline(const HostProgram &source, int blend, bool colorWrite, VkFormat format, VkFormat depthFormat,
+	                            VkPipelineCache cache);
+	void retireHostTexture(GXVkTexture *texture)
+	{
+		if (texture->displayRefs > 0) texture->displayOrphan = true; // goes when the last publication naming it has
+		else m_retiredTextures.push_back(texture);
+	}
+	void retireHostBuffer(GXVkBuffer *buffer)
+	{
+		if (buffer->displayRefs > 0) buffer->displayOrphan = true;
+		else m_retired.push_back(buffer);
+	}
 	GXVkImage *hostSampled(unsigned texture, VkSampler *sampler);
 	VkDescriptorSetLayout m_hostSetLayout = VK_NULL_HANDLE;
 	VkPipelineLayout m_hostLayout = VK_NULL_HANDLE;
@@ -1461,6 +1498,98 @@ private:
 	HostEye *m_hostEye = nullptr; // the one being drawn
 	unsigned m_hostEyesDrawn = 0;
 	int m_hostCaptureDue = 0; // eyes still to be written out after a capture frame
+
+	// ---- Display mode (debug.gxvk.present, vk_display.cpp) -----------------
+	// A second thread, the host's display thread, draws the eyes at every
+	// refresh from what the game's thread last published. One queue serves
+	// both: m_gate is held around every use of it.
+	struct Pictures {
+		GXVkImage stereo, ui, world, composed; // no image: not valid in that frame
+		int refs = 0;                          // counted on the game's thread only
+	};
+	struct Publication {
+		Pictures *pictures = nullptr;
+		std::unordered_map<unsigned, GXVkTexture *> textures;
+		std::unordered_map<unsigned, HostMesh> meshes;
+		uint64_t need = 0; // usable once the submission with this serial is on the queue
+		void *payload = nullptr;
+		void (*release)(void *) = nullptr;
+		int uses = 0; // the display thread's: frames of its own, still with the GPU, that drew from this
+		unsigned serial = 0;
+	};
+	struct DisplayFrame {
+		VkCommandBuffer cmd = VK_NULL_HANDLE;
+		VkFence fence = VK_NULL_HANDLE;
+		Publication *publication = nullptr;
+		bool busy = false;
+	};
+	struct DisplayEye {
+		VkImageView view = VK_NULL_HANDLE;
+		VkFormat format = VK_FORMAT_UNDEFINED;
+		uint32_t width = 0, height = 0;
+	};
+	static constexpr int kDisplayFrames = 4;
+	static constexpr VkDeviceSize kDisplayVertexBytes = 1u << 20; // a frame's share of the vertex buffer
+	// Everything in here is the display thread's alone.
+	struct Display {
+		bool ready = false, failed = false, open = false, inPass = false, dropped = false;
+		VkCommandPool pool = VK_NULL_HANDLE;
+		VkPipelineCache cache = VK_NULL_HANDLE;
+		DisplayFrame frames[kDisplayFrames];
+		int frame = -1;
+		VkBuffer vertices = VK_NULL_HANDLE;
+		VkDeviceMemory vertexMemory = VK_NULL_HANDLE;
+		uint8_t *vertexMapped = nullptr;
+		VkDeviceSize vertexHead = 0, vertexEnd = 0;
+		VkImage depth = VK_NULL_HANDLE;
+		VkDeviceMemory depthMemory = VK_NULL_HANDLE;
+		VkImageView depthView = VK_NULL_HANDLE;
+		VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+		uint32_t depthWidth = 0, depthHeight = 0;
+		std::unordered_map<uint64_t, DisplayEye> eyes; // by VkImage
+		std::unordered_map<uint64_t, VkPipeline> pipelines;
+		std::vector<HostProgram> programs;
+		Publication *current = nullptr;
+		std::vector<Publication *> retiring; // not current any more, still drawn from by a frame with the GPU
+		VkPipeline bound = VK_NULL_HANDLE;
+		VkFormat eyeFormat = VK_FORMAT_UNDEFINED;
+		uint32_t eyeWidth = 0, eyeHeight = 0;
+		unsigned submitted = 0, taken = 0, reported = 0;
+	} m_display;
+	bool displayCreate();
+	void displayCollect(bool wait);
+	VkPipeline displayPipeline(unsigned program, int blend, bool colorWrite, VkFormat format);
+	// The game's thread's side.
+	bool displayQueueSubmit(Submission &sent);
+	bool displaySend(const Submission &sent);
+	void displayFlushParked();
+	void displayBeforeWait(const std::vector<Submission> &submissions);
+	void displayCapture();
+	void displayDropPictures(Pictures *pictures);
+	void displayRetireImage(GXVkImage &image);
+	void displayReclaim();
+	int m_present = 0;
+	std::mutex m_gate; // the queue, and what follows up to m_sentSerial
+	std::condition_variable m_gateTaken;
+	// A frame's commands handed over at Present are not put on the queue at
+	// once but right behind the display thread's next eyes, unless those were
+	// put there only just now (m_gateWindow): the queue runs strictly in order,
+	// and eyes that land behind a world picture wait for all of it.
+	std::vector<Submission> m_parked;
+	int64_t m_parkedSince = 0, m_lastComposite = 0; // steady clock, ns
+	int64_t m_gateWindow = 4000000;
+	bool m_gatePresent = false; // the submission being made is a Present's
+	unsigned m_gateHeld = 0, m_gateDirect = 0, m_gateForced = 0;
+	uint64_t m_sendSerial = 0;              // the game's thread's count of its submissions
+	std::atomic<uint64_t> m_sentSerial{0};  // the last of them that is on the queue
+	bool m_sendFailed = false;              // one of them did not get there: m_sentSerial stands still
+	Pictures *m_pictures = nullptr; // what the last Present produced
+	bool m_stereoHanded = false;    // the eye images of this frame are m_pictures' now
+	std::vector<GXVkImage> m_eyePool, m_flatPool;
+	std::mutex m_published; // the two lists below
+	std::vector<Publication *> m_pubPending, m_pubReturned;
+	unsigned m_pubSerial = 0;
+	std::mutex m_hostProgramLock; // m_hostPrograms, which the display thread copies
 
 	// The texture draws go to; null for the backbuffer.
 	GXVkTexture *m_target = nullptr;
@@ -1776,6 +1905,12 @@ bool GXVkPipeline::createDevice()
 	if (!m_cmd || !m_eyeCmd || !m_uploadCmd) return false;
 	m_threadSetting = gxvkSetting("debug.gxvk.thread", "GXVK_THREAD", 2);
 	if (m_threadSetting > 0) startRecorder();
+	// Display mode (vk_display.cpp): off unless asked for.
+	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
+	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
+	if (m_present)
+		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before",
+		        (int)(m_gateWindow / 1000));
 	m_deviceReady = true;
 	return true;
 }
@@ -2092,7 +2227,7 @@ bool GXVkPipeline::submit()
 		VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
 		info.commandBufferCount = sent.count;
 		info.pCommandBuffers = sent.buffers;
-		ok = gxvkOk(vkQueueSubmit(m_queue, 1, &info, sent.fence), "vkQueueSubmit");
+		ok = m_present ? displayQueueSubmit(sent) : gxvkOk(vkQueueSubmit(m_queue, 1, &info, sent.fence), "vkQueueSubmit");
 		if (!ok) m_freeFences.push_back(sent.fence);
 	}
 	// Whatever records next is a command buffer with nothing bound, and no
@@ -2131,6 +2266,7 @@ bool GXVkPipeline::submit()
 bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 {
 	if (submissions.empty()) return true;
+	if (m_present) displayBeforeWait(submissions); // one still waiting for the display thread's eyes is never finished
 	caughtUp(); // their buffers are reset: in a pool the recording thread may be at work in
 	const auto began = std::chrono::steady_clock::now();
 	std::vector<VkFence> fences;
@@ -2550,6 +2686,7 @@ void GXVkPipeline::beginXRFrame(bool split, bool elideOrdinaryWorld)
 	}
 	m_xrStereoSeen = false;
 	m_xrStereoActive = m_xrStereoReady = false;
+	m_stereoHanded = false;
 	// A skipped render keeps the last published pair; only asking for the
 	// composed image alone withdraws it.
 	if (!split) m_xrSplitReady = false;
@@ -3125,7 +3262,8 @@ const GXVkImage *GXVkPipeline::xrImage(GXImage which, int eye, uint32_t *layer) 
 		break;
 	case GXImage::UI: image = &m_xrUILayer; break;
 	case GXImage::Stereo:
-		image = m_xrStereoReady && (eye == 0 || eye == 1) ? &m_eyeColor : nullptr;
+		// Display mode: at Present this frame's eye images became the pictures'.
+		image = m_xrStereoReady && (eye == 0 || eye == 1) ? (m_stereoHanded && m_pictures ? &m_pictures->stereo : &m_eyeColor) : nullptr;
 		if (layer) *layer = (uint32_t)eye;
 		break;
 	default: break;
@@ -3239,7 +3377,10 @@ void GXVkPipeline::present()
 	// Handed to the GPU and not waited for here (see m_submitSerial).
 	{
 		GXVkTimed timed(m_sampling, m_nsPresent);
+		if (m_present) displayCapture(); // what the display thread will draw from, before the frame is handed over
+		m_gatePresent = true;
 		submit();
+		m_gatePresent = false;
 	}
 	m_settleDue = true;
 	// A frame whose eye pass was taken up again: the next ones keep their depth.
@@ -4801,6 +4942,7 @@ void GXVkPipeline::writePPM(const char *name, const std::vector<uint8_t> &rgba, 
 }
 
 #include "vk_host.cpp"
+#include "vk_display.cpp"
 
 // C entry points for the test rig (scripts/qa/vk-rig-test.cpp).
 extern "C" bool gxvk_ReadBackbuffer(unsigned char *rgba, int capacityBytes, int *width, int *height)

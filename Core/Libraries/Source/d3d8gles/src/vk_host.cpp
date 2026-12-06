@@ -111,6 +111,7 @@ unsigned GXVkPipeline::hostProgram(const char *vertex, const char *fragment, con
 		if (program.vs) vkDestroyShaderModule(m_device, program.vs, nullptr);
 		return 0;
 	}
+	std::lock_guard<std::mutex> hold(m_hostProgramLock);
 	m_hostPrograms.push_back(program);
 	return (unsigned)m_hostPrograms.size();
 }
@@ -127,9 +128,10 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 		const auto found = m_hostTextures.find(name);
 		if (found == m_hostTextures.end()) return 0;
 		texture = found->second;
+		// Display mode: one a publication names is never filled again in place.
 		if (texture->image.width != (uint32_t)width || texture->image.height != (uint32_t)height ||
-		    texture->image.levels != levels) {
-			m_retiredTextures.push_back(texture); // commands already recorded may still sample it
+		    texture->image.levels != levels || texture->displayRefs > 0) {
+			retireHostTexture(texture); // commands already recorded may still sample it
 			texture = nullptr;
 		}
 	} else {
@@ -149,7 +151,7 @@ unsigned GXVkPipeline::hostTexture(unsigned name, int width, int height, const u
 	// A texture that could not be filled is not handed out as one: the caller
 	// gets 0, as for one that could not be made, and makes it again later.
 	const auto giveUp = [&]() -> unsigned {
-		m_retiredTextures.push_back(texture); // commands already recorded may still sample it
+		retireHostTexture(texture); // commands already recorded may still sample it
 		m_hostTextures.erase(name);
 		return 0;
 	};
@@ -209,7 +211,7 @@ void GXVkPipeline::hostDeleteTexture(unsigned name)
 {
 	const auto found = m_hostTextures.find(name);
 	if (found == m_hostTextures.end()) return;
-	m_retiredTextures.push_back(found->second);
+	retireHostTexture(found->second);
 	m_hostTextures.erase(found);
 }
 
@@ -242,8 +244,8 @@ void GXVkPipeline::hostDeleteMesh(unsigned name)
 {
 	const auto found = m_hostMeshes.find(name);
 	if (found == m_hostMeshes.end()) return;
-	if (found->second.vertices) m_retired.push_back(found->second.vertices);
-	if (found->second.indices) m_retired.push_back(found->second.indices);
+	if (found->second.vertices) retireHostBuffer(found->second.vertices);
+	if (found->second.indices) retireHostBuffer(found->second.indices);
 	m_hostMeshes.erase(found);
 }
 
@@ -253,8 +255,17 @@ VkPipeline GXVkPipeline::hostPipeline(unsigned program, int blend, bool colorWri
 	                     ((uint64_t)format << 32);
 	const auto found = m_hostPipelines.find(key);
 	if (found != m_hostPipelines.end()) return found->second;
-	const HostProgram &source = m_hostPrograms[program - 1];
+	const VkPipeline pipeline = makeHostPipeline(m_hostPrograms[program - 1], blend, colorWrite, format, m_hostDepth.format, pipelineCache());
+	m_pipelinesMade++;
+	m_hostPipelines[key] = pipeline; // null too: a failure is reported once, not every frame
+	return pipeline;
+}
 
+// The pipeline itself: the same for the game's thread and the display thread,
+// each with a pipeline cache of its own.
+VkPipeline GXVkPipeline::makeHostPipeline(const HostProgram &source, int blend, bool colorWrite, VkFormat format,
+                                          VkFormat depthFormat, VkPipelineCache cache)
+{
 	VkPipelineShaderStageCreateInfo stages[2]{};
 	stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -308,7 +319,7 @@ VkPipeline GXVkPipeline::hostPipeline(unsigned program, int blend, bool colorWri
 	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachmentFormats = &format;
-	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = m_hostDepth.format;
+	rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = depthFormat;
 
 	VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
 	info.pNext = &rendering;
@@ -324,9 +335,7 @@ VkPipeline GXVkPipeline::hostPipeline(unsigned program, int blend, bool colorWri
 	info.pDynamicState = &dynamic;
 	info.layout = m_hostLayout;
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	gxvkOk(vkCreateGraphicsPipelines(m_device, pipelineCache(), 1, &info, nullptr, &pipeline), "host pipeline");
-	m_pipelinesMade++;
-	m_hostPipelines[key] = pipeline; // null too: a failure is reported once, not every frame
+	gxvkOk(vkCreateGraphicsPipelines(m_device, cache, 1, &info, nullptr, &pipeline), "host pipeline");
 	return pipeline;
 }
 

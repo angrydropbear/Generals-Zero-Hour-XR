@@ -11,6 +11,9 @@ struct XrHandRenderer {
 	GLuint program=0,vao=0,vbo=0;
 	GLint uMvp=-1,uColor=-1,uParams=-1;
 	bool broken=false;
+	// GeneralsX @feature Vulkan 06/12/2026 Display mode: this one belongs to the
+	// display thread and draws into its eyes (gxvk_host.h, part 3).
+	bool display=false;
 	float vertices[2*kXrHandMaxCapsules*kXrHandBillboardVertices*kXrHandBillboardFloats];
 
 	bool ensure() {
@@ -114,14 +117,15 @@ struct XrHandRenderer {
 		const auto pass=[&](int first,int n,float r,float g,float b,float a,float discardBelow,float solid) {
 			const float color[4]={r,g,b,a},params[4]={inner,outer,discardBelow,solid};
 			memcpy(constants.a,color,sizeof(color));memcpy(constants.b,params,sizeof(params));
-			draw.first=first;draw.count=n;gxvk_HostDraw(&draw);
+			draw.first=first;draw.count=n;
+			if(display) gxvk_DisplayDraw(&draw);else gxvk_HostDraw(&draw);
 		};
 		if(!ghost) {
 			draw.blend=GXVK_HOST_BLEND_CUT;draw.depthTest=GXVK_HOST_DEPTH_OFF;draw.depthWrite=0;draw.colorWrite=1;
 			pass(0,count,0,0,0,1,.002f,0);
 			return;
 		}
-		gxvk_HostClearDepth();
+		if(display) gxvk_DisplayClearDepth();else gxvk_HostClearDepth();
 		draw.blend=GXVK_HOST_BLEND_OFF;draw.depthTest=GXVK_HOST_DEPTH_LESS;draw.depthWrite=1;draw.colorWrite=0;
 		pass(0,count,0,0,0,0,.5f,1);
 		draw.blend=GXVK_HOST_BLEND_OVER;draw.depthTest=GXVK_HOST_DEPTH_EQUAL;draw.depthWrite=0;draw.colorWrite=1;
