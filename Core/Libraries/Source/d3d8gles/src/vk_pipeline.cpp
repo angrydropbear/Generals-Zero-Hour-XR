@@ -778,6 +778,7 @@ public:
 	void displayRest();
 	void displayIdle();
 	int displayWaitEyes(int microseconds);
+	void displayAfterFrame();
 	void displayGateStats(unsigned *out);
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
@@ -1584,9 +1585,17 @@ private:
 	int64_t m_gateWindow = 4000000;
 	bool m_gatePresent = false; // the submission being made is a Present's
 	unsigned m_gateHeld = 0, m_gateDirect = 0, m_gateForced = 0;
-	// debug.gxvk.gateone: between two frames of eyes at most one Present goes
-	// onto the queue (a second one waits for the eyes after).
+	// debug.gxvk.gateone. 1: between two frames of eyes at most one Present
+	// goes onto the queue (a second one waits for the eyes after). 2: a Present
+	// goes onto the queue only when the GPU has finished everything of the
+	// game's that is there, and only in the window after the eyes; the display
+	// thread watches for that moment while the window is open
+	// (displayAfterFrame). So the eyes never wait for more than the end of one
+	// frame's commands that began just after the eyes before them.
 	int m_gateOne = 0;
+	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
+	bool displayGpuIdle();
+	void displayForget(const std::vector<VkFence> &fences);
 	// What went onto the queue since the display thread's last eyes, and how
 	// often its eyes found more than one submission before them.
 	unsigned m_sinceComposite = 0, m_presentsSinceComposite = 0;
@@ -1922,7 +1931,9 @@ bool GXVkPipeline::createDevice()
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE");
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
-		        (int)(m_gateWindow / 1000), m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
+		        (int)(m_gateWindow / 1000),
+		        m_gateOne >= 2 ? "; and only when the GPU has finished the game's commands before them" :
+		        m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
 	m_deviceReady = true;
 	return true;
 }
@@ -2293,6 +2304,7 @@ bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 			gxvkLog("the GPU has not finished %u submissions after %d seconds", (unsigned)fences.size(), (tries + 1) * 5);
 	}
 	const bool done = gxvkOk(waited, "vkWaitForFences");
+	if (m_present) displayForget(fences); // the display thread asks after none of them from here on
 	vkResetFences(m_device, (uint32_t)fences.size(), fences.data());
 	for (const Submission &sent : submissions) {
 		for (uint32_t i = 0; i < sent.count; i++) {

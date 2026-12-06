@@ -2891,6 +2891,7 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 				if (now != last) changes++;
 				last = now;
 			}
+			gxvk_DisplayAfterFrame();
 			std::this_thread::sleep_for(std::chrono::microseconds(13889));
 		}
 		// Twice more: the first hands over what the game's thread left waiting

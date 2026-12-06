@@ -72,7 +72,27 @@ bool GXVkPipeline::displaySend(const Submission &sent)
 	if (!m_sendFailed) m_sentSerial.store(sent.serial);
 	m_sinceComposite++;
 	if (sent.present) m_presentsSinceComposite++;
+	if (ok) m_worldFence = sent.fence;
 	return ok;
+}
+
+// m_gate is held. Whether the GPU has finished everything the game's thread
+// has put on the queue.
+bool GXVkPipeline::displayGpuIdle()
+{
+	if (m_worldFence == VK_NULL_HANDLE) return true;
+	if (vkGetFenceStatus(m_device, m_worldFence) != VK_SUCCESS) return false;
+	m_worldFence = VK_NULL_HANDLE;
+	return true;
+}
+
+// The game's thread, before it resets fences it has waited for.
+void GXVkPipeline::displayForget(const std::vector<VkFence> &fences)
+{
+	std::lock_guard<std::mutex> hold(m_gate);
+	for (const VkFence fence : fences) {
+		if (fence == m_worldFence) m_worldFence = VK_NULL_HANDLE;
+	}
 }
 
 // m_gate is held. all: everything that waits goes on. Otherwise (behind the
@@ -80,10 +100,16 @@ bool GXVkPipeline::displaySend(const Submission &sent)
 // waits for the eyes after these with whatever is behind it.
 void GXVkPipeline::displayFlushParked(bool all)
 {
+	// (gateone 2: nothing goes on while the GPU is at work on the game's
+	// commands, and then one Present with what follows it.)
+	if (!all && m_gateOne >= 2 && !displayGpuIdle()) return;
 	size_t sent = 0;
+	bool one = false;
 	for (; sent < m_parked.size(); sent++) {
-		if (!all && m_gateOne && m_parked[sent].present && m_presentsSinceComposite > 0) break;
+		const bool present = m_parked[sent].present;
+		if (!all && present && ((m_gateOne == 1 && m_presentsSinceComposite > 0) || (m_gateOne >= 2 && one))) break;
 		displaySend(m_parked[sent]);
+		one = one || present;
 	}
 	m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
 	if (!m_parked.empty()) m_parkedSince = gxvkNanos();
@@ -97,7 +123,7 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	const int64_t now = gxvkNanos();
 	std::lock_guard<std::mutex> hold(m_gate);
 	// Nobody came for them (the display thread is not drawing): on they go.
-	if (!m_parked.empty() && now - m_parkedSince > 25000000) {
+	if (!m_parked.empty() && now - m_parkedSince > (m_gateOne >= 2 ? 50000000 : 25000000)) {
 		displayFlushParked();
 		m_gateForced++;
 	}
@@ -105,7 +131,9 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	bool park = !m_parked.empty();
 	if (!park && m_gatePresent && m_gateWindow >= 0) {
 		const int64_t since = now - m_lastComposite;
-		park = since < 30000000 && (since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0));
+		if (since >= 30000000) park = false; // the display thread is not drawing
+		else if (m_gateOne >= 2) park = since > m_gateWindow || !displayGpuIdle();
+		else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
 	}
 	if (park) {
 		if (m_parked.empty()) m_parkedSince = now;
@@ -132,7 +160,7 @@ void GXVkPipeline::displayBeforeWait(const std::vector<Submission> &submissions)
 		return false;
 	};
 	if (!waiting()) return;
-	m_gateTaken.wait_for(hold, std::chrono::milliseconds(16), [&]() { return !waiting(); });
+	m_gateTaken.wait_for(hold, std::chrono::milliseconds(m_gateOne >= 2 ? 50 : 16), [&]() { return !waiting(); });
 	if (waiting()) {
 		displayFlushParked();
 		m_gateForced++;
@@ -907,6 +935,28 @@ int GXVkPipeline::displayWaitEyes(int microseconds)
 	return (int)(took / 1000);
 }
 
+// The display thread, with its frame ended and nothing to do until the next
+// wake-up (gateone 2): while the window after its eyes is open it watches for
+// the GPU to finish the game's commands, and puts what waits on the queue
+// at that moment.
+void GXVkPipeline::displayAfterFrame()
+{
+	if (m_gateOne < 2 || m_gateWindow < 0) return;
+	for (;;) {
+		bool sent = false;
+		{
+			std::lock_guard<std::mutex> hold(m_gate);
+			if (gxvkNanos() - m_lastComposite > m_gateWindow) return;
+			if (!m_parked.empty() && displayGpuIdle()) {
+				displayFlushParked(false);
+				sent = true;
+			}
+		}
+		if (sent) m_gateTaken.notify_all();
+		std::this_thread::sleep_for(std::chrono::microseconds(250));
+	}
+}
+
 // For the display thread's report: Presents that waited for the eyes, that
 // went straight on, submissions sent after waiting in vain, other submissions
 // (never held), eyes that found more than one submission before them, and
@@ -927,6 +977,10 @@ extern "C" int gxvk_DisplayWaitEyes(int microseconds)
 {
 	GXVkPipeline *host = gxvkHost();
 	return host ? host->displayWaitEyes(microseconds) : -2;
+}
+extern "C" void gxvk_DisplayAfterFrame(void)
+{
+	if (GXVkPipeline *host = gxvkHost()) host->displayAfterFrame();
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {

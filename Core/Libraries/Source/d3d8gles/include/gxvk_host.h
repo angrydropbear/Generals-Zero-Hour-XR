@@ -156,6 +156,10 @@ void gxvk_DisplayRest(void);
 // to then, -1 if they are still there, -2 if there are none. GateStats: six
 // counts (vk_display.cpp, displayGateStats).
 int gxvk_DisplayWaitEyes(int microseconds);
+// After a frame's end, before the wait for the next: with debug.gxvk.gateone=2
+// the display thread stays here while the window after its eyes is open, and
+// hands on what the game's thread left waiting once the GPU is free for it.
+void gxvk_DisplayAfterFrame(void);
 void gxvk_DisplayGateStats(unsigned *out);
 // A refresh of the display thread's without eyes: what the game's thread
 // left waiting for the eyes goes onto the queue now.

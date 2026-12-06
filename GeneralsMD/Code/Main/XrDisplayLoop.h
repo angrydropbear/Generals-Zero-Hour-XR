@@ -297,10 +297,11 @@ static void xrDisplayLoop(XrHello &x) {
 		++d.frames;d.spent+=took;if(took>d.worst) d.worst=took;
 		d.stage[0]+=d.locked;if(d.locked>d.stageWorst[0]) d.stageWorst[0]=d.locked;
 		if(took>9) ++d.late;
+		gxvk_DisplayAfterFrame();
 		if(d.wait && d.shown!=shownBefore) {
 			// The thread has nothing to do until the runtime's next wake-up: it
 			// watches its eyes come off the GPU, up to 12 ms after this one.
-			const double left=12.0-took;
+			const double left=12.0-(xrPerfNow()-began);
 			const int micros=gxvk_DisplayWaitEyes(left>0 ? int(left*1000):0);
 			if(micros==-1) ++d.gpuMissed;
 			else if(micros>=0) {
