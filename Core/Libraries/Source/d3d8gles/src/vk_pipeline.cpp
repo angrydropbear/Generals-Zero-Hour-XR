@@ -621,6 +621,8 @@ static bool gxvkCompileGLSL(bool fragment, const std::string &source, std::vecto
 #endif
 }
 
+#include "vk_probe.cpp" // debug.gxvk.probe: can a small job overtake a long one on this GPU?
+
 class GXVkPipeline final : public GXPipeline {
 public:
 	static GXVkPipeline *get()
@@ -1603,6 +1605,8 @@ bool GXVkPipeline::pickPhysicalDevice()
 
 bool GXVkPipeline::createDevice()
 {
+	// A measurement on devices of its own (vk_probe.cpp), then the renderer starts as ever.
+	if (gxvkSetting("debug.gxvk.probe", "GXVK_PROBE")) gxvkQueueProbe(m_physical, m_queueFamily);
 	VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 	VkPhysicalDeviceVulkan11Features have11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &have13};
 	VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have11};
