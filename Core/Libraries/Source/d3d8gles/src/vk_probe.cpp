@@ -44,6 +44,15 @@
 #include <algorithm>
 #include <mutex>
 
+// The app points stderr at its log file only after the renderer's device is
+// made, so on the headset these lines go to the system log as well.
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define gxvkProbeSay(...) 	do { 		gxvkLog(__VA_ARGS__); 		__android_log_print(ANDROID_LOG_INFO, "gx-xr", "[gxvk] " __VA_ARGS__); 	} while (0)
+#else
+#define gxvkProbeSay(...) gxvkLog(__VA_ARGS__)
+#endif
+
 struct GXVkProbeFns {
 #define GXVK_MEMBER(name) PFN_##name name = nullptr;
 	GXVK_DEVICE_FUNCTIONS(GXVK_MEMBER)
@@ -132,14 +141,14 @@ static bool gxvkProbeCreate(GXVkProbeDevice &d, VkPhysicalDevice physical, uint3
 	}
 	const VkResult created = vkCreateDevice(physical, &info, nullptr, &d.device);
 	if (created != VK_SUCCESS) {
-		gxvkLog("probe: a device with %u queue(s), global priority %d: VkResult %d", queues, globalPriority, (int)created);
+		gxvkProbeSay("probe: a device with %u queue(s), global priority %d: VkResult %d", queues, globalPriority, (int)created);
 		d.device = VK_NULL_HANDLE;
 		return false;
 	}
 	GXVkProbeFns &f = d.f;
 #define GXVK_LOAD(name) \
 	f.name = (PFN_##name)vkGetDeviceProcAddr(d.device, #name); \
-	if (!f.name) { gxvkLog("probe: no %s", #name); return false; }
+	if (!f.name) { gxvkProbeSay("probe: no %s", #name); return false; }
 	GXVK_DEVICE_FUNCTIONS(GXVK_LOAD)
 	GXVK_LOAD(vkDestroyDevice)
 	GXVK_LOAD(vkDeviceWaitIdle)
@@ -448,7 +457,7 @@ static void gxvkProbeBeside(const char *name, GXVkProbeJob &world, GXVkProbeJob 
 		over6 += t > 6.0;
 		over10 += t > 10.0;
 	}
-	gxvkLog("probe %s: composite alone %.2f ms, world alone %.2f ms; beside the world: composite median %.2f, 9 in 10 within %.2f, "
+	gxvkProbeSay("probe %s: composite alone %.2f ms, world alone %.2f ms; beside the world: composite median %.2f, 9 in 10 within %.2f, "
 	        "longest %.2f ms; of %d over 3 ms %d, over 6 ms %d, over 10 ms %d; world %d done, median %.2f ms",
 	        name, gxvkProbeMedian(alone), gxvkProbeMedian(worldAlone), gxvkProbeMedian(beside), gxvkProbeMedian(beside, 0.9),
 	        gxvkProbeMedian(beside, 1.0), frames, over3, over6, over10, (int)worldTimes.size(), gxvkProbeMedian(worldTimes));
@@ -472,7 +481,7 @@ static void gxvkQueueProbe(VkPhysicalDevice physical, uint32_t family)
 	for (const VkExtensionProperties &ext : available) {
 		if (!priorityExtension && strcmp(ext.extensionName, "VK_EXT_global_priority") == 0) priorityExtension = "VK_EXT_global_priority";
 	}
-	gxvkLog("probe: %u queue families, family %u offers %u queue(s), global priority by %s", familyCount, family, offered,
+	gxvkProbeSay("probe: %u queue families, family %u offers %u queue(s), global priority by %s", familyCount, family, offered,
 	        priorityExtension ? priorityExtension : "nothing");
 
 	int draws = 0;
@@ -483,14 +492,14 @@ static void gxvkQueueProbe(VkPhysicalDevice physical, uint32_t family)
 		const uint32_t queues = offered >= 2 ? 2 : 1;
 		if (gxvkProbeCreate(d, physical, family, queues, 0.0f, 1.0f, 0, nullptr) && gxvkProbeWorld(world, d, 0, draws) &&
 		    gxvkProbeComposite(composite, d, 0)) {
-			gxvkLog("probe: the world job is 3 passes of %d draws over 2048x2048", draws);
+			gxvkProbeSay("probe: the world job is 3 passes of %d draws over 2048x2048", draws);
 			gxvkProbeBeside("one queue", world, composite);
 			if (queues == 2 && gxvkProbeComposite(compositeHigh, d, 1)) gxvkProbeBeside("two queues, priority 0 and 1", world, compositeHigh);
 		}
 		gxvkProbeDestroy(d);
 	}
 	if (draws <= 0) {
-		gxvkLog("probe: could not be run");
+		gxvkProbeSay("probe: could not be run");
 		return;
 	}
 	if (offered >= 2) {
@@ -521,5 +530,5 @@ static void gxvkQueueProbe(VkPhysicalDevice physical, uint32_t family)
 		gxvkProbeDestroy(worldDevice);
 		gxvkProbeDestroy(compositeDevice);
 	}
-	gxvkLog("probe: done");
+	gxvkProbeSay("probe: done");
 }
