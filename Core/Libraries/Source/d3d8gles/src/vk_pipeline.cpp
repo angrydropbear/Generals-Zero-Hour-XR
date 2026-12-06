@@ -777,6 +777,8 @@ public:
 	bool displaySubmit();
 	void displayRest();
 	void displayIdle();
+	int displayWaitEyes(int microseconds);
+	void displayGateStats(unsigned *out);
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
 	void queueLock() { m_gate.lock(); }
@@ -1219,6 +1221,7 @@ private:
 		uint32_t count = 0;
 		uint32_t uploads = 0; // bit i: buffers[i] is one of the upload pool's
 		uint64_t serial = 0;  // display mode: its place in the order the game handed things over
+		bool present = false; // display mode: it is a Present's (a whole frame's picture)
 	};
 	std::vector<Submission> m_inFlight; // the generation being recorded: what it has handed over so far
 	// The generation before, as it was left at the boundary.
@@ -1522,6 +1525,7 @@ private:
 		VkFence fence = VK_NULL_HANDLE;
 		Publication *publication = nullptr;
 		bool busy = false;
+		int64_t submitted = 0; // steady clock, ns
 	};
 	struct DisplayEye {
 		VkImageView view = VK_NULL_HANDLE;
@@ -1562,7 +1566,7 @@ private:
 	// The game's thread's side.
 	bool displayQueueSubmit(Submission &sent);
 	bool displaySend(const Submission &sent);
-	void displayFlushParked();
+	void displayFlushParked(bool all = true);
 	void displayBeforeWait(const std::vector<Submission> &submissions);
 	void displayCapture();
 	void displayDropPictures(Pictures *pictures);
@@ -1580,6 +1584,13 @@ private:
 	int64_t m_gateWindow = 4000000;
 	bool m_gatePresent = false; // the submission being made is a Present's
 	unsigned m_gateHeld = 0, m_gateDirect = 0, m_gateForced = 0;
+	// debug.gxvk.gateone: between two frames of eyes at most one Present goes
+	// onto the queue (a second one waits for the eyes after).
+	int m_gateOne = 0;
+	// What went onto the queue since the display thread's last eyes, and how
+	// often its eyes found more than one submission before them.
+	unsigned m_sinceComposite = 0, m_presentsSinceComposite = 0;
+	unsigned m_gateOther = 0, m_gateStacked = 0, m_gateMost = 0;
 	uint64_t m_sendSerial = 0;              // the game's thread's count of its submissions
 	std::atomic<uint64_t> m_sentSerial{0};  // the last of them that is on the queue
 	bool m_sendFailed = false;              // one of them did not get there: m_sentSerial stands still
@@ -1908,9 +1919,10 @@ bool GXVkPipeline::createDevice()
 	// Display mode (vk_display.cpp): off unless asked for.
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
+	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE");
 	if (m_present)
-		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before",
-		        (int)(m_gateWindow / 1000));
+		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
+		        (int)(m_gateWindow / 1000), m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
 	m_deviceReady = true;
 	return true;
 }

@@ -2643,6 +2643,7 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 		if(x.display.on) {
 			char value[PROP_VALUE_MAX]={};
 			x.display.reaim=!(property("debug.gxvk.reaim",value,sizeof(value)) && atoi(value)==0);
+			x.display.wait=property("debug.gxvk.dwait",value,sizeof(value)) && atoi(value)!=0;
 			XR_LOG("display: debug.gxvk.present is set: a display thread draws the eyes at every refresh; re-aim %s",x.display.reaim ? "on":"off (debug.gxvk.reaim=0)");
 		}
 		runLoop(x);

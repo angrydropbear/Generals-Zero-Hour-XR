@@ -151,6 +151,12 @@ bool gxvk_DisplaySubmit(void);
 // Waits for everything the display thread handed over and lets go of the
 // current publication: before the thread stops drawing for a while.
 void gxvk_DisplayRest(void);
+// Measurements. WaitEyes: waits, `microseconds` at most, for the eyes handed
+// over last to come off the GPU; returns the microseconds from handing over
+// to then, -1 if they are still there, -2 if there are none. GateStats: six
+// counts (vk_display.cpp, displayGateStats).
+int gxvk_DisplayWaitEyes(int microseconds);
+void gxvk_DisplayGateStats(unsigned *out);
 // A refresh of the display thread's without eyes: what the game's thread
 // left waiting for the eyes goes onto the queue now.
 void gxvk_DisplayIdle(void);

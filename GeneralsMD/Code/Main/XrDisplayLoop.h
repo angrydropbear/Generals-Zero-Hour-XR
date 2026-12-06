@@ -15,6 +15,8 @@
 #include <chrono>
 
 static void xrDisplayRelease(void *payload) {delete static_cast<XrDisplayScene *>(payload);}
+// The queue's lock, with the wait for it counted (D3).
+static void xrDisplayLock(XrDisplayThread &d) {const double t=xrPerfNow();gxvk_QueueLock();d.locked+=xrPerfNow()-t;}
 
 // ---- The display thread ------------------------------------------------------
 
@@ -110,6 +112,7 @@ static bool xrDisplayEyes(XrHello &x,const XrDisplayScene &scene,const XrFrameSt
 			xrTrackedViews(viewState.viewStateFlags);
 	}
 	if(!located) for(int eye=0;eye<2;++eye) {views[eye].pose=scene.pose[eye];views[eye].fov=scene.fov[eye];}
+	d.lap(3,xrPerfNow());
 
 	uint32_t index[2]={};
 	int held=0;
@@ -117,7 +120,7 @@ static bool xrDisplayEyes(XrHello &x,const XrDisplayScene &scene,const XrFrameSt
 		bool ok=true;
 		for(int eye=0;eye<held;++eye) {
 			XrSwapchainImageReleaseInfo info={XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,nullptr};
-			gxvk_QueueLock();
+			xrDisplayLock(d);
 			ok=XR_SUCCEEDED(xrReleaseSwapchainImage(x.swapchains[eye].handle,&info)) && ok;
 			gxvk_QueueUnlock();
 		}
@@ -126,7 +129,7 @@ static bool xrDisplayEyes(XrHello &x,const XrDisplayScene &scene,const XrFrameSt
 	};
 	for(int eye=0;eye<2;++eye) {
 		XrSwapchainImageAcquireInfo acquire={XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO,nullptr};
-		gxvk_QueueLock();
+		xrDisplayLock(d);
 		XrResult r=xrAcquireSwapchainImage(x.swapchains[eye].handle,&acquire,&index[eye]);
 		gxvk_QueueUnlock();
 		if(!XR_SUCCEEDED(r)) {XR_LOGE("display: xrAcquireSwapchainImage(eye %d) failed: %d",eye,int(r));release();return false;}
@@ -137,6 +140,7 @@ static bool xrDisplayEyes(XrHello &x,const XrDisplayScene &scene,const XrFrameSt
 		if(!XR_SUCCEEDED(r)) {XR_LOGE("display: xrWaitSwapchainImage(eye %d) failed: %d",eye,int(r));release();return false;}
 		held=eye+1;
 	}
+	d.lap(4,xrPerfNow());
 	bool ok=gxvk_DisplayBegin(),moved=false;
 	for(int eye=0;eye<2 && ok;++eye) {
 		ok=gxvk_DisplayBeginEye(reinterpret_cast<void *>(x.swapchains[eye].vkImages[index[eye]].image),
@@ -147,8 +151,11 @@ static bool xrDisplayEyes(XrHello &x,const XrDisplayScene &scene,const XrFrameSt
 	}
 	// The frame is closed and handed over whatever became of its eyes; behind
 	// it goes what the game's thread left waiting for exactly this.
+	d.lap(5,xrPerfNow());
 	ok=gxvk_DisplaySubmit() && ok;
+	d.lap(6,xrPerfNow());
 	ok=release() && ok;
+	d.lap(7,xrPerfNow());
 	if(!ok) {
 		static unsigned said=0;
 		if(said++<5) XR_LOGE("display: the eyes could not be drawn this refresh");
@@ -187,6 +194,7 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 	const bool visible=session==XR_SESSION_STATE_VISIBLE || session==XR_SESSION_STATE_FOCUSED;
 	unsigned serial=0;bool eyes=true;
 	const auto *scene=static_cast<const XrDisplayScene *>(gxvk_DisplayAcquire(&serial));
+	d.lap(2,xrPerfNow());
 	if(scene) {
 		// As the single loop has it: the room is shown even on frames with no eyes.
 		if(scene->passthrough) layers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader *>(&room);
@@ -205,9 +213,10 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 	end.displayTime=state.predictedDisplayTime;
 	end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 	end.layerCount=count;end.layers=layers;
-	gxvk_QueueLock();
+	xrDisplayLock(d);
 	const XrResult ended=xrEndFrame(x.session,&end);
 	gxvk_QueueUnlock();
+	d.lap(8,xrPerfNow());
 	if(!XR_SUCCEEDED(ended)) XR_LOGE("display: xrEndFrame failed: %d",int(ended));
 	return XR_SUCCEEDED(ended);
 }
@@ -257,11 +266,14 @@ static void xrDisplayLoop(XrHello &x) {
 		const double began=xrPerfNow();
 		if(XR_SUCCEEDED(r)) {
 			XrFrameBeginInfo beginInfo={XR_TYPE_FRAME_BEGIN_INFO,nullptr};
-			gxvk_QueueLock();
+			d.mark=began;d.locked=0;
+			xrDisplayLock(d);
 			r=xrBeginFrame(x.session,&beginInfo);
 			gxvk_QueueUnlock();
+			d.lap(1,xrPerfNow());
 		}
 		bool ok=XR_SUCCEEDED(r);
+		unsigned shownBefore=d.shown;
 		if(ok) {
 			{
 				// The game's thread begins its next frame with this one's time.
@@ -269,6 +281,7 @@ static void xrDisplayLoop(XrHello &x) {
 				++d.tick;d.state=state;
 			}
 			d.changed.notify_all();
+			shownBefore=d.shown;
 			ok=xrDisplayFrame(x,state);
 		} else XR_LOGE("display: the runtime's frame could not begin: %d",int(r));
 		if(!ok) {
@@ -282,11 +295,39 @@ static void xrDisplayLoop(XrHello &x) {
 		// the runtime's wake-up to the frame's end.
 		const double now=xrPerfNow(),took=now-began;
 		++d.frames;d.spent+=took;if(took>d.worst) d.worst=took;
+		d.stage[0]+=d.locked;if(d.locked>d.stageWorst[0]) d.stageWorst[0]=d.locked;
+		if(took>9) ++d.late;
+		if(d.wait && d.shown!=shownBefore) {
+			// The thread has nothing to do until the runtime's next wake-up: it
+			// watches its eyes come off the GPU, up to 12 ms after this one.
+			const double left=12.0-took;
+			const int micros=gxvk_DisplayWaitEyes(left>0 ? int(left*1000):0);
+			if(micros==-1) ++d.gpuMissed;
+			else if(micros>=0) {
+				const double done=xrPerfNow()-began;
+				++d.gpuCount;d.gpuSum+=done;if(done>d.gpuWorst) d.gpuWorst=done;
+				if(done>5) ++d.gpuOver5;
+				if(done>9) ++d.gpuOver9;
+			}
+		}
 		if(d.reportedAt==0) d.reportedAt=now;
 		if(now-d.reportedAt>=5000) {
 			const double seconds=(now-d.reportedAt)*1e-3;
 			XR_LOG("D2 display frames=%.1f/s shown=%.1f/s pictures=%.1f/s moved=%.1f/s room=%u work=%.2fms worst=%.1fms",d.frames/seconds,
 				d.shown/seconds,d.pictures/seconds,d.moved/seconds,d.roomOnly,d.spent/d.frames,d.worst);
+			// D3: where the frames' time went, mean/worst in ms. D4: what the
+			// game's thread put on the queue meanwhile, and (debug.gxvk.dwait)
+			// when the eyes came off the GPU, counted from the wake-up.
+			const double n=d.frames;const double *s=d.stage,*w=d.stageWorst;
+			XR_LOG("D3 display late=%u lock=%.2f/%.1f begin=%.2f/%.1f scene=%.2f/%.1f locate=%.2f/%.1f images=%.2f/%.1f draw=%.2f/%.1f submit=%.2f/%.1f release=%.2f/%.1f end=%.2f/%.1f",
+				d.late,s[0]/n,w[0],s[1]/n,w[1],s[2]/n,w[2],s[3]/n,w[3],s[4]/n,w[4],s[5]/n,w[5],s[6]/n,w[6],s[7]/n,w[7],s[8]/n,w[8]);
+			unsigned gate[6]={};gxvk_DisplayGateStats(gate);
+			XR_LOG("D4 display presents held=%u direct=%u forced=%u other=%u crowded=%u most=%u | eyes off the GPU mean=%.2fms worst=%.1fms over5=%u over9=%u later=%u of %u",
+				gate[0]-d.gate[0],gate[1]-d.gate[1],gate[2]-d.gate[2],gate[3]-d.gate[3],gate[4]-d.gate[4],gate[5],
+				d.gpuCount ? d.gpuSum/d.gpuCount:0.0,d.gpuWorst,d.gpuOver5,d.gpuOver9,d.gpuMissed,d.gpuCount+d.gpuMissed);
+			for(int i=0;i<5;++i) d.gate[i]=gate[i];
+			for(int i=0;i<9;++i) d.stage[i]=d.stageWorst[i]=0;
+			d.late=0;d.gpuSum=d.gpuWorst=0;d.gpuCount=d.gpuOver5=d.gpuOver9=d.gpuMissed=0;
 			d.frames=d.shown=d.pictures=d.moved=d.roomOnly=0;d.spent=d.worst=0;d.reportedAt=now;
 		}
 	}

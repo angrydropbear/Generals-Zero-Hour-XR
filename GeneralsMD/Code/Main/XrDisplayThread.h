@@ -56,4 +56,16 @@ struct XrDisplayThread {
 	XrHandRenderer hands;
 	unsigned frames=0,shown=0,pictures=0,moved=0,roomOnly=0;
 	unsigned lastSerial=0;double reportedAt=0,worst=0,spent=0;
+	// Where a frame's time goes (D3), mean and worst: 0 waiting for the queue's
+	// lock (part of the others), 1 xrBeginFrame, 2 taking the publication,
+	// 3 xrLocateViews, 4 the eye images, 5 the draws, 6 handing over,
+	// 7 the images' release, 8 xrEndFrame.
+	double stage[9]={},stageWorst[9]={},locked=0,mark=0;
+	unsigned late=0; // frames that took more than 9 ms from the wake-up to their end
+	void lap(int k,double now) {const double t=now-mark;mark=now;stage[k]+=t;if(t>stageWorst[k]) stageWorst[k]=t;}
+	// debug.gxvk.dwait: after each frame the thread waits for its eyes to come
+	// off the GPU and notes when that was, counted from the wake-up (D4).
+	bool wait=false;
+	double gpuSum=0,gpuWorst=0;unsigned gpuCount=0,gpuOver5=0,gpuOver9=0,gpuMissed=0;
+	unsigned gate[5]={};
 };

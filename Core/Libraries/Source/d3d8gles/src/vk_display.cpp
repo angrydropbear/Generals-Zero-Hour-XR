@@ -70,20 +70,30 @@ bool GXVkPipeline::displaySend(const Submission &sent)
 		gxvkLog("display: a submission did not get onto the queue; the display thread keeps the last whole picture");
 	}
 	if (!m_sendFailed) m_sentSerial.store(sent.serial);
+	m_sinceComposite++;
+	if (sent.present) m_presentsSinceComposite++;
 	return ok;
 }
 
-// m_gate is held.
-void GXVkPipeline::displayFlushParked()
+// m_gate is held. all: everything that waits goes on. Otherwise (behind the
+// display thread's eyes, debug.gxvk.gateone): up to the second Present, which
+// waits for the eyes after these with whatever is behind it.
+void GXVkPipeline::displayFlushParked(bool all)
 {
-	for (const Submission &sent : m_parked) displaySend(sent);
-	m_parked.clear();
+	size_t sent = 0;
+	for (; sent < m_parked.size(); sent++) {
+		if (!all && m_gateOne && m_parked[sent].present && m_presentsSinceComposite > 0) break;
+		displaySend(m_parked[sent]);
+	}
+	m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
+	if (!m_parked.empty()) m_parkedSince = gxvkNanos();
 }
 
 // submit()'s way onto the queue in display mode.
 bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 {
 	sent.serial = ++m_sendSerial;
+	sent.present = m_gatePresent;
 	const int64_t now = gxvkNanos();
 	std::lock_guard<std::mutex> hold(m_gate);
 	// Nobody came for them (the display thread is not drawing): on they go.
@@ -95,7 +105,7 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	bool park = !m_parked.empty();
 	if (!park && m_gatePresent && m_gateWindow >= 0) {
 		const int64_t since = now - m_lastComposite;
-		park = since < 30000000 && since > m_gateWindow;
+		park = since < 30000000 && (since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0));
 	}
 	if (park) {
 		if (m_parked.empty()) m_parkedSince = now;
@@ -103,7 +113,8 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 		m_gateHeld++;
 		return true;
 	}
-	m_gateDirect++;
+	if (m_gatePresent) m_gateDirect++;
+	else m_gateOther++;
 	return displaySend(sent);
 }
 
@@ -738,7 +749,12 @@ bool GXVkPipeline::displaySubmit()
 			ok = gxvkOk(vkQueueSubmit(m_queue, 1, &info, frame.fence), "vkQueueSubmit(display)");
 		}
 		m_lastComposite = gxvkNanos();
-		displayFlushParked();
+		frame.submitted = m_lastComposite;
+		// What these eyes found before them on the queue since the eyes before.
+		if (m_sinceComposite > 1) m_gateStacked++;
+		if (m_sinceComposite > m_gateMost) m_gateMost = m_sinceComposite;
+		m_sinceComposite = m_presentsSinceComposite = 0;
+		displayFlushParked(false);
 		held = m_gateHeld;
 		direct = m_gateDirect;
 		forced = m_gateForced;
@@ -873,6 +889,49 @@ extern "C" bool gxvk_DisplaySubmit(void)
 extern "C" void gxvk_DisplayRest(void)
 {
 	if (GXVkPipeline *host = gxvkHost()) host->displayRest();
+}
+// The eyes handed over last: waits (so long at most) for them to come off the
+// GPU. Microseconds from handing over to then; -1 if they are still there, -2
+// if there are none to wait for.
+int GXVkPipeline::displayWaitEyes(int microseconds)
+{
+	Display &d = m_display;
+	if (d.open || d.frame < 0 || !d.frames[d.frame].busy) return -2;
+	DisplayFrame &frame = d.frames[d.frame];
+	if (vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, (uint64_t)(microseconds > 0 ? microseconds : 0) * 1000ull) != VK_SUCCESS) return -1;
+	const int64_t took = gxvkNanos() - frame.submitted;
+	vkResetFences(m_device, 1, &frame.fence);
+	frame.busy = false;
+	if (frame.publication) frame.publication->uses--;
+	frame.publication = nullptr;
+	return (int)(took / 1000);
+}
+
+// For the display thread's report: Presents that waited for the eyes, that
+// went straight on, submissions sent after waiting in vain, other submissions
+// (never held), eyes that found more than one submission before them, and
+// the most they found since the last call.
+void GXVkPipeline::displayGateStats(unsigned *out)
+{
+	std::lock_guard<std::mutex> hold(m_gate);
+	out[0] = m_gateHeld;
+	out[1] = m_gateDirect;
+	out[2] = m_gateForced;
+	out[3] = m_gateOther;
+	out[4] = m_gateStacked;
+	out[5] = m_gateMost;
+	m_gateMost = 0;
+}
+
+extern "C" int gxvk_DisplayWaitEyes(int microseconds)
+{
+	GXVkPipeline *host = gxvkHost();
+	return host ? host->displayWaitEyes(microseconds) : -2;
+}
+extern "C" void gxvk_DisplayGateStats(unsigned *out)
+{
+	for (int i = 0; i < 6; i++) out[i] = 0;
+	if (GXVkPipeline *host = gxvkHost()) host->displayGateStats(out);
 }
 extern "C" void gxvk_DisplayIdle(void)
 {
