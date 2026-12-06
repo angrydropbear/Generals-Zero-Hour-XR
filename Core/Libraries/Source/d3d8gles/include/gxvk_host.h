@@ -164,6 +164,10 @@ int gxvk_DisplayWaitEyes(int microseconds);
 // While the game's frames are longer than a refresh they have followed the
 // eyes already, in gxvk_DisplaySubmit: vk_pipeline.cpp, m_gateOne.)
 void gxvk_DisplayAfterFrame(void);
+// After gxvk_DisplaySubmit, before the frame's end is handed in (xrEndFrame),
+// with the microseconds gone since the runtime's wake-up: a trial, nothing
+// unless debug.gxvk.hold is set (vk_display.cpp, displayHold).
+void gxvk_DisplayHold(int sinceWakeMicros);
 void gxvk_DisplayGateStats(unsigned *out);
 // The rig: the choice between the two orders, from one count (vk_display.cpp,
 // gxvkOrderChoice). calm is carried from call to call.

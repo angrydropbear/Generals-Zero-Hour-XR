@@ -779,6 +779,7 @@ public:
 	void displayIdle();
 	int displayWaitEyes(int microseconds);
 	void displayAfterFrame();
+	void displayHold(int sinceWakeMicros);
 	void displayGateStats(unsigned *out);
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
@@ -1621,6 +1622,10 @@ private:
 	// Presents, and the eyes that found commands of the game's unfinished.
 	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0, m_orderCalm = 0;
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
+	// debug.gxvk.hold, a trial (nothing unless set): while rule 3 holds, the
+	// display thread hands in a frame's end no sooner than so long after its
+	// wake-up (displayHold).
+	int64_t m_gateHold = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
 	bool displayGpuIdle();
 	void displayForget(const std::vector<VkFence> &fences);
@@ -1958,6 +1963,9 @@ bool GXVkPipeline::createDevice()
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
 	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 7000) * 1000;
+	m_gateHold = (int64_t)gxvkSetting("debug.gxvk.hold", "GXVK_HOLD", 0) * 1000;
+	if (m_present && m_gateHold > 0)
+		gxvkLog("debug.gxvk.hold: while the game's frames follow the eyes right behind them, a frame's end waits until %d us after the wake-up", (int)(m_gateHold / 1000));
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
 		        (int)(m_gateWindow / 1000),

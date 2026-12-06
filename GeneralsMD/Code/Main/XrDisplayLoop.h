@@ -209,6 +209,7 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 	// No eyes went onto the queue this refresh: what the game's thread left
 	// waiting for them goes on now.
 	if(!eyes) gxvk_DisplayIdle();
+	else gxvk_DisplayHold(int((xrPerfNow()-d.began)*1000)); // (debug.gxvk.hold, a trial)
 	XrFrameEndInfo end={XR_TYPE_FRAME_END_INFO,nullptr};
 	end.displayTime=state.predictedDisplayTime;
 	end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -266,7 +267,7 @@ static void xrDisplayLoop(XrHello &x) {
 		const double began=xrPerfNow();
 		if(XR_SUCCEEDED(r)) {
 			XrFrameBeginInfo beginInfo={XR_TYPE_FRAME_BEGIN_INFO,nullptr};
-			d.mark=began;d.locked=0;
+			d.mark=began;d.began=began;d.locked=0;
 			xrDisplayLock(d);
 			r=xrBeginFrame(x.session,&beginInfo);
 			gxvk_QueueUnlock();

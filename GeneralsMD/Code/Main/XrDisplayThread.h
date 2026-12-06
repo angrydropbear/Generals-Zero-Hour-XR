@@ -69,4 +69,5 @@ struct XrDisplayThread {
 	double gpuSum=0,gpuWorst=0;unsigned gpuCount=0,gpuOver5=0,gpuOver9=0,gpuMissed=0;
 	unsigned gate[5]={};
 	unsigned gateBusy=0;
+	double began=0; // the runtime's wake-up for the frame in hand
 };

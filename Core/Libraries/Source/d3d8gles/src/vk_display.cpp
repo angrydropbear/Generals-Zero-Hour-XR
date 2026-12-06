@@ -58,9 +58,12 @@ static int64_t gxvkNanos()
 // unfinished on the queue. Rule 3 is taken when the game made fewer than 85
 // pictures for 100 refreshes and one frame of eyes in twelve found it in the
 // way (a game that is slow on the CPU alone is in nobody's way). It is given
-// up when the game has kept up, 93 for 100, five counts running: under rule 3
+// up when the game has kept up, 93 for 100, two counts running: under rule 3
 // the eyes follow a frame's commands at a whole refresh, so what they find
-// says little there, and every change costs the runtime a moment to follow.
+// says little there. (Every change costs the runtime a moment to follow, and
+// a game that is behind does not keep up for two seconds by chance. Five
+// counts were too many: build 38 was still under rule 3 two seconds into the
+// lighter match's measurement, after the replay had been run forward to it.)
 static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned &calm)
 {
 	if (!eyes) return isLong;
@@ -69,7 +72,7 @@ static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsig
 		return presents * 100 < eyes * 85 && busy * 12 >= eyes;
 	}
 	calm = presents * 100 >= eyes * 93 ? calm + 1 : 0;
-	if (calm < 5) return true;
+	if (calm < 2) return true;
 	calm = 0;
 	return false;
 }
@@ -1034,6 +1037,35 @@ void GXVkPipeline::displayAfterFrame()
 	}
 }
 
+// debug.gxvk.hold, a trial. The display thread, with its eyes on the queue
+// and its frame's end not yet handed in, while rule 3 holds: it stays here
+// until so long after its wake-up. A game that stalls for a tenth of a second
+// leaves ten frames of eyes with nothing behind them; the runtime sees frames
+// of a millisecond, wakes the thread later, and the first long frame after
+// the stall finds the eyes late again (heavy match: 3 to 8 runtime drops at
+// one such place). Meanwhile it does what displayAfterFrame does: a Present
+// that waits goes on when the GPU is free for it.
+void GXVkPipeline::displayHold(int sinceWakeMicros)
+{
+	if (m_gateHold <= 0 || m_gateOne < 2 || m_gateWindow < 0) return;
+	const int64_t until = gxvkNanos() + m_gateHold - (int64_t)sinceWakeMicros * 1000;
+	for (;;) {
+		bool sent = false;
+		{
+			std::lock_guard<std::mutex> hold(m_gate);
+			const int64_t now = gxvkNanos();
+			if (!gateBehind() || now >= until) return;
+			if (!m_parked.empty() && now - m_lastComposite <= gateWindow()) {
+				const size_t before = m_parked.size();
+				displayFlushParked(false);
+				sent = m_parked.size() != before;
+			}
+		}
+		if (sent) m_gateTaken.notify_all();
+		std::this_thread::sleep_for(std::chrono::microseconds(250));
+	}
+}
+
 // For the display thread's report: Presents that waited for the eyes, that
 // went straight on, submissions sent after waiting in vain, other submissions
 // (never held), eyes that found more than one submission before them, and
@@ -1064,6 +1096,10 @@ extern "C" int gxvk_DisplayWaitEyes(int microseconds)
 extern "C" void gxvk_DisplayAfterFrame(void)
 {
 	if (GXVkPipeline *host = gxvkHost()) host->displayAfterFrame();
+}
+extern "C" void gxvk_DisplayHold(int sinceWakeMicros)
+{
+	if (GXVkPipeline *host = gxvkHost()) host->displayHold(sinceWakeMicros);
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {
