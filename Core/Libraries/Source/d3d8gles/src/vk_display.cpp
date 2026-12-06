@@ -52,6 +52,28 @@ static int64_t gxvkNanos()
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Rule 4 of the queue (debug.gxvk.gateone, vk_pipeline.cpp): from one count of
+// frames of eyes, whether rule 3 is to hold from here on. presents: frames the
+// game handed over meanwhile; busy: eyes that found commands of the game's
+// unfinished on the queue. Rule 3 is taken when the game made fewer than 85
+// pictures for 100 refreshes and one frame of eyes in twelve found it in the
+// way (a game that is slow on the CPU alone is in nobody's way). It is given
+// up when the game has kept up, 93 for 100, five counts running: under rule 3
+// the eyes follow a frame's commands at a whole refresh, so what they find
+// says little there, and every change costs the runtime a moment to follow.
+static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned &calm)
+{
+	if (!eyes) return isLong;
+	if (!isLong) {
+		calm = 0;
+		return presents * 100 < eyes * 85 && busy * 12 >= eyes;
+	}
+	calm = presents * 100 >= eyes * 93 ? calm + 1 : 0;
+	if (calm < 5) return true;
+	calm = 0;
+	return false;
+}
+
 // ---------------------------------------------------------------------------
 // The game's thread: the queue
 // ---------------------------------------------------------------------------
@@ -132,6 +154,7 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	sent.present = m_gatePresent;
 	const int64_t now = gxvkNanos();
 	std::lock_guard<std::mutex> hold(m_gate);
+	if (sent.present) m_orderPresents++;
 	// Nobody came for them (the display thread is not drawing): on they go.
 	if (!m_parked.empty() && now - m_parkedSince > (m_gateOne >= 2 ? 50000000 : 25000000)) {
 		displayFlushParked();
@@ -144,7 +167,7 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 		park = true; // whatever it is: the eyes' frame has not ended
 	} else if (!park && m_gatePresent && m_gateWindow >= 0) {
 		if (since >= 30000000) park = false; // the display thread is not drawing
-		else if (m_gateOne >= 2) park = since > m_gateWindow || !displayGpuIdle();
+		else if (m_gateOne >= 2) park = since > gateWindow() || !displayGpuIdle();
 		else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
 	}
 	if (park) {
@@ -780,6 +803,8 @@ bool GXVkPipeline::displaySubmit()
 	DisplayFrame &frame = d.frames[d.frame];
 	bool ok = gxvkOk(vkEndCommandBuffer(frame.cmd), "vkEndCommandBuffer(display)");
 	unsigned held = 0, direct = 0, forced = 0;
+	int changed = 0; // rule 4 took rule 3 (1) or gave it up (-1)
+	unsigned countEyes = 0, countPresents = 0, countBusy = 0;
 	{
 		std::lock_guard<std::mutex> hold(m_gate);
 		if (ok) {
@@ -790,18 +815,49 @@ bool GXVkPipeline::displaySubmit()
 		}
 		m_lastComposite = gxvkNanos();
 		frame.submitted = m_lastComposite;
+		// What these eyes found of the game's before them; and after 72 frames
+		// of eyes, which rule holds from here on (rule 4).
+		if (ok && m_gateOne >= 2 && m_gateWindow >= 0) {
+			m_orderEyes++;
+			if (!displayGpuIdle()) {
+				m_orderBusy++;
+				m_orderBusyAll++;
+			}
+			if (m_orderEyes >= 72) {
+				if (m_gateOne >= 4) {
+					const bool before = m_gateLong;
+					m_gateLong = gxvkOrderChoice(before, m_orderEyes, m_orderPresents, m_orderBusy, m_orderCalm);
+					if (m_gateLong != before) {
+						changed = m_gateLong ? 1 : -1;
+						countEyes = m_orderEyes;
+						countPresents = m_orderPresents;
+						countBusy = m_orderBusy;
+						m_orderChanges++;
+					}
+				}
+				m_orderEyes = m_orderPresents = m_orderBusy = 0;
+			}
+		}
 		// What these eyes found before them on the queue since the eyes before.
 		if (m_sinceComposite > 1) m_gateStacked++;
 		if (m_sinceComposite > m_gateMost) m_gateMost = m_sinceComposite;
 		m_sinceComposite = m_presentsSinceComposite = 0;
-		// (gateone 2: not before the frame has ended, displayAfterFrame.)
-		if (ok && m_gateOne >= 2 && m_gateWindow >= 0) m_gateShut = true;
-		else displayFlushParked(false);
+		// (Rule 2: not before the frame has ended, displayAfterFrame.)
+		if (ok && m_gateOne >= 2 && m_gateWindow >= 0 && !gateBehind()) {
+			m_gateShut = true;
+		} else {
+			m_gateShut = false;
+			displayFlushParked(false);
+		}
 		held = m_gateHeld;
 		direct = m_gateDirect;
 		forced = m_gateForced;
 	}
 	m_gateTaken.notify_all();
+	if (changed)
+		gxvkLog("display: from here on the game's frames follow the eyes %s (in %u frames of eyes the game handed over %u, and %u found its commands before them)",
+		        changed > 0 ? "right behind them, its frames being longer than a refresh" : "after their frame's end, the game keeping up again",
+		        countEyes, countPresents, countBusy);
 	if (!ok) {
 		if (frame.publication) frame.publication->uses--;
 		frame.publication = nullptr;
@@ -965,7 +1021,7 @@ void GXVkPipeline::displayAfterFrame()
 			std::lock_guard<std::mutex> hold(m_gate);
 			const bool ended = m_gateShut; // the first look after a frame's end
 			m_gateShut = false;
-			open = gxvkNanos() - m_lastComposite <= m_gateWindow;
+			open = gxvkNanos() - m_lastComposite <= gateWindow();
 			if (!m_parked.empty() && (ended || open)) {
 				const size_t before = m_parked.size();
 				displayFlushParked(false);
@@ -981,10 +1037,16 @@ void GXVkPipeline::displayAfterFrame()
 // For the display thread's report: Presents that waited for the eyes, that
 // went straight on, submissions sent after waiting in vain, other submissions
 // (never held), eyes that found more than one submission before them, and
-// the most they found since the last call.
+// the most they found since the last call. Then the rule of the queue that
+// holds now (debug.gxvk.gateone; under rule 4 the one it has taken, 2 or 3),
+// eyes that found commands of the game's unfinished before them, and how
+// often rule 4 has changed its choice.
 void GXVkPipeline::displayGateStats(unsigned *out)
 {
 	std::lock_guard<std::mutex> hold(m_gate);
+	out[6] = m_gateOne < 2 ? (unsigned)(m_gateOne > 0 ? 1 : 0) : gateBehind() ? 3u : 2u;
+	out[7] = m_orderBusyAll;
+	out[8] = m_orderChanges;
 	out[0] = m_gateHeld;
 	out[1] = m_gateDirect;
 	out[2] = m_gateForced;
@@ -1005,8 +1067,12 @@ extern "C" void gxvk_DisplayAfterFrame(void)
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {
-	for (int i = 0; i < 6; i++) out[i] = 0;
+	for (int i = 0; i < 9; i++) out[i] = 0;
 	if (GXVkPipeline *host = gxvkHost()) host->displayGateStats(out);
+}
+extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *calm)
+{
+	return gxvkOrderChoice(isLong != 0, eyes, presents, busy, *calm) ? 1 : 0;
 }
 extern "C" void gxvk_DisplayIdle(void)
 {

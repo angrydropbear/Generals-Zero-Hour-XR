@@ -153,16 +153,21 @@ bool gxvk_DisplaySubmit(void);
 void gxvk_DisplayRest(void);
 // Measurements. WaitEyes: waits, `microseconds` at most, for the eyes handed
 // over last to come off the GPU; returns the microseconds from handing over
-// to then, -1 if they are still there, -2 if there are none. GateStats: six
+// to then, -1 if they are still there, -2 if there are none. GateStats: nine
 // counts (vk_display.cpp, displayGateStats).
 int gxvk_DisplayWaitEyes(int microseconds);
 // After a frame's end (xrEndFrame), before the wait for the next, every time
 // gxvk_DisplaySubmit was called: only now does anything of the game's follow
 // the eyes onto the queue. The display thread stays here while the window
 // after its eyes is open, and hands on what the game's thread left waiting
-// once the GPU is free for it. (debug.gxvk.gateone 0 or 1: nothing to do.)
+// once the GPU is free for it. (debug.gxvk.gateone 0 or 1: nothing to do.
+// While the game's frames are longer than a refresh they have followed the
+// eyes already, in gxvk_DisplaySubmit: vk_pipeline.cpp, m_gateOne.)
 void gxvk_DisplayAfterFrame(void);
 void gxvk_DisplayGateStats(unsigned *out);
+// The rig: the choice between the two orders, from one count (vk_display.cpp,
+// gxvkOrderChoice). calm is carried from call to call.
+int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *calm);
 // A refresh of the display thread's without eyes: what the game's thread
 // left waiting for the eyes goes onto the queue now.
 void gxvk_DisplayIdle(void);

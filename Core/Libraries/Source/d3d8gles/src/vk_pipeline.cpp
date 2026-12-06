@@ -1585,20 +1585,42 @@ private:
 	int64_t m_gateWindow = 4000000;
 	bool m_gatePresent = false; // the submission being made is a Present's
 	unsigned m_gateHeld = 0, m_gateDirect = 0, m_gateForced = 0;
-	// debug.gxvk.gateone, the rule of the queue in display mode.
-	// 2 (as it is unless set): a Present goes onto the queue only when the GPU
-	// has finished everything of the game's that is there, and only in the
-	// window after the eyes; the display thread watches for that moment while
-	// the window is open (displayAfterFrame). And nothing of the game's goes
-	// on between the eyes and the end of their frame (m_gateShut): the runtime
-	// takes a frame for finished when the queue has come as far as the frame's
-	// end, so a world picture put there behind the eyes made every frame as
-	// late as itself (measured, build 36: 12 ms a frame against 2 ms).
+	// debug.gxvk.gateone, the rule of the queue in display mode. From 2 on: a
+	// Present goes onto the queue only when the GPU has finished everything of
+	// the game's that is there, and only in the window after the eyes; the
+	// display thread watches for that moment while the window is open
+	// (displayAfterFrame). Where it may follow the eyes is what differs:
+	// 2: not before the end of their frame (m_gateShut). The runtime takes a
+	//    frame for finished when the queue has come as far as the frame's end,
+	//    so a world picture put there behind the eyes makes every frame as late
+	//    as itself (measured, build 36: 12 ms a frame against 2 ms). Right for
+	//    game frames that fit between two frames of eyes (lighter match: no
+	//    runtime drops, against 2 to 4 in 30 s with rule 3).
+	// 3: right behind them, before their frame's end (as build 36 had it). The
+	//    runtime then sees frames as long as the game's and wakes the display
+	//    thread that much earlier. Right for game frames that are longer on the
+	//    GPU than a refresh: eyes wait behind those whatever the order, and it
+	//    is the earlier wake-up that lets them wait (heavy match: 0 to 5
+	//    runtime drops in 30 s, against 66 to 137 with rule 2).
+	// 4 (as it is unless set): the renderer takes rule 3 while the game falls
+	//    behind the refresh and the eyes keep finding its commands before them
+	//    on the queue, rule 2 otherwise (m_gateLong, gxvkOrderChoice).
 	// 1: between two frames of eyes at most one Present goes onto the queue (a
 	// second one waits for the eyes after), right behind the eyes. 0: right
 	// behind the eyes, or at once inside the window.
-	int m_gateOne = 2;
+	int m_gateOne = 4;
 	bool m_gateShut = false; // eyes are on the queue and their frame has not ended
+	bool m_gateLong = false; // rule 4 has taken rule 3
+	// The window after the eyes while rule 3 holds (debug.gxvk.gatelong): the
+	// runtime wakes the display thread early then, so more of the refresh is
+	// free for a frame's commands to go straight on.
+	int64_t m_gateWindowLong = 7000000;
+	bool gateBehind() const { return m_gateOne == 3 || (m_gateOne >= 4 && m_gateLong); }
+	int64_t gateWindow() const { return gateBehind() && m_gateWindow > 0 ? m_gateWindowLong : m_gateWindow; }
+	// What rule 4 goes by, counted over 72 frames of eyes at a time: the game's
+	// Presents, and the eyes that found commands of the game's unfinished.
+	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0, m_orderCalm = 0;
+	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
 	bool displayGpuIdle();
 	void displayForget(const std::vector<VkFence> &fences);
@@ -1934,11 +1956,14 @@ bool GXVkPipeline::createDevice()
 	// Display mode (vk_display.cpp): off unless asked for.
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
-	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 2);
+	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
+	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 7000) * 1000;
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
 		        (int)(m_gateWindow / 1000),
-		        m_gateOne >= 2 ? "; after the end of the eyes' frame, and only when the GPU has finished the game's commands before them" :
+		        m_gateOne >= 4 ? "; only when the GPU has finished the game's commands before them; after the end of the eyes' frame, or right behind the eyes while the game's frames are longer than a refresh" :
+		        m_gateOne == 3 ? "; right behind the eyes, and only when the GPU has finished the game's commands before them" :
+		        m_gateOne == 2 ? "; after the end of the eyes' frame, and only when the GPU has finished the game's commands before them" :
 		        m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
 	m_deviceReady = true;
 	return true;

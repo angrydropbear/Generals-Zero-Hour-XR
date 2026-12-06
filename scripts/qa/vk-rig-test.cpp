@@ -2744,6 +2744,22 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 		gxvk_Publish(list, displayRelease);
 		published++;
 	};
+	// The choice between the two orders of the queue (debug.gxvk.gateone 4).
+	{
+		unsigned calm = 0;
+		check(gxvk_TestOrderChoice(0, 72, 45, 30, &calm) == 1, "%s: a game behind the refresh and in the eyes' way: its frames go right behind the eyes", n);
+		check(gxvk_TestOrderChoice(0, 72, 71, 30, &calm) == 0, "%s: a game that keeps up stays after the frame's end", n);
+		check(gxvk_TestOrderChoice(0, 72, 45, 5, &calm) == 0, "%s: a game that is slow but not in the eyes' way stays after the frame's end", n);
+		check(gxvk_TestOrderChoice(0, 72, 61, 6, &calm) == 1 && gxvk_TestOrderChoice(0, 72, 62, 6, &calm) == 0,
+		      "%s: the limit is 85 pictures for 100 refreshes", n);
+		check(gxvk_TestOrderChoice(0, 0, 0, 0, &calm) == 0 && gxvk_TestOrderChoice(1, 0, 0, 0, &calm) == 1, "%s: a count of nothing changes nothing", n);
+		bool held = true;
+		for (int i = 0; i < 4; i++) held = held && gxvk_TestOrderChoice(1, 72, 71, 0, &calm) == 1;
+		check(held && calm == 4, "%s: four counts of keeping up do not end it", n);
+		check(gxvk_TestOrderChoice(1, 72, 60, 0, &calm) == 1 && calm == 0, "%s: a slow count between starts the five again", n);
+		for (int i = 0; i < 4; i++) held = held && gxvk_TestOrderChoice(1, 72, 67, 0, &calm) == 1;
+		check(held && gxvk_TestOrderChoice(1, 72, 67, 0, &calm) == 0 && calm == 0, "%s: five counts of keeping up running end it", n);
+	}
 	// One frame on a thread of its own, which then rests.
 	const auto show = [&](const float *reaim, unsigned *serial) {
 		bool shown = false;
