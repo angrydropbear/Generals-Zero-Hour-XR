@@ -2599,7 +2599,6 @@ static bool displayFrame(unsigned *serial, const float *reaim)
 	}
 	gxvk_DisplayEndEye();
 	const bool handed = gxvk_DisplaySubmit();
-	gxvk_DisplayHold(0); // (nothing unless GXVK_HOLD is set)
 	gxvk_DisplayAfterFrame(); // (the rig has no runtime whose frame would end in between)
 	return handed && eye;
 }

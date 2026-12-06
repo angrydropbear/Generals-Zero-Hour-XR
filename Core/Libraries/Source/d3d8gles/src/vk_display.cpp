@@ -1037,34 +1037,11 @@ void GXVkPipeline::displayAfterFrame()
 	}
 }
 
-// debug.gxvk.hold, a trial. The display thread, with its eyes on the queue
-// and its frame's end not yet handed in, while rule 3 holds: it stays here
-// until so long after its wake-up. A game that stalls for a tenth of a second
-// leaves ten frames of eyes with nothing behind them; the runtime sees frames
-// of a millisecond, wakes the thread later, and the first long frame after
-// the stall finds the eyes late again (heavy match: 3 to 8 runtime drops at
-// one such place). Meanwhile it does what displayAfterFrame does: a Present
-// that waits goes on when the GPU is free for it.
-void GXVkPipeline::displayHold(int sinceWakeMicros)
-{
-	if (m_gateHold <= 0 || m_gateOne < 2 || m_gateWindow < 0) return;
-	const int64_t until = gxvkNanos() + m_gateHold - (int64_t)sinceWakeMicros * 1000;
-	for (;;) {
-		bool sent = false;
-		{
-			std::lock_guard<std::mutex> hold(m_gate);
-			const int64_t now = gxvkNanos();
-			if (!gateBehind() || now >= until) return;
-			if (!m_parked.empty() && now - m_lastComposite <= gateWindow()) {
-				const size_t before = m_parked.size();
-				displayFlushParked(false);
-				sent = m_parked.size() != before;
-			}
-		}
-		if (sent) m_gateTaken.notify_all();
-		std::this_thread::sleep_for(std::chrono::microseconds(250));
-	}
-}
+// (Tried and taken out again, build 39: while rule 3 holds, handing in a
+// frame's end no sooner than 11 ms after the wake-up, so that the runtime
+// would see no short frames while the game stalls for a tenth of a second,
+// which is where most of the heavy match's remaining drops are. The runtime
+// dropped 24 frames in 30 s with it, twice, against 5 to 12 without.)
 
 // For the display thread's report: Presents that waited for the eyes, that
 // went straight on, submissions sent after waiting in vain, other submissions
@@ -1096,10 +1073,6 @@ extern "C" int gxvk_DisplayWaitEyes(int microseconds)
 extern "C" void gxvk_DisplayAfterFrame(void)
 {
 	if (GXVkPipeline *host = gxvkHost()) host->displayAfterFrame();
-}
-extern "C" void gxvk_DisplayHold(int sinceWakeMicros)
-{
-	if (GXVkPipeline *host = gxvkHost()) host->displayHold(sinceWakeMicros);
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {

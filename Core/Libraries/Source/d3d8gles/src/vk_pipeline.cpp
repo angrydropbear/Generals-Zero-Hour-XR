@@ -779,7 +779,6 @@ public:
 	void displayIdle();
 	int displayWaitEyes(int microseconds);
 	void displayAfterFrame();
-	void displayHold(int sinceWakeMicros);
 	void displayGateStats(unsigned *out);
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
@@ -941,7 +940,7 @@ private:
 	bool frameBoundary();          // hand over what is recorded and start the next generation
 	void nextGeneration();
 	void openGeneration(bool otherHalf);
-	bool finishPrevious();
+	bool finishOldest();
 	VkCommandBuffer freshCommands(bool upload);
 	VkFence freshFence();
 	void beginPass();              // open a rendering pass on the current target, keeping its contents
@@ -1179,8 +1178,9 @@ private:
 
 	// Uniform blocks and DrawPrimitiveUP data for the commands being recorded.
 	GXVkBuffer m_ring;
-	// Two halves: a generation fills one while the GPU may still read the
-	// other (see m_previous).
+	// In parts of kRingHalf, one more than m_flightDepth (two, the halves,
+	// unless in display mode): a generation fills one while the GPU may still
+	// read the others (see m_flights).
 	VkDeviceSize m_ringHead = 0, m_ringBase = 0;
 	static constexpr VkDeviceSize kRingSize = 16u << 20, kRingHalf = kRingSize / 2;
 
@@ -1201,6 +1201,12 @@ private:
 	// nearly always finished long ago, so the game's thread does not stop for
 	// the GPU at all unless the GPU is more than a frame behind.
 	//
+	// In display mode there may be three (m_flightDepth 2): a frame's commands
+	// are held back there for the display thread's eyes, up to a refresh, and
+	// with two the game's thread stood waiting for a frame that had not even
+	// begun on the GPU (heavy match, build 38: 0.9 ms a frame against 0.4 with
+	// the switch off).
+	//
 	// What follows from it:
 	//  - A buffer or texture whose usedSubmit is above m_doneSerial may still
 	//    be read by commands that are recorded or running. Buffer bytes are
@@ -1210,7 +1216,7 @@ private:
 	//    handed over, so a texture is only replaced when draws of the very
 	//    submission being recorded sample it (usedSubmission): the uploads of
 	//    a submission run ahead of its draws.
-	//  - Each generation has its own half of the streaming buffer and its own
+	//  - Each generation has its own part of the streaming buffer and its own
 	//    staging chunks, and what it retires is destroyed when the GPU has
 	//    finished it.
 	unsigned m_submitSerial = 1;
@@ -1226,14 +1232,18 @@ private:
 		bool present = false; // display mode: it is a Present's (a whole frame's picture)
 	};
 	std::vector<Submission> m_inFlight; // the generation being recorded: what it has handed over so far
-	// The generation before, as it was left at the boundary.
+	// A generation before, as it was left at its boundary.
 	struct Flight {
+		unsigned serial = 0; // its m_submitSerial
 		std::vector<Submission> submissions;
 		std::vector<GXVkBuffer *> retired;
 		std::vector<GXVkTexture *> retiredTextures;
 		std::vector<GXVkBuffer *> staging;
 	};
-	Flight m_previous;
+	// Those that may still be with the GPU, oldest first: m_flightDepth at most.
+	// (debug.gxvk.flights; 1 unless in display mode, where it is 2.)
+	std::vector<Flight> m_flights;
+	size_t m_flightDepth = 1;
 	bool finish(std::vector<Submission> &submissions);
 	void release(std::vector<GXVkBuffer *> &retired, std::vector<GXVkTexture *> &retiredTextures, std::vector<GXVkBuffer *> &staging);
 	std::vector<VkCommandBuffer> m_freeCommands, m_freeUploadCommands; // by pool
@@ -1612,20 +1622,18 @@ private:
 	int m_gateOne = 4;
 	bool m_gateShut = false; // eyes are on the queue and their frame has not ended
 	bool m_gateLong = false; // rule 4 has taken rule 3
-	// The window after the eyes while rule 3 holds (debug.gxvk.gatelong): the
-	// runtime wakes the display thread early then, so more of the refresh is
-	// free for a frame's commands to go straight on.
-	int64_t m_gateWindowLong = 7000000;
+	// The window after the eyes while rule 3 holds (debug.gxvk.gatelong).
+	// Measured in the heavy match, builds 38 and 39: with 7 ms the runtime
+	// dropped 12, 5, 10 and 8 frames in 30 s, with 4 ms 5, 7 and 8. What the
+	// wider window is good for, less waiting of the game's thread for frames
+	// that were held back, the third generation does better (m_flightDepth).
+	int64_t m_gateWindowLong = 4000000;
 	bool gateBehind() const { return m_gateOne == 3 || (m_gateOne >= 4 && m_gateLong); }
 	int64_t gateWindow() const { return gateBehind() && m_gateWindow > 0 ? m_gateWindowLong : m_gateWindow; }
 	// What rule 4 goes by, counted over 72 frames of eyes at a time: the game's
 	// Presents, and the eyes that found commands of the game's unfinished.
 	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0, m_orderCalm = 0;
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
-	// debug.gxvk.hold, a trial (nothing unless set): while rule 3 holds, the
-	// display thread hands in a frame's end no sooner than so long after its
-	// wake-up (displayHold).
-	int64_t m_gateHold = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
 	bool displayGpuIdle();
 	void displayForget(const std::vector<VkFence> &fences);
@@ -1962,10 +1970,7 @@ bool GXVkPipeline::createDevice()
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
-	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 7000) * 1000;
-	m_gateHold = (int64_t)gxvkSetting("debug.gxvk.hold", "GXVK_HOLD", 0) * 1000;
-	if (m_present && m_gateHold > 0)
-		gxvkLog("debug.gxvk.hold: while the game's frames follow the eyes right behind them, a frame's end waits until %d us after the wake-up", (int)(m_gateHold / 1000));
+	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 4000) * 1000;
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
 		        (int)(m_gateWindow / 1000),
@@ -2315,7 +2320,9 @@ bool GXVkPipeline::submit()
 		*recorder[i] = freshCommands((sent.uploads >> i & 1) != 0);
 		have = have && *recorder[i] != VK_NULL_HANDLE;
 	}
-	if (have && m_inFlight.size() + m_previous.submissions.size() < kMostInFlight) return true;
+	size_t inFlight = m_inFlight.size();
+	for (const Flight &flight : m_flights) inFlight += flight.submissions.size();
+	if (have && inFlight < kMostInFlight * m_flightDepth) return true;
 	const bool done = waitForGpu();
 	for (uint32_t i = 0; i < sent.count; i++) {
 		if (*recorder[i] == VK_NULL_HANDLE) *recorder[i] = freshCommands((sent.uploads >> i & 1) != 0);
@@ -2386,10 +2393,15 @@ void GXVkPipeline::release(std::vector<GXVkBuffer *> &retired, std::vector<GXVkT
 	staging.clear();
 }
 
-bool GXVkPipeline::finishPrevious()
+// The oldest generation that may still be with the GPU is waited for, and
+// what it retired is let go of.
+bool GXVkPipeline::finishOldest()
 {
-	const bool done = finish(m_previous.submissions);
-	release(m_previous.retired, m_previous.retiredTextures, m_previous.staging);
+	if (m_flights.empty()) return true;
+	Flight &oldest = m_flights.front();
+	const bool done = finish(oldest.submissions);
+	release(oldest.retired, oldest.retiredTextures, oldest.staging);
+	m_flights.erase(m_flights.begin());
 	return done;
 }
 
@@ -2399,7 +2411,7 @@ void GXVkPipeline::openGeneration(bool otherHalf)
 {
 	if (m_ringHead - m_ringBase > m_ringMost) m_ringMost = m_ringHead - m_ringBase;
 	m_ringLast = m_ringHead - m_ringBase;
-	if (otherHalf) m_ringBase = m_ringBase ? 0 : kRingHalf;
+	if (otherHalf) m_ringBase = (m_ringBase + kRingHalf) % (kRingHalf * (VkDeviceSize)(m_flightDepth + 1));
 	m_ringHead = m_ringBase;
 	if (m_staging.empty() && m_stagingSpare) {
 		m_staging.push_back(m_stagingSpare);
@@ -2413,13 +2425,14 @@ void GXVkPipeline::openGeneration(bool otherHalf)
 	m_submitSerial++;
 }
 
-// Everything the GPU has been given, both generations. Nothing may be
+// Everything the GPU has been given, every generation. Nothing may be
 // recorded and not yet handed over when this is called.
 bool GXVkPipeline::waitForGpu()
 {
 	m_settleDue = false;
 	m_hostEyesInFlight = 0;
-	bool done = finishPrevious();
+	bool done = true;
+	while (!m_flights.empty()) done = finishOldest() && done;
 	done = finish(m_inFlight) && done;
 	release(m_retired, m_retiredTextures, m_staging);
 	openGeneration(false);
@@ -2428,25 +2441,40 @@ bool GXVkPipeline::waitForGpu()
 }
 
 // A frame boundary: the generation that just ended stays with the GPU, and
-// the one before it is waited for (it has nearly always finished), which
-// frees the half of the streaming buffer the new generation will fill.
-// Nothing may be recorded and not yet handed over when this is called.
+// the oldest before it is waited for if there is no room for one more (it has
+// nearly always finished), which frees the part of the streaming buffer the
+// new generation will fill. Nothing may be recorded and not yet handed over
+// when this is called.
 void GXVkPipeline::nextGeneration()
 {
 	m_settleDue = false;
 	m_hostEyesInFlight = 0;
-	finishPrevious();
-	m_previous.submissions.swap(m_inFlight);
-	m_previous.retired.swap(m_retired);
-	m_previous.retiredTextures.swap(m_retiredTextures);
+	while (m_flights.size() >= m_flightDepth) finishOldest();
+	Flight ended;
+	ended.serial = m_submitSerial;
+	ended.submissions.swap(m_inFlight);
+	ended.retired.swap(m_retired);
+	ended.retiredTextures.swap(m_retiredTextures);
 	// A staging chunk the generation never wrote to stays for the next one.
-	if (m_stagingHead != 0 || m_staging.size() != 1) m_previous.staging.swap(m_staging);
-	// A generation that handed nothing over has nothing with the GPU: what
-	// it retired can go at once, and its half of the buffer is free.
-	const bool idle = m_previous.submissions.empty();
-	if (idle) finishPrevious();
+	if (m_stagingHead != 0 || m_staging.size() != 1) ended.staging.swap(m_staging);
+	// A generation that handed nothing over has nothing with the GPU and its
+	// part of the buffer is free. What it retired can go at once, unless
+	// commands of a generation before it are still on their way: then it goes
+	// when the newest of those has finished.
+	const bool idle = ended.submissions.empty();
+	if (!idle) {
+		m_flights.push_back(std::move(ended));
+	} else if (m_flights.empty()) {
+		release(ended.retired, ended.retiredTextures, ended.staging);
+	} else {
+		Flight &newest = m_flights.back();
+		newest.retired.insert(newest.retired.end(), ended.retired.begin(), ended.retired.end());
+		newest.retiredTextures.insert(newest.retiredTextures.end(), ended.retiredTextures.begin(), ended.retiredTextures.end());
+		newest.staging.insert(newest.staging.end(), ended.staging.begin(), ended.staging.end());
+	}
 	openGeneration(!idle);
-	m_doneSerial = m_submitSerial - (idle ? 1 : 2);
+	// Every generation before the oldest that may still be with the GPU is finished.
+	m_doneSerial = m_flights.empty() ? m_submitSerial - 1 : m_flights.front().serial - 1;
 }
 
 bool GXVkPipeline::frameBoundary()
@@ -3627,8 +3655,11 @@ bool GXVkPipeline::createDrawResources()
 	layout.pPushConstantRanges = &push;
 	if (!gxvkOk(vkCreatePipelineLayout(m_device, &layout, nullptr, &m_layout), "vkCreatePipelineLayout")) return false;
 
-	if (!createBuffer(m_ring, kRingSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-	                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
+	// (Here and not with the other settings: the streaming buffer's size goes by it.)
+	m_flightDepth = (size_t)std::max(1, std::min(3, gxvkSetting("debug.gxvk.flights", "GXVK_FLIGHTS", m_present ? 2 : 1)));
+	if (m_flightDepth != 1) gxvkLog("debug.gxvk.flights: %d generations before the one being recorded may be with the GPU", (int)m_flightDepth);
+	if (!createBuffer(m_ring, kRingHalf * (VkDeviceSize)(m_flightDepth + 1), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+	                                                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
 
 	VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4};
 	VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
