@@ -57,6 +57,7 @@ static void updateDiagnostics(XrHello &x,const XrView *views,const XrControllerS
 		d.nextPaint=started+200;
 		d.perf.publish(started);
 		d.queryMetrics(x.session);
+		d.gpu.sample();
 		const auto &h=x.handInput;
 		XrDiagInfo info;
 		// GeneralsX @feature Vulkan 04/12/2026 The title names the renderer in use:
@@ -96,6 +97,7 @@ static void updateDiagnostics(XrHello &x,const XrView *views,const XrControllerS
 				p.shown.hands,p.shown.hud,p.shown.wait,d.runtime.appGpuMs,d.runtime.gpuPercent,d.runtime.appCpuMs,d.runtime.cpuPercent,
 				dropped,dropTotal,XrGameBoot_LogicFrame(),p.tick,p.draws,info.source,int(h.boardLive),h.diag.block,h.diag.downs,h.diag.taps,h.diag.drags,h.diag.attackMoves,
 				h.diag.swipes,h.diag.voids,h.diag.cancels,h.diag.hand[0].lost,h.diag.hand[1].lost,h.diag.last[0] ? h.diag.last:"-");
+			d.gpu.log();
 		}
 	}
 	d.hudMs=xrPerfNow()-started;

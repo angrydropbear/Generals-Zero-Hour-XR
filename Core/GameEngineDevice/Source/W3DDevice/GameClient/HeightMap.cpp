@@ -96,6 +96,8 @@
 // target's include path, and everything links into the same libmain.so.
 // Values must match the enum in Core/Libraries/Source/d3d8gles/include/d3d8gles.h.
 extern "C" int d3d8gles_SetDrawCategory(int category);
+extern "C" int d3d8gles_TerrainShroudFold();
+extern "C" void d3d8gles_SetShroudFold(int active);
 #define D3D8GLES_DRAWCAT_TERRAIN 4
 #define D3D8GLES_DRAWCAT_SHADOWS 5
 #endif
@@ -2075,6 +2077,31 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 			DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_RED);
 	}
 
+	// GeneralsX @performance Vulkan 07/12/2026 The shroud was the terrain's last
+	// pass: every patch drawn once more to multiply the picture by the shroud
+	// texture, which darkened whatever lay on the ground by then as well
+	// (shore lines, roads, scorch marks, tracks). At the widest zoom of the XR
+	// board that pass is 82 thousand triangles of the frame's 378 thousand,
+	// and the headset's GPU is bound by triangles there. Where the renderer
+	// can, each of those draws multiplies by the shroud itself (the fold that
+	// rigid meshes have, d3d8gles_SetShroudFold; a draw that multiplies the
+	// picture, like cloud shadows, takes none) and the pass is left out.
+	// The bridges, drawn in between with a shroud pass of their own, see the
+	// mark and leave theirs out as well (W3DBridgeBuffer::drawBridges).
+	Bool gxFoldShroud=FALSE;
+#if defined(__ANDROID__)
+	gxFoldShroud=!doMultiPassWireFrame && m_shroud && rinfo.Additional_Pass_Count() &&
+		rinfo.Peek_Additional_Pass(0)->Fold_Into_Base_Pass() && d3d8gles_TerrainShroudFold()!=0;
+#if defined(RTS_DEBUG)
+	// The debug view of the fog of war blends by the shroud's alpha instead.
+	if (TheGlobalData && TheGlobalData->m_fogOfWarOn)
+		gxFoldShroud=FALSE;
+#endif
+	struct GxFoldRestore { Bool on; ~GxFoldRestore() { if (on) d3d8gles_SetShroudFold(0); } } gxFoldRestore{gxFoldShroud};
+	if (gxFoldShroud)
+		d3d8gles_SetShroudFold(1);
+#endif
+
 	Int pass;
  	for (pass=0; pass<devicePasses; pass++) {
 #ifdef TIMING_TESTS
@@ -2201,7 +2228,11 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 		if (TheTerrainTracksRenderObjClassSystem)
 			TheTerrainTracksRenderObjClassSystem->flush();
 
-		if (m_shroud && rinfo.Additional_Pass_Count())
+#if defined(__ANDROID__)
+		if (gxFoldShroud)
+			d3d8gles_SetShroudFold(0);
+#endif
+		if (!gxFoldShroud && m_shroud && rinfo.Additional_Pass_Count())
 		{
 			rinfo.Peek_Additional_Pass(0)->Install_Materials();
 			renderTerrainPass(&rinfo.Camera);

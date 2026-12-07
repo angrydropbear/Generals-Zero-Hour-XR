@@ -234,6 +234,27 @@ struct GXVkProgram {
 	uint32_t id = 0;
 };
 
+// What rule 4 of the queue in display mode carries from count to count
+// (vk_display.cpp, gxvkOrderChoice): counts of the game keeping up running,
+// how many of them end rule 3, and counts since rule 3 was given up.
+struct GXVkOrder {
+	unsigned calm = 0, hold = 2, quiet = 1000;
+};
+
+// Whether a draw with the device's blend state only multiplies what is in the
+// picture already (cloud shadows on the terrain, the second pass of a road):
+// its own colour is taken times nothing, or times the picture's. Where the
+// terrain folds the shroud into its draws the picture has the shroud in it,
+// and the shroud times such a draw's outcome is that outcome: it takes no
+// fold. (Asked of the terrain's draws only: a mesh marked for folding is
+// drawn as before.)
+static bool gxvkMultiplies(WebGLDevice *dev)
+{
+	if (!dev->getRenderState(D3DRS_ALPHABLENDENABLE)) return false;
+	const unsigned src = dev->getRenderState(D3DRS_SRCBLEND);
+	return src == D3DBLEND_ZERO || src == D3DBLEND_DESTCOLOR;
+}
+
 // One draw as Direct3D asked for it, with its buffers and textures resolved.
 // Recorded once for the frame and, in the stereo world pass, again for the eyes.
 struct GXVkDraw {
@@ -711,6 +732,9 @@ public:
 	}
 	void setShroudFold(bool active) override { m_shroudFold = active; }
 	bool shroudFoldAvailable() override { return !m_shroudFoldDisabled; }
+	// The terrain's shroud pass folded into its other draws (HeightMap.cpp):
+	// only with a shroud texture to fold, or the terrain would go without.
+	bool terrainShroudFold() override { return m_terrainFold > 0 && !m_shroudFoldDisabled && m_shroudTexture; }
 	void configureXRMultiview(void *(*)(const char *)) override {}
 	// The stereo world pass: from begin to end, every world draw is recorded
 	// a second time for the two eyes. Here that is always one pass over a
@@ -1152,6 +1176,17 @@ private:
 	float m_shroudST[4] = {0, 0, 0, 0};      // scale xy, offset zw
 	bool m_shroudFold = false, m_shroudFoldDisabled = false;
 	unsigned m_shroudMarkerPoll = 0;
+	// debug.gxvk.terrainfold: the terrain is drawn without its last pass, the
+	// shroud multiplied over all of it again (82 thousand triangles of 378
+	// thousand in a frame of a skirmish at the widest zoom, build 40); the
+	// shroud is folded into the draws before it instead. Off unless asked for.
+	int m_terrainFold = 0;
+	// debug.gxvk.skippass, for measuring what the terrain's passes cost: its
+	// blended draws are left out, 1: those that multiply by the picture
+	// (cloud shadows), 2: those that multiply the picture by their colour (the
+	// shroud pass, a road's second pass), 4: the others that write depth (the
+	// pass of the blend tiles; a bridge's too, not the three-way tiles).
+	int m_skipPass = 0;
 	VkSampler m_shroudSampler = VK_NULL_HANDLE;
 
 	bool m_ready = false;
@@ -1627,12 +1662,20 @@ private:
 	// dropped 12, 5, 10 and 8 frames in 30 s, with 4 ms 5, 7 and 8. What the
 	// wider window is good for, less waiting of the game's thread for frames
 	// that were held back, the third generation does better (m_flightDepth).
-	int64_t m_gateWindowLong = 4000000;
+	// Build 40, a match played by hand at the widest zoom with frames of 13 ms
+	// on the GPU: 56.5 pictures a second with 4 ms, 61.4 with 8 ms, 63.1 with
+	// 11 ms, the runtime dropping 0, 4 and 0 frames in 30 s; the heavy match
+	// with 11 ms: 10 dropped. So 11 ms: while rule 3 holds, a frame goes onto
+	// the queue whenever the GPU is free of the game's commands, but for the
+	// last 3 ms before the next eyes.
+	int64_t m_gateWindowLong = 11000000;
 	bool gateBehind() const { return m_gateOne == 3 || (m_gateOne >= 4 && m_gateLong); }
 	int64_t gateWindow() const { return gateBehind() && m_gateWindow > 0 ? m_gateWindowLong : m_gateWindow; }
 	// What rule 4 goes by, counted over 72 frames of eyes at a time: the game's
 	// Presents, and the eyes that found commands of the game's unfinished.
-	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0, m_orderCalm = 0;
+	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0;
+	GXVkOrder m_order;
+	unsigned m_pubDropped = 0; // publications that went back untaken for want of room (m_published is held)
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
 	bool displayGpuIdle();
@@ -1970,7 +2013,11 @@ bool GXVkPipeline::createDevice()
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
-	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 4000) * 1000;
+	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 11000) * 1000;
+	m_terrainFold = gxvkSetting("debug.gxvk.terrainfold", "GXVK_TERRAINFOLD");
+	m_skipPass = gxvkSetting("debug.gxvk.skippass", "GXVK_SKIPPASS");
+	if (m_terrainFold > 0) gxvkLog("debug.gxvk.terrainfold: the terrain's shroud pass is folded into its other draws");
+	if (m_skipPass) gxvkLog("debug.gxvk.skippass %d: passes of the terrain are LEFT OUT, the picture is wrong", m_skipPass);
 	if (m_present)
 		gxvkLog("debug.gxvk.present: the eyes are drawn by a display thread; a frame's commands wait for its next eyes unless those were handed over at most %d us before%s",
 		        (int)(m_gateWindow / 1000),
@@ -4572,9 +4619,14 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
                               VkDeviceSize indexOffset, unsigned indexFormat, unsigned first, int baseVertex)
 {
 	GXVkLaps laps(m_detail, m_nsLaps);
+	const int category = s_gxDrawCategory;
+	if (m_skipPass && category == GX_DRAWCAT_TERRAIN && dev->getRenderState(D3DRS_ALPHABLENDENABLE)) {
+		const unsigned src = dev->getRenderState(D3DRS_SRCBLEND);
+		const int pass = src == D3DBLEND_DESTCOLOR ? 1 : src == D3DBLEND_ZERO ? 2 : dev->getRenderState(D3DRS_ZWRITEENABLE) ? 4 : 0;
+		if (m_skipPass & pass) return;
+	}
 	if (m_detail) m_detailDraws++;
 	m_ops.draws++;
-	const int category = s_gxDrawCategory;
 	if (m_last.valid && m_last.device == dev && m_last.stateSerial == dev->drawStateSerial() &&
 	    m_last.generation == m_submitSerial &&
 	    m_last.submission == m_submissionSerial &&
@@ -4640,7 +4692,8 @@ void GXVkPipeline::drawCommon(WebGLDevice *dev, unsigned primType, unsigned prim
 	const uint32_t generation = m_submitSerial, submission = m_submissionSerial;
 
 	gxff::ProgramDesc desc;
-	if (!gxff::describeProgram(dev, fvf, m_shroudFold && m_shroudTexture, &desc, uiPass())) {
+	const bool fold = m_shroudFold && m_shroudTexture && !(category == GX_DRAWCAT_TERRAIN && gxvkMultiplies(dev));
+	if (!gxff::describeProgram(dev, fvf, fold, &desc, uiPass())) {
 		static bool s_warned = false;
 		if (!s_warned) gxvkLog("unsupported FVF 0x%x", fvf);
 		s_warned = true;

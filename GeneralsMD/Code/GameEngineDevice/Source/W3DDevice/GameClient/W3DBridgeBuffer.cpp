@@ -48,6 +48,10 @@
 
 #include "W3DDevice/GameClient/W3DBridgeBuffer.h"
 
+#if defined(__ANDROID__)
+extern "C" int d3d8gles_ShroudFoldActive(); // d3d8gles.h; not on this module's include path
+#endif
+
 #include "W3DDevice/GameClient/W3DAssetManager.h"
 #include <texture.h>
 #include "Common/GlobalData.h"
@@ -1179,8 +1183,17 @@ void W3DBridgeBuffer::drawBridges(CameraClass * camera, Bool wireframe, TextureC
 		//Force a cloud texture projection into stage 1
 		W3DShaderManager::resetShader(W3DShaderManager::ST_CLOUD_TEXTURE);
 
+	// GeneralsX @performance Vulkan 07/12/2026 Where the terrain folds the
+	// shroud into its draws (HeightMap.cpp) the bridges were drawn with it
+	// too, and what shows through them has it already: no pass of their own.
+#if defined(__ANDROID__)
+	const Bool gxShroudFolded = d3d8gles_ShroudFoldActive() != 0;
+#else
+	const Bool gxShroudFolded = FALSE;
+#endif
+
 	//Render shroud pass over all the bridges
-	if (!wireframe && TheTerrainRenderObject->getShroud())
+	if (!wireframe && !gxShroudFolded && TheTerrainRenderObject->getShroud())
 	{
 		//Reset to a known shader.
 		DX8Wrapper::Invalidate_Cached_Render_States();

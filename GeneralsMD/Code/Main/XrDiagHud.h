@@ -6,8 +6,51 @@
 #pragma once
 #include "XrDiagnostics.h"
 
+// GeneralsX @feature Vulkan 07/12/2026 What the kernel's driver says of the
+// GPU (Adreno: /sys/class/kgsl/kgsl-3d0, readable by the app on the Quest 3):
+// its clock, how busy it was, its temperature and the level its clock is
+// limited to for heat (0: not limited). The governor moves the clock between
+// 285 and 690 MHz as it sees fit, so the same frame costs the GPU more or
+// less time from one minute to the next, and what the clock was while the
+// headset was worn cannot be read from outside afterwards. Sampled with every
+// repaint of the readout, logged with every D1 line.
+struct XrDiagGpu {
+	long long clockSum=0,clockMin=0,clockMax=0,busySum=0,busyMax=0,temp=-1000,level=-1;
+	int samples=0,busySamples=0;
+	static bool number(const char *path,long long &value) {
+		FILE *file=fopen(path,"r");
+		if(!file) return false;
+		const bool ok=fscanf(file,"%lld",&value)==1;
+		fclose(file);
+		return ok;
+	}
+	void sample() {
+		long long clock=0,busy=0;
+		if(!number("/sys/class/kgsl/kgsl-3d0/gpuclk",clock)) return;
+		clock/=1000000;
+		if(!samples || clock<clockMin) clockMin=clock;
+		if(!samples || clock>clockMax) clockMax=clock;
+		clockSum+=clock;++samples;
+		if(number("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",busy)) {
+			if(!busySamples || busy>busyMax) busyMax=busy;
+			busySum+=busy;++busySamples;
+		}
+		if(!number("/sys/class/kgsl/kgsl-3d0/temp",temp)) temp=-1000;
+		if(!number("/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel",level)) level=-1;
+	}
+	// D6: clock mean/lowest/highest in MHz since the line before, busy
+	// mean/highest in percent, temperature in degrees, thermal level. What
+	// could not be read is -1.
+	void log() {
+		if(!samples) return;
+		XR_LOG("D6 gpu clock=%lld/%lld/%lldMHz busy=%lld/%lld%% temp=%.1f level=%lld samples=%d",clockSum/samples,clockMin,clockMax,
+			busySamples ? busySum/busySamples:-1,busySamples ? busyMax:-1,temp>-1000 ? double(temp)*1e-3:-1.0,level,samples);
+		clockSum=busySum=0;samples=busySamples=0;
+	}
+};
+
 struct XrDiagHud {
-	XrDiagCanvas canvas;XrDiagPerf perf;XrDiagRuntime runtime;
+	XrDiagCanvas canvas;XrDiagPerf perf;XrDiagRuntime runtime;XrDiagGpu gpu;
 	XrBuildVariant variant=XrBuildVariant::Standard;
 	GLuint texture=0;bool allocated=false,visible=false;
 	XrSurface surface;

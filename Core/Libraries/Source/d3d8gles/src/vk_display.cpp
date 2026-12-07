@@ -58,22 +58,37 @@ static int64_t gxvkNanos()
 // unfinished on the queue. Rule 3 is taken when the game made fewer than 85
 // pictures for 100 refreshes and one frame of eyes in twelve found it in the
 // way (a game that is slow on the CPU alone is in nobody's way). It is given
-// up when the game has kept up, 93 for 100, two counts running: under rule 3
-// the eyes follow a frame's commands at a whole refresh, so what they find
-// says little there. (Every change costs the runtime a moment to follow, and
-// a game that is behind does not keep up for two seconds by chance. Five
-// counts were too many: build 38 was still under rule 3 two seconds into the
-// lighter match's measurement, after the replay had been run forward to it.)
-static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned &calm)
+// up when the game has kept up, 93 for 100, and fewer than one frame of eyes
+// in four found it in the way, `hold` counts running. (Under rule 3 the eyes
+// follow a frame's commands at a whole refresh: finding nothing says little
+// there, but finding the game's commands still unfinished says its frames are
+// longer than a refresh. Measured, build 40: three eyes in four found them in
+// a match whose frames took 13 ms of GPU, none where they took 10.)
+//
+// hold is two counts to begin with. (Every change costs the runtime a moment
+// to follow, and a game that is behind does not keep up for two seconds by
+// chance. Five counts were too many: build 38 was still under rule 3 two
+// seconds into the lighter match's measurement, after the replay had been run
+// forward to it.) It doubles, up to 64, each time rule 3 is taken again
+// within 30 counts of having been given up, and is two again after 120 counts
+// without rule 3: a game that sits at the limit keeps up under rule 3 and
+// falls behind without it, and went from one to the other 34 times in eight
+// minutes of play (build 40), the runtime dropping 5 to 13 frames each time.
+static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsigned busy, GXVkOrder &order)
 {
 	if (!eyes) return isLong;
 	if (!isLong) {
-		calm = 0;
-		return presents * 100 < eyes * 85 && busy * 12 >= eyes;
+		order.calm = 0;
+		if (order.quiet < 1000000) order.quiet++;
+		if (order.quiet > 120 || order.hold < 2) order.hold = 2;
+		if (!(presents * 100 < eyes * 85 && busy * 12 >= eyes)) return false;
+		if (order.quiet <= 30) order.hold = order.hold >= 32 ? 64 : order.hold * 2;
+		return true;
 	}
-	calm = presents * 100 >= eyes * 93 ? calm + 1 : 0;
-	if (calm < 2) return true;
-	calm = 0;
+	order.calm = presents * 100 >= eyes * 93 && busy * 4 < eyes ? order.calm + 1 : 0;
+	if (order.calm < order.hold) return true;
+	order.calm = 0;
+	order.quiet = 0;
 	return false;
 }
 
@@ -371,10 +386,19 @@ void GXVkPipeline::displayPublish(void *payload, void (*release)(void *))
 	publication->serial = ++m_pubSerial;
 	std::lock_guard<std::mutex> hold(m_published);
 	// The oldest may be the one the display thread can take now, the newest
-	// is the one it should end up with: what is in between goes back.
-	if (m_pubPending.size() >= 2) {
+	// is the one it should end up with. What is in between stays as well, as
+	// far as the game's thread can be ahead of the queue: with frames in
+	// flight (debug.gxvk.flights) it has handed over one or two frames whose
+	// commands still wait for the eyes, those go onto the queue one refresh
+	// after the other, and each is then the newest picture the display thread
+	// can take. (Build 40 kept two, and the one in between went back unseen:
+	// of a game held to 56 frames a second the eyes showed 28, of 50 in a
+	// match played, 26.) Beyond that, with nobody taking them (the display
+	// thread is not drawing), the newest but one goes back.
+	if (m_pubPending.size() >= m_flightDepth + 2) {
 		m_pubReturned.push_back(m_pubPending.back());
 		m_pubPending.pop_back();
+		m_pubDropped++;
 	}
 	m_pubPending.push_back(publication);
 }
@@ -807,7 +831,7 @@ bool GXVkPipeline::displaySubmit()
 	bool ok = gxvkOk(vkEndCommandBuffer(frame.cmd), "vkEndCommandBuffer(display)");
 	unsigned held = 0, direct = 0, forced = 0;
 	int changed = 0; // rule 4 took rule 3 (1) or gave it up (-1)
-	unsigned countEyes = 0, countPresents = 0, countBusy = 0;
+	unsigned countEyes = 0, countPresents = 0, countBusy = 0, countHold = 0;
 	{
 		std::lock_guard<std::mutex> hold(m_gate);
 		if (ok) {
@@ -829,12 +853,13 @@ bool GXVkPipeline::displaySubmit()
 			if (m_orderEyes >= 72) {
 				if (m_gateOne >= 4) {
 					const bool before = m_gateLong;
-					m_gateLong = gxvkOrderChoice(before, m_orderEyes, m_orderPresents, m_orderBusy, m_orderCalm);
+					m_gateLong = gxvkOrderChoice(before, m_orderEyes, m_orderPresents, m_orderBusy, m_order);
 					if (m_gateLong != before) {
 						changed = m_gateLong ? 1 : -1;
 						countEyes = m_orderEyes;
 						countPresents = m_orderPresents;
 						countBusy = m_orderBusy;
+						countHold = m_order.hold;
 						m_orderChanges++;
 					}
 				}
@@ -858,9 +883,9 @@ bool GXVkPipeline::displaySubmit()
 	}
 	m_gateTaken.notify_all();
 	if (changed)
-		gxvkLog("display: from here on the game's frames follow the eyes %s (in %u frames of eyes the game handed over %u, and %u found its commands before them)",
+		gxvkLog("display: from here on the game's frames follow the eyes %s (in %u frames of eyes the game handed over %u, and %u found its commands before them; rule 3 is held for %u counts of keeping up)",
 		        changed > 0 ? "right behind them, its frames being longer than a refresh" : "after their frame's end, the game keeping up again",
-		        countEyes, countPresents, countBusy);
+		        countEyes, countPresents, countBusy, countHold);
 	if (!ok) {
 		if (frame.publication) frame.publication->uses--;
 		frame.publication = nullptr;
@@ -1048,14 +1073,21 @@ void GXVkPipeline::displayAfterFrame()
 // (never held), eyes that found more than one submission before them, and
 // the most they found since the last call. Then the rule of the queue that
 // holds now (debug.gxvk.gateone; under rule 4 the one it has taken, 2 or 3),
-// eyes that found commands of the game's unfinished before them, and how
-// often rule 4 has changed its choice.
+// eyes that found commands of the game's unfinished before them, how often
+// rule 4 has changed its choice, for how many counts of keeping up it holds
+// rule 3 now, and how many of the game's pictures went back untaken for want
+// of room (displayPublish).
 void GXVkPipeline::displayGateStats(unsigned *out)
 {
+	{
+		std::lock_guard<std::mutex> hold(m_published);
+		out[10] = m_pubDropped;
+	}
 	std::lock_guard<std::mutex> hold(m_gate);
 	out[6] = m_gateOne < 2 ? (unsigned)(m_gateOne > 0 ? 1 : 0) : gateBehind() ? 3u : 2u;
 	out[7] = m_orderBusyAll;
 	out[8] = m_orderChanges;
+	out[9] = m_gateOne >= 4 ? m_order.hold : 0;
 	out[0] = m_gateHeld;
 	out[1] = m_gateDirect;
 	out[2] = m_gateForced;
@@ -1076,12 +1108,17 @@ extern "C" void gxvk_DisplayAfterFrame(void)
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {
-	for (int i = 0; i < 9; i++) out[i] = 0;
+	for (int i = 0; i < 11; i++) out[i] = 0;
 	if (GXVkPipeline *host = gxvkHost()) host->displayGateStats(out);
 }
-extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *calm)
+extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *state)
 {
-	return gxvkOrderChoice(isLong != 0, eyes, presents, busy, *calm) ? 1 : 0;
+	GXVkOrder order{state[0], state[1], state[2]};
+	const bool taken = gxvkOrderChoice(isLong != 0, eyes, presents, busy, order);
+	state[0] = order.calm;
+	state[1] = order.hold;
+	state[2] = order.quiet;
+	return taken ? 1 : 0;
 }
 extern "C" void gxvk_DisplayIdle(void)
 {

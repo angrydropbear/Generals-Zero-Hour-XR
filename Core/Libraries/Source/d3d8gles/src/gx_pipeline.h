@@ -150,6 +150,10 @@ public:
 	virtual void setShroudTexture(WebGLTexture *tex, const float *worldToUV) = 0;
 	virtual void setShroudFold(bool active) = 0;
 	virtual bool shroudFoldAvailable() = 0;
+	// Whether the terrain may leave out its shroud pass and mark its other
+	// draws to fold instead (setShroudFold; draws that multiply the picture
+	// take no fold).
+	virtual bool terrainShroudFold() = 0;
 
 	// Stereo world pass and the geometry the host adds to it.
 	virtual void configureXRMultiview(void *(*resolver)(const char *)) = 0;

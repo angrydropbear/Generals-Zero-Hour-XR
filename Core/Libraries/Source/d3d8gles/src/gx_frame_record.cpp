@@ -397,6 +397,7 @@ public:
 		m_real->setShroudFold(active);
 	}
 	bool shroudFoldAvailable() override { return m_real->shroudFoldAvailable(); }
+	bool terrainShroudFold() override { return m_real->terrainShroudFold(); }
 
 	void configureXRMultiview(void *(*resolver)(const char *)) override { m_real->configureXRMultiview(resolver); }
 	bool beginXRStereo(int width, int height, const float *left, const float *right, const float *board, float aspect,

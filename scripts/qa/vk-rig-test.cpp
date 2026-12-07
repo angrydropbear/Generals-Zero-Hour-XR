@@ -1008,6 +1008,65 @@ static void caseShroud(IDirect3DDevice8 *dev)
 	expectPixelNear(frame, n, 240, 112, 0x00000080, 1); // u .25, v .75: black, alpha still the vertex's
 	expectPixelNear(frame, n, 400, 112, 0x10304080, 1); // u .75, v .75: quarter grey
 	expectPixelNear(frame, n, 240, 270, 0x40C0FF80, 1); // not folded
+
+	// The terrain's way (debug.gxvk.terrainfold): everything it draws is
+	// marked for folding, what blends over the picture too, and a draw that
+	// multiplies the picture takes no fold, the picture having the shroud in
+	// it already. One quad three times: opaque, blended at half over it, then
+	// the picture multiplied by half grey. The pixels are those of the
+	// original's order, the shroud multiplied over the finished picture last.
+	shroud = makeTexture(dev, 2, 2, 1, D3DFMT_A8R8G8B8, texels, sizeof(texels));
+	beginFrame(dev, 0xFF000000);
+	world._42 = 0.0f;
+	dev->SetTransform(D3DTS_VIEW, &view);
+	dev->SetTransform(D3DTS_PROJECTION, &proj);
+	dev->SetTransform(D3DTS_WORLD, &world);
+	dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	dev->SetTexture(0, nullptr);
+	dev->SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	const auto tinted = [&](D3DCOLOR color) {
+		const WorldVertex v[4] = {{-1, 1, 0, color}, {1, 1, 0, color}, {-1, 0, 0, color}, {1, 0, 0, color}};
+		dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(WorldVertex));
+	};
+	d3d8gles_SetShroudTexture(shroud, worldToUV);
+	const int categoryBefore = d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_TERRAIN);
+	d3d8gles_SetShroudFold(1);
+	check(d3d8gles_ShroudFoldActive() != 0, "%s: the draws are marked", "shroud-terrain");
+	tinted(0xFF40C0FF);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	tinted(0x80FF0000);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+	tinted(0xFF808080);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+	tinted(0xFFFFFFFF); // times white: nothing, unless the shroud were folded into it
+	d3d8gles_SetShroudFold(0);
+	d3d8gles_SetDrawCategory(categoryBefore);
+	check(d3d8gles_ShroudFoldActive() == 0, "%s: the mark is taken back", "shroud-terrain");
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+	dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+	dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+	const Frame folded = endFrame(dev, "shroud-terrain");
+	d3d8gles_SetShroudTexture(nullptr, nullptr);
+	if (shroud) shroud->Release();
+	// Unshrouded the picture is (40C0FF under half of FF0000) times a half:
+	// 503040, with an alpha of three quarters. The shroud's texel times that:
+	expectPixelNear(folded, "shroud-terrain", 400, 157, 0x503040BF, 2); // white
+	expectPixelNear(folded, "shroud-terrain", 240, 157, 0x281820BF, 2); // half grey
+	expectPixelNear(folded, "shroud-terrain", 400, 112, 0x140C10BF, 2); // quarter grey
+	expectPixelNear(folded, "shroud-terrain", 240, 112, 0x000000BF, 2); // black
 }
 
 // The XR frame split: the world as it was before the UI, the UI alone on a
@@ -2746,17 +2805,42 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 	};
 	// The choice between the two orders of the queue (debug.gxvk.gateone 4).
 	{
-		unsigned calm = 0;
-		check(gxvk_TestOrderChoice(0, 72, 45, 30, &calm) == 1, "%s: a game behind the refresh and in the eyes' way: its frames go right behind the eyes", n);
-		check(gxvk_TestOrderChoice(0, 72, 71, 30, &calm) == 0, "%s: a game that keeps up stays after the frame's end", n);
-		check(gxvk_TestOrderChoice(0, 72, 45, 5, &calm) == 0, "%s: a game that is slow but not in the eyes' way stays after the frame's end", n);
-		check(gxvk_TestOrderChoice(0, 72, 61, 6, &calm) == 1 && gxvk_TestOrderChoice(0, 72, 62, 6, &calm) == 0,
+		unsigned s[3] = {0, 2, 1000}; // counts of keeping up, how many end rule 3, counts since it ended
+		check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1 && s[1] == 2, "%s: a game behind the refresh and in the eyes' way: its frames go right behind the eyes", n);
+		check(gxvk_TestOrderChoice(0, 72, 71, 30, s) == 0, "%s: a game that keeps up stays after the frame's end", n);
+		check(gxvk_TestOrderChoice(0, 72, 45, 5, s) == 0, "%s: a game that is slow but not in the eyes' way stays after the frame's end", n);
+		s[2] = 1000;
+		check(gxvk_TestOrderChoice(0, 72, 61, 6, s) == 1 && gxvk_TestOrderChoice(0, 72, 62, 6, s) == 0,
 		      "%s: the limit is 85 pictures for 100 refreshes", n);
-		check(gxvk_TestOrderChoice(0, 0, 0, 0, &calm) == 0 && gxvk_TestOrderChoice(1, 0, 0, 0, &calm) == 1, "%s: a count of nothing changes nothing", n);
-		check(gxvk_TestOrderChoice(1, 72, 71, 0, &calm) == 1 && calm == 1, "%s: one count of keeping up does not end it", n);
-		check(gxvk_TestOrderChoice(1, 72, 60, 0, &calm) == 1 && calm == 0, "%s: a slow count between starts the two again", n);
-		check(gxvk_TestOrderChoice(1, 72, 67, 0, &calm) == 1 && gxvk_TestOrderChoice(1, 72, 67, 0, &calm) == 0 && calm == 0,
+		check(gxvk_TestOrderChoice(0, 0, 0, 0, s) == 0 && gxvk_TestOrderChoice(1, 0, 0, 0, s) == 1, "%s: a count of nothing changes nothing", n);
+		s[0] = 0, s[1] = 2, s[2] = 1000;
+		check(gxvk_TestOrderChoice(1, 72, 71, 0, s) == 1 && s[0] == 1, "%s: one count of keeping up does not end it", n);
+		check(gxvk_TestOrderChoice(1, 72, 60, 0, s) == 1 && s[0] == 0, "%s: a slow count between starts the two again", n);
+		check(gxvk_TestOrderChoice(1, 72, 68, 43, s) == 1 && s[0] == 0,
+		      "%s: a game that keeps up with its commands before most of the eyes has not kept up", n);
+		check(gxvk_TestOrderChoice(1, 72, 67, 17, s) == 1 && gxvk_TestOrderChoice(1, 72, 67, 17, s) == 0 && s[0] == 0 && s[2] == 0,
 		      "%s: two counts of keeping up running end it", n);
+		// A game at the limit: behind again a few counts after rule 3 ended.
+		// Each time rule 3 is held for twice as many counts, 64 at most.
+		unsigned held[7] = {};
+		for (int round = 0; round < 7; round++) {
+			gxvk_TestOrderChoice(0, 72, 70, 30, s);
+			check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1, "%s: round %d, behind again", n, round);
+			held[round] = s[1];
+			unsigned counts = 0;
+			while (gxvk_TestOrderChoice(1, 72, 70, 0, s) == 1 && counts < 1000) counts++;
+			check(counts + 1 == held[round], "%s: round %d, rule 3 held for %u counts of keeping up (%u)", n, round, held[round], counts + 1);
+		}
+		check(held[0] == 4 && held[1] == 8 && held[2] == 16 && held[3] == 32 && held[4] == 64 && held[6] == 64,
+		      "%s: a game at the limit holds rule 3 for 4, 8, 16, 32, 64, 64 counts (%u %u %u %u %u %u %u)", n, held[0], held[1], held[2],
+		      held[3], held[4], held[5], held[6]);
+		// Between 31 and 120 counts of quiet the hold stays; after more it is two again.
+		for (int i = 0; i < 40; i++) gxvk_TestOrderChoice(0, 72, 71, 0, s);
+		check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1 && s[1] == 64, "%s: behind again after 40 quiet counts: held as long as before", n);
+		s[0] = 0, s[2] = 0;
+		for (int i = 0; i < 130; i++) gxvk_TestOrderChoice(0, 72, 71, 0, s);
+		check(s[1] == 2, "%s: after 130 quiet counts the hold is two again (%u)", n, s[1]);
+		check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1 && s[1] == 2, "%s: behind again after 130 quiet counts: held for two", n);
 	}
 	// One frame on a thread of its own, which then rests.
 	const auto show = [&](const float *reaim, unsigned *serial) {

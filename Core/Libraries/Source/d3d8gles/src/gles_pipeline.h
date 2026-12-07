@@ -123,6 +123,7 @@ public:
 	void setShroudTexture(WebGLTexture *tex,const float *worldToUV);
 	void setShroudFold(bool active) {m_shroudFoldActive=active;}
 	bool shroudFoldAvailable();
+	bool terrainShroudFold() {return false;} // the Vulkan renderer's (vk_pipeline.cpp)
 	unsigned xrOrdinarySkipped() const {return m_xrElision.publishedSkipped;}
 	bool beginXRUI(bool elideWorldCopy=false);
 	bool xrSplitReady() const { return m_xrSplitReady; }

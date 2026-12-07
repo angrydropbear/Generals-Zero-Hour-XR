@@ -132,6 +132,13 @@ extern "C" void d3d8gles_RequireXRFullWorld();
 extern "C" void d3d8gles_SetShroudTexture(IDirect3DBaseTexture8 *texture,const float *worldToUV);
 extern "C" int d3d8gles_ShroudFoldAvailable();
 extern "C" void d3d8gles_SetShroudFold(int active);
+// GeneralsX @performance Vulkan 07/12/2026 Whether the terrain is to leave out
+// its shroud pass and mark its other draws with SetShroudFold instead (the
+// Vulkan renderer with debug.gxvk.terrainfold, and a shroud texture set).
+// ShroudFoldActive: whether the draws being made now are marked: the bridges,
+// drawn in the middle of the terrain, leave out their own shroud pass then.
+extern "C" int d3d8gles_TerrainShroudFold();
+extern "C" int d3d8gles_ShroudFoldActive();
 extern "C" unsigned d3d8gles_XROrdinarySkipped();
 // GeneralsX @feature Hands 03/12/2026 Draw calls issued since start (running total).
 extern "C" unsigned long long d3d8gles_DrawTotal();

@@ -2280,7 +2280,10 @@ extern "C" void d3d8gles_SetShroudTexture(IDirect3DBaseTexture8 *texture,const f
 	GXPipeline::get()->setShroudTexture(tex,worldToUV);
 }
 extern "C" int d3d8gles_ShroudFoldAvailable() {return GXPipeline::get()->shroudFoldAvailable() ? 1:0;}
-extern "C" void d3d8gles_SetShroudFold(int active) {GXPipeline::get()->setShroudFold(active!=0);}
+static int s_gxShroudFoldActive = 0;
+extern "C" void d3d8gles_SetShroudFold(int active) {s_gxShroudFoldActive = active!=0; GXPipeline::get()->setShroudFold(active!=0);}
+extern "C" int d3d8gles_ShroudFoldActive() {return s_gxShroudFoldActive;}
+extern "C" int d3d8gles_TerrainShroudFold() {return GXPipeline::get()->terrainShroudFold() ? 1:0;}
 extern "C" unsigned d3d8gles_XROrdinarySkipped() {return GXPipeline::get()->xrOrdinarySkipped();}
 extern "C" bool d3d8gles_BeginXRUI(bool elideWorldCopy) { return GXPipeline::get()->beginXRUI(elideWorldCopy); }
 extern "C" bool d3d8gles_XRSplitReady() { return GXPipeline::get()->xrSplitReady(); }
