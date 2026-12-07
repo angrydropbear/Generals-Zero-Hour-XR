@@ -2842,6 +2842,15 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 		check(s[1] == 2, "%s: after 130 quiet counts the hold is two again (%u)", n, s[1]);
 		check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1 && s[1] == 2, "%s: behind again after 130 quiet counts: held for two", n);
 	}
+	// The window after the eyes under rule 3 (debug.gxvk.gatewide 2): wide only
+	// while the game's thread waits for the GPU at its frame boundaries.
+	{
+		check(gxvk_TestWindowChoice(0, 0) == 0, "%s: a count that took no time: the window is not the wide one", n);
+		check(gxvk_TestWindowChoice(1000000, 500000) == 1, "%s: a game waiting for the GPU half the time: the wide window", n);
+		check(gxvk_TestWindowChoice(1000000, 18000) == 0, "%s: a game held up by its CPU (2%% of the time waiting, the heavy match): not the wide window", n);
+		check(gxvk_TestWindowChoice(1000000, 0) == 0, "%s: a game that never waits: not the wide window", n);
+		check(gxvk_TestWindowChoice(1000000, 200000) == 1 && gxvk_TestWindowChoice(1000000, 199999) == 0, "%s: the limit is a fifth of the time", n);
+	}
 	// One frame on a thread of its own, which then rests.
 	const auto show = [&](const float *reaim, unsigned *serial) {
 		bool shown = false;

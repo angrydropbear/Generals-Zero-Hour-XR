@@ -1668,12 +1668,45 @@ private:
 	// with 11 ms: 10 dropped. So 11 ms: while rule 3 holds, a frame goes onto
 	// the queue whenever the GPU is free of the game's commands, but for the
 	// last 3 ms before the next eyes.
+	// Build 41 had it so, measured in 30 s: with frames of 12 ms on the GPU and
+	// the game waiting for the GPU, 63.3 pictures a second and no frame dropped
+	// by the runtime, against 57.1 and none with 4 ms. In the heavy match, the
+	// game held up by its own CPU at 21 ms a frame and its frames taking 9.4 ms
+	// on the GPU: 46.4 pictures and 11 dropped, against 46.7 and 2 with 4 ms
+	// (build 40: 10 with 11 ms, 5 and 7 with 4 ms). In the lighter match, the
+	// game at 72 a second, its frames 9.2 ms on the GPU, rule 3 still held from
+	// the run-in: the runtime dropped 2 to 5 frames every second for 22 s, and
+	// 280 to 315 frames of eyes in 360 found the game's commands unfinished, so
+	// rule 4 never saw the game keeping up and never gave rule 3 up (build 40,
+	// with 4 ms: no drops, rule 3 given up after two counts). So the wide window
+	// pays only where the game waits for the GPU, and costs drops elsewhere.
+	// The rule now (debug.gxvk.gatewide, m_gateWideMode): it is the window
+	// under rule 3 only while the game's thread waits for the GPU, which is
+	// taken from the last count of 72 frames of eyes: the thread spent at least
+	// a fifth of the count's time at its frame boundaries waiting for an older
+	// generation to finish (m_boundaryWaitNs, gxvkWindowChoice); and never with
+	// one generation in flight (m_flightDepth 1), where the wait may be for a
+	// frame the gate itself still holds back for the eyes.
+	// 0: never, the window is m_gateWindow. 1: always (as build 41). 2 (as it
+	// is unless set): while m_gateWide.
 	int64_t m_gateWindowLong = 11000000;
+	int m_gateWideMode = 2;
+	bool m_gateWide = false; // the last count found the game's thread waiting for the GPU
 	bool gateBehind() const { return m_gateOne == 3 || (m_gateOne >= 4 && m_gateLong); }
-	int64_t gateWindow() const { return gateBehind() && m_gateWindow > 0 ? m_gateWindowLong : m_gateWindow; }
+	int64_t gateWindow() const
+	{
+		return gateBehind() && m_gateWindow > 0 && (m_gateWideMode == 1 || (m_gateWideMode == 2 && m_gateWide)) ? m_gateWindowLong : m_gateWindow;
+	}
 	// What rule 4 goes by, counted over 72 frames of eyes at a time: the game's
-	// Presents, and the eyes that found commands of the game's unfinished.
+	// Presents, and the eyes that found commands of the game's unfinished. And
+	// what the window under rule 3 goes by: when the count began (steady
+	// clock, ns; 0 before the first), and the game's thread's waits at its
+	// frame boundaries, added by that thread without a lock (nextGeneration)
+	// and taken by the count, then kept in m_boundaryWaitAllNs (m_gate held).
 	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0;
+	int64_t m_orderSince = 0;
+	std::atomic<int64_t> m_boundaryWaitNs{0};
+	int64_t m_boundaryWaitAllNs = 0;
 	GXVkOrder m_order;
 	unsigned m_pubDropped = 0; // publications that went back untaken for want of room (m_published is held)
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
@@ -2014,6 +2047,7 @@ bool GXVkPipeline::createDevice()
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
 	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 11000) * 1000;
+	m_gateWideMode = std::min(2, std::max(0, gxvkSetting("debug.gxvk.gatewide", "GXVK_GATEWIDE", 2)));
 	m_terrainFold = gxvkSetting("debug.gxvk.terrainfold", "GXVK_TERRAINFOLD");
 	m_skipPass = gxvkSetting("debug.gxvk.skippass", "GXVK_SKIPPASS");
 	if (m_terrainFold > 0) gxvkLog("debug.gxvk.terrainfold: the terrain's shroud pass is folded into its other draws");
@@ -2025,6 +2059,10 @@ bool GXVkPipeline::createDevice()
 		        m_gateOne == 3 ? "; right behind the eyes, and only when the GPU has finished the game's commands before them" :
 		        m_gateOne == 2 ? "; after the end of the eyes' frame, and only when the GPU has finished the game's commands before them" :
 		        m_gateOne ? "; one frame's commands at most between two frames of eyes" : "");
+	if (m_present && m_gateOne >= 3 && m_gateWindow > 0)
+		gxvkLog("debug.gxvk.gatelong %d, debug.gxvk.gatewide %d: right behind the eyes the window is %d us %s",
+		        (int)(m_gateWindowLong / 1000), m_gateWideMode, (int)(m_gateWindowLong / 1000),
+		        m_gateWideMode == 1 ? "always" : m_gateWideMode == 2 ? "while the game's thread waits for the GPU at its frame boundaries, otherwise as above" : "never, it is as above");
 	m_deviceReady = true;
 	return true;
 }
@@ -2491,12 +2529,18 @@ bool GXVkPipeline::waitForGpu()
 // the oldest before it is waited for if there is no room for one more (it has
 // nearly always finished), which frees the part of the streaming buffer the
 // new generation will fill. Nothing may be recorded and not yet handed over
-// when this is called.
+// when this is called. In display mode the time the wait takes is added to
+// m_boundaryWaitNs: what the window after the eyes under rule 3 goes by.
+static int64_t gxvkNanos(); // vk_display.cpp
 void GXVkPipeline::nextGeneration()
 {
 	m_settleDue = false;
 	m_hostEyesInFlight = 0;
-	while (m_flights.size() >= m_flightDepth) finishOldest();
+	if (m_flights.size() >= m_flightDepth) {
+		const int64_t began = m_present ? gxvkNanos() : 0;
+		while (m_flights.size() >= m_flightDepth) finishOldest();
+		if (m_present) m_boundaryWaitNs.fetch_add(gxvkNanos() - began);
+	}
 	Flight ended;
 	ended.serial = m_submitSerial;
 	ended.submissions.swap(m_inFlight);
