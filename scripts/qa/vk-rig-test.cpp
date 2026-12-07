@@ -2639,8 +2639,9 @@ static Frame captureDisplayEye(const char *name)
 }
 
 // One frame of the display thread's: the newest publication, its draws made
-// as they were kept; the world picture re-aimed if a matrix is given.
-static bool displayFrame(unsigned *serial, const float *reaim)
+// as they were kept; the world picture re-aimed if a matrix is given. after:
+// gxvk_DisplayAfterFrame as well (else the caller calls it).
+static bool displayFrame(unsigned *serial, const float *reaim, bool after = true)
 {
 	const XrVkList *list = (const XrVkList *)gxvk_DisplayAcquire(serial);
 	if (!list) return false;
@@ -2658,7 +2659,7 @@ static bool displayFrame(unsigned *serial, const float *reaim)
 	}
 	gxvk_DisplayEndEye();
 	const bool handed = gxvk_DisplaySubmit();
-	gxvk_DisplayAfterFrame(); // (the rig has no runtime whose frame would end in between)
+	if (after) gxvk_DisplayAfterFrame(); // (the rig has no runtime whose frame would end in between)
 	return handed && eye;
 }
 
@@ -2853,7 +2854,7 @@ static void caseTrace()
 	      presents, publications);
 	check(bench == 2, "%s: the window opened and closed (%d)", n, bench);
 	check(backwards == 0, "%s: the time column never goes back (%d times it did)", n, backwards);
-	unsigned counts[9];
+	unsigned counts[10];
 	gxvk_TestWarm(counts, 0);
 	check(counts[6] ? warm > 0 : warm == 0, "%s: warm work on the queue %d times (debug.gxvk.warm %u)", n, warm, counts[6]);
 }
@@ -3110,7 +3111,7 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 		};
 		const int target = setting("GXVK_WARM", 0, 0, 12000), after = setting("GXVK_WARMAFTER", 2, 1, 72),
 		          most = setting("GXVK_WARMMOST", 72, 1, 7200);
-		unsigned counts[9];
+		unsigned counts[10];
 		gxvk_TestWarm(counts, 0);
 		check(counts[6] == (unsigned)target, "%s: the setting is %u (GXVK_WARM asks for %d)", w, counts[6], target);
 		const unsigned before = counts[0]; // (frames of eyes with the game slower than them above may have had some)
@@ -3175,6 +3176,99 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 			check(counts[0] - before == (unsigned)(first + most), "%s: %u handed over here (%d)", w, counts[0] - before, first + most);
 			printf("warm: %u handed over, %u us measured on the GPU in all (mean %u us, target %d), the last with %u blits, the next with %u\n",
 			       counts[0], counts[1], counts[0] ? counts[1] / counts[0] : 0, target, counts[2], counts[8]);
+		}
+
+		// A Present the game hands over in the window after eyes that had warm
+		// work behind them, with the GPU otherwise free: it waits for the next
+		// eyes, and those have no warm work behind them. Whether the warm work
+		// is still on the GPU then is a race on a desktop GPU; the rig says it
+		// is (gxvk_TestWarmBusy), which only counts with warm work on. Off, a
+		// Present in the same place is taken as it always was: straight on,
+		// but with a window of 0 (GXVK_GATE=0), which parks every Present. The
+		// warm work plays a part only under rules 2 to 4 (GXVK_GATEONE) and
+		// with a window.
+		const int gateOne = setting("GXVK_GATEONE", 4, -1000000, 1000000), window = setting("GXVK_GATE", 4000, -1000000, 1000000);
+		const bool waits = target && gateOne >= 2 && window > 0, straight = !waits && window != 0;
+		present(102);
+		frames(after); // warm work from the last of these on, with it on
+		unsigned gate[17], gateBefore[17], warmBefore[10];
+		bool caught = false;
+		int attempts = 0;
+		for (; attempts < 8 && !caught; attempts++) {
+			keepWorld(); // something to draw from after the rest
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			gxvk_TestWarm(warmBefore, 0);
+			gxvk_DisplayGateStats(gateBefore);
+			gxvk_TestWarmBusy(1);
+			std::atomic<bool> handed{false};
+			std::thread eyes([&] {
+				unsigned shown = 0;
+				displayFrame(&shown, nullptr, false);
+				handed = true;
+				gxvk_DisplayAfterFrame(); // the window after the eyes: the Present comes in it
+			});
+			while (!handed.load()) std::this_thread::yield();
+			displayBoardFrame(dev, eyeA, eyeB, 103 + attempts);
+			eyes.join();
+			gxvk_TestWarm(counts, 0);
+			gxvk_DisplayGateStats(gate);
+			gxvk_TestWarmBusy(0);
+			const bool waited = counts[9] == warmBefore[9] + 1, direct = gate[1] == gateBefore[1] + 1;
+			const unsigned eyesBefore = counts[3], warmSent = counts[0];
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			// The next frame of eyes, and rest.
+			std::thread([&] {
+				unsigned shown = 0;
+				displayFrame(&shown, nullptr);
+				gxvk_TestWarm(counts, 1);
+				gxvk_DisplayRest();
+			}).join();
+			if (waits) {
+				if (!waited) continue; // it came outside the window, or before the eyes' frame ended: again
+				caught = true;
+				check(gate[0] == gateBefore[0] + 1 && gate[1] == gateBefore[1] && eyesBefore != 0,
+				      "%s: a Present handed over while warm work is on the GPU is parked (held %u, straight on %u, %u frames of eyes since the last Present)",
+				      w, gate[0] - gateBefore[0], gate[1] - gateBefore[1], eyesBefore);
+				check(gate[16] == gateBefore[16] + 1, "%s: the report counts it (%u)", w, gate[16] - gateBefore[16]);
+				check(counts[3] == 0, "%s: it went onto the queue with the next frame of eyes (%u frames of eyes since)", w, counts[3]);
+				check(counts[0] == warmSent, "%s: and no warm work went behind those eyes (%u)", w, counts[0] - warmSent);
+			} else if (straight) {
+				if (!direct) continue;
+				caught = true;
+				check(!waited && (target || (counts[9] == 0 && gate[16] == 0)), "%s: no Present waited for warm work (%u in all)", w, counts[9]);
+			} else {
+				caught = true;
+				check(gate[0] == gateBefore[0] + 1 && !waited, "%s: with a window of 0 the Present is parked as ever, not for warm work (held %u)", w,
+				      gate[0] - gateBefore[0]);
+			}
+		}
+		check(caught, waits ? "%s: a Present was caught waiting for warm work (%d tries)" : "%s: a Present in the window after the eyes went straight on (%d tries)",
+		      w, attempts);
+		printf("warm: the Present %s after %d tries\n", caught ? "was seen" : "was NOT seen", attempts);
+
+		// How the blits follow what was measured (gxvkWarmStep): an eighth at
+		// most a step between half and twice the time asked for, double below,
+		// half above, 1 to 512.
+		check(gxvk_TestWarmStep(100, 8000, 3000) == 200 && gxvk_TestWarmStep(100, 8000, 3999) == 200 && gxvk_TestWarmStep(100, 8000, 0) == 200,
+		      "%s: under half the time: twice as many", w);
+		check(gxvk_TestWarmStep(100, 8000, 4000) == 113 && gxvk_TestWarmStep(100, 8000, 7000) == 113 && gxvk_TestWarmStep(100, 8000, 7800) == 103,
+		      "%s: from half the time: an eighth more at most (%d %d %d)", w, gxvk_TestWarmStep(100, 8000, 4000), gxvk_TestWarmStep(100, 8000, 7000),
+		      gxvk_TestWarmStep(100, 8000, 7800));
+		check(gxvk_TestWarmStep(100, 8000, 8000) == 100 && gxvk_TestWarmStep(100, 8000, 9000) == 89 && gxvk_TestWarmStep(100, 8000, 16000) == 88,
+		      "%s: up to twice the time: an eighth fewer at most (%d %d)", w, gxvk_TestWarmStep(100, 8000, 9000), gxvk_TestWarmStep(100, 8000, 16000));
+		check(gxvk_TestWarmStep(100, 8000, 16001) == 50 && gxvk_TestWarmStep(100, 8000, 90000) == 50, "%s: over twice the time: half as many", w);
+		check(gxvk_TestWarmStep(400, 8000, 1000) == 512 && gxvk_TestWarmStep(1, 8000, 50000) == 1, "%s: never more than 512 or fewer than 1", w);
+		{
+			// The measurements of build 44 one after the other: the blits stay
+			// near where they began (they went 126, 189, 148, 181, 185).
+			const long long took[5] = {8765, 5338, 10209, 6559, 7822};
+			int blits = 126, low = blits, high = blits;
+			for (const long long micros : took) {
+				blits = gxvk_TestWarmStep(blits, 8000, micros);
+				low = std::min(low, blits);
+				high = std::max(high, blits);
+			}
+			check(low >= 110 && high <= 142, "%s: noisy measurements move the blits little (%d to %d, from 126)", w, low, high);
 		}
 	}
 	caseTrace();

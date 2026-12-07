@@ -68,7 +68,7 @@ struct XrDisplayThread {
 	bool wait=false;
 	double gpuSum=0,gpuWorst=0;unsigned gpuCount=0,gpuOver5=0,gpuOver9=0,gpuMissed=0;
 	unsigned gate[5]={};
-	unsigned gateBusy=0,gateWaited=0,gateWarm=0,gateWarmMicros=0;
+	unsigned gateBusy=0,gateWaited=0,gateWarm=0,gateWarmMicros=0,gateWarmWaited=0;
 	// debug.gxvk.trace (gxvk_host.h): the frames' events are recorded; and
 	// what gxvk_DisplayWaitEyes measured for the eyes of this refresh, for
 	// their EYES_DONE at the next wake-up (-1: not called, -2: in vain).

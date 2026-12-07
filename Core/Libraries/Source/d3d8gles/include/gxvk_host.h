@@ -153,9 +153,9 @@ bool gxvk_DisplaySubmit(void);
 void gxvk_DisplayRest(void);
 // Measurements. WaitEyes: waits, `microseconds` at most, for the eyes handed
 // over last to come off the GPU; returns the microseconds from handing over
-// to then, -1 if they are still there, -2 if there are none. GateStats: sixteen
-// counts (vk_display.cpp, displayGateStats; the thirteenth is in milliseconds,
-// the last three are the warm work's, debug.gxvk.warm).
+// to then, -1 if they are still there, -2 if there are none. GateStats:
+// seventeen counts (vk_display.cpp, displayGateStats; the thirteenth is in
+// milliseconds, the last four are the warm work's, debug.gxvk.warm).
 int gxvk_DisplayWaitEyes(int microseconds);
 // After a frame's end (xrEndFrame), before the wait for the next, every time
 // gxvk_DisplaySubmit was called: only now does anything of the game's follow
@@ -176,14 +176,22 @@ int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned 
 // and how much of that the game's thread waited for the GPU at its frame
 // boundaries, both in microseconds.
 int gxvk_TestWindowChoice(long long elapsedMicros, long long waitedMicros);
-// The rig: the warm work's counts (debug.gxvk.warm), nine of them: handed
+// The rig: the warm work's counts (debug.gxvk.warm), ten of them: handed
 // over, microseconds measured on the GPU in all, blits of the last one, frames
 // of eyes since the game's last Present went onto the queue, warm work handed
 // over since then, refreshes without it for want of a free slot, the setting,
-// 1 if its objects exist, blits for the next one. wait: everything the
-// display thread handed over is waited for first. The display thread's
-// thread, or while it rests.
+// 1 if its objects exist, blits for the next one, Presents that waited for
+// warm work to finish. wait: everything the display thread handed over is
+// waited for first. The display thread's thread, or while it rests.
 void gxvk_TestWarm(unsigned *out, int wait);
+// The rig: while busy is 1, warm work counts as still on the GPU wherever a
+// Present of the game's would go onto the queue (vk_display.cpp,
+// displayWarmIdle). Only with debug.gxvk.warm set is that asked at all.
+void gxvk_TestWarmBusy(int busy);
+// The rig: the blits of the next warm command buffer, from those of one the
+// GPU has finished, the time asked for and the time it took (microseconds;
+// vk_display.cpp, gxvkWarmStep).
+int gxvk_TestWarmStep(int blits, int target, long long micros);
 // A refresh of the display thread's without eyes: what the game's thread
 // left waiting for the eyes goes onto the queue now.
 void gxvk_DisplayIdle(void);
@@ -208,7 +216,8 @@ void gxvk_DisplayForgetImages(void);
 #define GXVK_TRACE_END 4u         // display thread, xrEndFrame returned: eyes shown, a picture not shown before, 0
 #define GXVK_TRACE_EYES_DONE 5u   // display thread, at the wake-up after eyes: 1 if they were off the GPU by then, their EYES_SENT
                                   // time, microseconds gxvk_DisplayWaitEyes measured (-1 not used, -2 it waited in vain)
-#define GXVK_TRACE_PRESENT_IN 6u  // game's thread, a Present handed over: its serial, 1 parked / 0 straight on, ns since the eyes went on
+#define GXVK_TRACE_PRESENT_IN 6u  // game's thread, a Present handed over: its serial, 1 parked / 0 straight on / 2 parked only
+                                  // because warm work was still on the GPU (debug.gxvk.warm), ns since the eyes went on
 #define GXVK_TRACE_PRESENT_ON 7u  // a parked Present onto the queue: its serial, why (0 behind the eyes, 1 the display thread's
                                   // watch after the frame's end, 2 sent after waiting in vain, 3 a refresh without eyes or at rest)
 #define GXVK_TRACE_GAME_DONE 8u   // the backend learnt that the GPU finished the game's commands: 0 by a look (it finished

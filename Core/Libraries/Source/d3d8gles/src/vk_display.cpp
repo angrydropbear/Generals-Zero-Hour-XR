@@ -113,6 +113,24 @@ static bool gxvkWindowChoice(int64_t elapsedNs, int64_t waitedNs)
 	return elapsedNs > 0 && waitedNs * 5 >= elapsedNs;
 }
 
+// The blits of the next warm command buffer (debug.gxvk.warm), from those of
+// one the GPU has finished and the microseconds it measured. What is measured
+// is the time between its two timestamps, which takes in whatever else had
+// the GPU meanwhile (the system's compositor, each refresh): one measurement
+// is a few milliseconds off either way (build 44: 8765, 5338, 10209, 6559 and
+// 7822 us in a row for 8000, the blits following them up and down). So a
+// step is an eighth at most, but for one that took less than half the time
+// asked for (the start, or the clock having changed a lot), which may double,
+// and one that took more than twice it, which halves.
+static int gxvkWarmStep(int blits, int target, int64_t micros)
+{
+	double factor = micros > 0 ? (double)target / (double)micros : 2.0;
+	if (micros * 2 < target) factor = std::min(2.0, factor);
+	else if (micros > 2 * (int64_t)target) factor = 0.5;
+	else factor = std::min(1.125, std::max(0.875, factor));
+	return std::min(512, std::max(1, (int)((double)blits * factor + 0.5)));
+}
+
 // ---------------------------------------------------------------------------
 // The game's thread: the queue
 // ---------------------------------------------------------------------------
@@ -153,6 +171,17 @@ bool GXVkPipeline::displayGpuIdle(uint32_t thread)
 	return true;
 }
 
+// m_gate is held. Whether the warm work handed over last has finished (or
+// there is none); a fence found signalled is forgotten.
+bool GXVkPipeline::displayWarmIdle()
+{
+	if (m_warmTestBusy.load()) return false;
+	if (m_warmFence == VK_NULL_HANDLE) return true;
+	if (vkGetFenceStatus(m_device, m_warmFence) != VK_SUCCESS) return false;
+	m_warmFence = VK_NULL_HANDLE;
+	return true;
+}
+
 // The game's thread, before it resets fences it has waited for.
 void GXVkPipeline::displayForget(const std::vector<VkFence> &fences)
 {
@@ -177,8 +206,10 @@ void GXVkPipeline::displayFlushParked(bool all, int why, uint32_t thread)
 	if (!all && m_gateOne >= 2) {
 		// What is not a frame's end waited only for the eyes' frame to end.
 		// Then one Present with what follows it, and that only with the GPU
-		// free of the game's commands.
-		const bool idle = displayGpuIdle(thread);
+		// free of the game's commands; and, but right behind the eyes, free of
+		// warm work as well (a Present that waits for it goes on at the next
+		// eyes' frame end, or as soon as it has finished).
+		const bool idle = displayGpuIdle(thread) && (m_warm <= 0 || why == 0 || displayWarmIdle());
 		size_t sent = 0;
 		while (sent < m_parked.size() && !m_parked[sent].present) send(m_parked[sent++]);
 		if (idle && sent < m_parked.size()) {
@@ -212,16 +243,20 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 		m_gateForced++;
 	}
 	// Behind something that waits, everything waits: the order is the game's.
-	bool park = !m_parked.empty();
+	bool park = !m_parked.empty(), warm = false;
 	const int64_t since = now - m_lastComposite;
 	if (!park && m_gateShut && since < 30000000) {
 		park = true; // whatever it is: the eyes' frame has not ended
 	} else if (!park && m_gatePresent && m_gateWindow >= 0) {
 		if (since >= 30000000) park = false; // the display thread is not drawing
-		else if (m_gateOne >= 2) park = since > gateWindow() || !displayGpuIdle(0);
-		else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
+		else if (m_gateOne >= 2) {
+			park = since > gateWindow() || !displayGpuIdle(0);
+			// Nor behind warm work still on the GPU: the frame would start late.
+			if (!park && m_warm > 0 && !displayWarmIdle()) park = warm = true;
+		} else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
 	}
-	if (sent.present) trace(GXVK_TRACE_PRESENT_IN, 0, (int64_t)sent.serial, park ? 1 : 0, since);
+	if (warm) m_warmWaited++;
+	if (sent.present) trace(GXVK_TRACE_PRESENT_IN, 0, (int64_t)sent.serial, warm ? 2 : park ? 1 : 0, since);
 	if (park) {
 		if (m_parked.empty()) m_parkedSince = now;
 		m_parked.push_back(sent);
@@ -530,6 +565,12 @@ void GXVkPipeline::displayCollect(bool wait)
 		const VkResult status = wait ? vkWaitForFences(m_device, 1, &slot.fence, VK_TRUE, 5000000000ull) :
 		                               vkGetFenceStatus(m_device, slot.fence);
 		if (status != VK_SUCCESS) continue;
+		{
+			// Before it is reset: the game's thread looks at it (displayWarmIdle).
+			// No caller of this one holds the gate.
+			std::lock_guard<std::mutex> hold(m_gate);
+			if (m_warmFence == slot.fence) m_warmFence = VK_NULL_HANDLE;
+		}
 		vkResetFences(m_device, 1, &slot.fence);
 		slot.busy = false;
 		displayWarmMeasured(slot, i);
@@ -1120,6 +1161,7 @@ bool GXVkPipeline::displayWarmSubmit(int index)
 	info.pCommandBuffers = &slot.cmd;
 	if (!gxvkOk(vkQueueSubmit(m_queue, 1, &info, slot.fence), "vkQueueSubmit(warm)")) return false;
 	m_warmRun.fetch_add(1);
+	m_warmFence = slot.fence;
 	slot.busy = true;
 	d.warmCleared = true;
 	d.warmSent++;
@@ -1129,7 +1171,7 @@ bool GXVkPipeline::displayWarmSubmit(int index)
 }
 
 // Warm work the GPU has finished: how long it took, and from that how many
-// blits the next gets, at most twice or half as many as this one had.
+// blits the next gets (gxvkWarmStep).
 void GXVkPipeline::displayWarmMeasured(WarmSlot &slot, int index)
 {
 	Display &d = m_display;
@@ -1143,9 +1185,7 @@ void GXVkPipeline::displayWarmMeasured(WarmSlot &slot, int index)
 	d.warmLast = micros;
 	d.warmMicros += (uint64_t)micros;
 	if (m_warmFixed) return;
-	const double want = micros > 0 ? (double)slot.blits * m_warm / (double)micros : 2.0 * slot.blits;
-	const double next = std::min(2.0 * slot.blits, std::max(0.5 * slot.blits, want));
-	d.warmBlits = std::min(512, std::max(1, (int)(next + 0.5)));
+	d.warmBlits = gxvkWarmStep(slot.blits, m_warm, micros);
 }
 
 // Before the display thread stops drawing for a while (the session ends, or
@@ -1424,7 +1464,9 @@ void GXVkPipeline::displayAfterFrame()
 // start (m_boundaryWaitNs, nextGeneration). Then the warm work's: how often
 // it went onto the queue, how many microseconds of it were measured on the
 // GPU (both since the start), and how many blits the last one had (the
-// display thread's own counts: it is the only caller). Sixteen counts.
+// display thread's own counts: it is the only caller); and how many of the
+// game's Presents waited for warm work to finish, since the start.
+// Seventeen counts.
 void GXVkPipeline::displayGateStats(unsigned *out)
 {
 	out[13] = m_display.warmSent;
@@ -1448,6 +1490,7 @@ void GXVkPipeline::displayGateStats(unsigned *out)
 	out[3] = m_gateOther;
 	out[4] = m_gateStacked;
 	out[5] = m_gateMost;
+	out[16] = m_warmWaited;
 	m_gateMost = 0;
 }
 
@@ -1462,7 +1505,7 @@ extern "C" void gxvk_DisplayAfterFrame(void)
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {
-	for (int i = 0; i < 16; i++) out[i] = 0;
+	for (int i = 0; i < 17; i++) out[i] = 0;
 	if (GXVkPipeline *host = gxvkHost()) host->displayGateStats(out);
 }
 // The rig: the warm work's counts. wait: everything the display thread
@@ -1479,12 +1522,24 @@ void GXVkPipeline::displayWarmTest(unsigned *out, bool wait)
 	out[5] = d.warmSkipped;
 	out[6] = (unsigned)m_warm;
 	out[7] = d.warmReady ? 1 : 0;
+	{
+		std::lock_guard<std::mutex> hold(m_gate);
+		out[9] = m_warmWaited;
+	}
 	out[8] = (unsigned)d.warmBlits;
 }
 extern "C" void gxvk_TestWarm(unsigned *out, int wait)
 {
-	for (int i = 0; i < 9; i++) out[i] = 0;
+	for (int i = 0; i < 10; i++) out[i] = 0;
 	if (GXVkPipeline *host = gxvkHost()) host->displayWarmTest(out, wait != 0);
+}
+extern "C" void gxvk_TestWarmBusy(int busy)
+{
+	if (GXVkPipeline *host = gxvkHost()) host->displayWarmTestBusy(busy != 0);
+}
+extern "C" int gxvk_TestWarmStep(int blits, int target, long long micros)
+{
+	return gxvkWarmStep(blits, target, (int64_t)micros);
 }
 extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *state)
 {

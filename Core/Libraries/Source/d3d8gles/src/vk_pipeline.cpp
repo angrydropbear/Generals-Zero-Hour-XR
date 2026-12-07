@@ -805,6 +805,7 @@ public:
 	void displayAfterFrame();
 	void displayGateStats(unsigned *out);
 	void displayWarmTest(unsigned *out, bool wait);
+	void displayWarmTestBusy(bool busy) { m_warmTestBusy.store(busy); }
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
 	void queueLock() { m_gate.lock(); }
@@ -1761,6 +1762,17 @@ private:
 	// the game's went there, and warm submissions since. Read without it to
 	// decide whether to record warm work at all.
 	std::atomic<unsigned> m_warmEyes{0}, m_warmRun{0};
+	// m_gate held: the fence of the warm work handed over last, until it is
+	// known to be finished (displayWarmIdle). While it is not, a Present of
+	// the game's does not go onto the queue behind it but waits for the next
+	// eyes (measured, build 44, heavy match: some 200 times in 100 s a Present
+	// went on within 9 ms of warm work, its frame started that much later and
+	// the eyes behind it were late; most of the drops left were there).
+	// m_warmWaited counts the Presents that waited for that reason alone.
+	VkFence m_warmFence = VK_NULL_HANDLE;
+	unsigned m_warmWaited = 0;
+	std::atomic<bool> m_warmTestBusy{false}; // the rig: warm work counts as on the GPU (gxvk_TestWarmBusy)
+	bool displayWarmIdle();
 	bool displayGpuIdle(uint32_t thread); // thread: for the trace (GAME_DONE)
 	void displayForget(const std::vector<VkFence> &fences);
 	// What went onto the queue since the display thread's last eyes, and how

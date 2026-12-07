@@ -65,7 +65,7 @@ def describe(r, origin):
         waited = "not used" if c == -1 else "in vain" if c == -2 else "%dus" % c
         fields = "off_gpu=%d sent_at=%+.2fms waited=%s" % (a, (b - origin) / MS, waited)
     elif kind == PRESENT_IN:
-        fields = "serial=%d parked=%d since_eyes=%.2fms" % (a, b, c / MS)
+        fields = "serial=%d parked=%s since_eyes=%.2fms" % (a, "2 (warm work on the GPU)" if b == 2 else str(b), c / MS)
     elif kind == PRESENT_ON:
         fields = "serial=%d why=%d (%s)" % (a, b, WHY.get(b, "?"))
     elif kind == GAME_DONE:
@@ -193,7 +193,8 @@ def main():
 
     print()
     ins = [r for r in records if r[1] == PRESENT_IN]
-    print("Presents handed over: %d, parked %d, straight on %d" % (len(ins), sum(r[4] == 1 for r in ins), sum(r[4] == 0 for r in ins)))
+    print("Presents handed over: %d, parked %d, straight on %d" % (len(ins), sum(r[4] >= 1 for r in ins), sum(r[4] == 0 for r in ins)))
+    print("Presents that waited for warm work: %d" % sum(r[4] == 2 for r in ins))
     ons = [r for r in records if r[1] == PRESENT_ON]
     print("parked Presents put on: %d (%s)" % (len(ons), ", ".join("%s %d" % (WHY[w], sum(r[4] == w for r in ons)) for w in WHY)))
     sent = [r for r in records if r[1] == EYES_SENT]

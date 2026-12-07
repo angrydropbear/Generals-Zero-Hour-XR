@@ -355,7 +355,7 @@ static void xrDisplayLoop(XrHello &x) {
 			const double n=d.frames;const double *s=d.stage,*w=d.stageWorst;
 			XR_LOG("D3 display late=%u lock=%.2f/%.1f begin=%.2f/%.1f scene=%.2f/%.1f locate=%.2f/%.1f images=%.2f/%.1f draw=%.2f/%.1f submit=%.2f/%.1f release=%.2f/%.1f end=%.2f/%.1f",
 				d.late,s[0]/n,w[0],s[1]/n,w[1],s[2]/n,w[2],s[3]/n,w[3],s[4]/n,w[4],s[5]/n,w[5],s[6]/n,w[6],s[7]/n,w[7],s[8]/n,w[8]);
-			unsigned gate[16]={};gxvk_DisplayGateStats(gate);
+			unsigned gate[17]={};gxvk_DisplayGateStats(gate);
 			XR_LOG("D4 display presents held=%u direct=%u forced=%u other=%u crowded=%u most=%u | eyes off the GPU mean=%.2fms worst=%.1fms over5=%u over9=%u later=%u of %u",
 				gate[0]-d.gate[0],gate[1]-d.gate[1],gate[2]-d.gate[2],gate[3]-d.gate[3],gate[4]-d.gate[4],gate[5],
 				d.gpuCount ? d.gpuSum/d.gpuCount:0.0,d.gpuWorst,d.gpuOver5,d.gpuOver9,d.gpuMissed,d.gpuCount+d.gpuMissed);
@@ -372,14 +372,16 @@ static void xrDisplayLoop(XrHello &x) {
 			// window goes by the same wait over the last 72 frames of eyes: a
 			// fifth of that time or more). warm (debug.gxvk.warm): how often warm
 			// work went behind the eyes since the last report, how long it took
-			// on the GPU on average in microseconds, and the blits the last had.
+			// on the GPU on average in microseconds, the blits the last had, and
+			// how many of the game's Presents waited for it to finish.
 			const unsigned warmSent=gate[13]-d.gateWarm,warmMicros=gate[14]-d.gateWarmMicros;
-			XR_LOG("D5 display order=%u busy=%u changes=%u hold=%u unseen=%u wide=%u waited=%ums warm=%u/%u/%u",gate[6],gate[7]-d.gateBusy,gate[8],gate[9],
-				gate[10],gate[11],gate[12]-d.gateWaited,warmSent,warmSent ? warmMicros/warmSent:0u,gate[15]);
+			XR_LOG("D5 display order=%u busy=%u changes=%u hold=%u unseen=%u wide=%u waited=%ums warm=%u/%u/%u/%u",gate[6],gate[7]-d.gateBusy,gate[8],gate[9],
+				gate[10],gate[11],gate[12]-d.gateWaited,warmSent,warmSent ? warmMicros/warmSent:0u,gate[15],gate[16]-d.gateWarmWaited);
 			d.gateBusy=gate[7];
 			d.gateWaited=gate[12];
 			d.gateWarm=gate[13];
 			d.gateWarmMicros=gate[14];
+			d.gateWarmWaited=gate[16];
 			for(int i=0;i<5;++i) d.gate[i]=gate[i];
 			for(int i=0;i<9;++i) d.stage[i]=d.stageWorst[i]=0;
 			d.late=0;d.gpuSum=d.gpuWorst=0;d.gpuCount=d.gpuOver5=d.gpuOver9=d.gpuMissed=0;
