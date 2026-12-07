@@ -13,8 +13,27 @@
 #pragma once
 #include "XrReaim.h"
 #include <chrono>
+#include <fcntl.h>
+#include <unistd.h>
 
 static void xrDisplayRelease(void *payload) {delete static_cast<XrDisplayScene *>(payload);}
+
+// The GPU's clock in MHz, -1 if it cannot be read (XrDiagHud.h reads the same
+// file). The governor lowers it while the GPU has little to do, and the
+// frames after take that much longer: the trace shows it at every wake-up.
+static long long xrDisplayClock(XrDisplayThread &d) {
+#if defined(__ANDROID__)
+	if(d.clockFile==-2) d.clockFile=open("/sys/class/kgsl/kgsl-3d0/gpuclk",O_RDONLY|O_CLOEXEC);
+	if(d.clockFile<0) {d.clockFile=-1;return -1;}
+	char text[32];
+	const ssize_t got=pread(d.clockFile,text,sizeof(text)-1,0);
+	if(got<=0) return -1;
+	text[got]=0;
+	return atoll(text)/1000000;
+#else
+	(void)d;return -1;
+#endif
+}
 // The queue's lock, with the wait for it counted (D3).
 static void xrDisplayLock(XrDisplayThread &d) {const double t=xrPerfNow();gxvk_QueueLock();d.locked+=xrPerfNow()-t;}
 
@@ -272,6 +291,8 @@ static void xrDisplayLoop(XrHello &x) {
 				// The wake-up, and whether the eyes of the refresh before were off
 				// the GPU by now (gxvk_host.h, the trace).
 				gxvk_Trace(GXVK_TRACE_WAKE|GXVK_TRACE_DISPLAY,state.predictedDisplayTime,state.predictedDisplayPeriod,state.shouldRender);
+				const long long clock=xrDisplayClock(d);
+				if(clock>=0) gxvk_Trace(GXVK_TRACE_CLOCK|GXVK_TRACE_DISPLAY,clock,0,0);
 				gxvk_TraceEyesDone(d.traceWaited);
 				d.traceWaited=-1;
 			}
@@ -334,7 +355,7 @@ static void xrDisplayLoop(XrHello &x) {
 			const double n=d.frames;const double *s=d.stage,*w=d.stageWorst;
 			XR_LOG("D3 display late=%u lock=%.2f/%.1f begin=%.2f/%.1f scene=%.2f/%.1f locate=%.2f/%.1f images=%.2f/%.1f draw=%.2f/%.1f submit=%.2f/%.1f release=%.2f/%.1f end=%.2f/%.1f",
 				d.late,s[0]/n,w[0],s[1]/n,w[1],s[2]/n,w[2],s[3]/n,w[3],s[4]/n,w[4],s[5]/n,w[5],s[6]/n,w[6],s[7]/n,w[7],s[8]/n,w[8]);
-			unsigned gate[13]={};gxvk_DisplayGateStats(gate);
+			unsigned gate[16]={};gxvk_DisplayGateStats(gate);
 			XR_LOG("D4 display presents held=%u direct=%u forced=%u other=%u crowded=%u most=%u | eyes off the GPU mean=%.2fms worst=%.1fms over5=%u over9=%u later=%u of %u",
 				gate[0]-d.gate[0],gate[1]-d.gate[1],gate[2]-d.gate[2],gate[3]-d.gate[3],gate[4]-d.gate[4],gate[5],
 				d.gpuCount ? d.gpuSum/d.gpuCount:0.0,d.gpuWorst,d.gpuOver5,d.gpuOver9,d.gpuMissed,d.gpuCount+d.gpuMissed);
@@ -349,10 +370,16 @@ static void xrDisplayLoop(XrHello &x) {
 			// debug.gxvk.gatewide); waited: how long the game's thread waited for
 			// the GPU at its frame boundaries since the last report (the wide
 			// window goes by the same wait over the last 72 frames of eyes: a
-			// fifth of that time or more).
-			XR_LOG("D5 display order=%u busy=%u changes=%u hold=%u unseen=%u wide=%u waited=%ums",gate[6],gate[7]-d.gateBusy,gate[8],gate[9],gate[10],gate[11],gate[12]-d.gateWaited);
+			// fifth of that time or more). warm (debug.gxvk.warm): how often warm
+			// work went behind the eyes since the last report, how long it took
+			// on the GPU on average in microseconds, and the blits the last had.
+			const unsigned warmSent=gate[13]-d.gateWarm,warmMicros=gate[14]-d.gateWarmMicros;
+			XR_LOG("D5 display order=%u busy=%u changes=%u hold=%u unseen=%u wide=%u waited=%ums warm=%u/%u/%u",gate[6],gate[7]-d.gateBusy,gate[8],gate[9],
+				gate[10],gate[11],gate[12]-d.gateWaited,warmSent,warmSent ? warmMicros/warmSent:0u,gate[15]);
 			d.gateBusy=gate[7];
 			d.gateWaited=gate[12];
+			d.gateWarm=gate[13];
+			d.gateWarmMicros=gate[14];
 			for(int i=0;i<5;++i) d.gate[i]=gate[i];
 			for(int i=0;i<9;++i) d.stage[i]=d.stageWorst[i]=0;
 			d.late=0;d.gpuSum=d.gpuWorst=0;d.gpuCount=d.gpuOver5=d.gpuOver9=d.gpuMissed=0;

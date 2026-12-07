@@ -804,6 +804,7 @@ public:
 	int displayWaitEyes(int microseconds);
 	void displayAfterFrame();
 	void displayGateStats(unsigned *out);
+	void displayWarmTest(unsigned *out, bool wait);
 	void displayForgetImages();
 	bool displayReadEye(VkImage image, std::vector<uint8_t> &rgba, int &width, int &height);
 	void queueLock() { m_gate.lock(); }
@@ -1579,7 +1580,16 @@ private:
 		VkFormat format = VK_FORMAT_UNDEFINED;
 		uint32_t width = 0, height = 0;
 	};
+	// Warm work (debug.gxvk.warm): a command buffer of blits of the display
+	// thread's own, with the number of blits it was recorded with.
+	struct WarmSlot {
+		VkCommandBuffer cmd = VK_NULL_HANDLE;
+		VkFence fence = VK_NULL_HANDLE;
+		bool busy = false;
+		int blits = 0;
+	};
 	static constexpr int kDisplayFrames = 4;
+	static constexpr int kWarmSlots = 2;
 	static constexpr VkDeviceSize kDisplayVertexBytes = 1u << 20; // a frame's share of the vertex buffer
 	// Everything in here is the display thread's alone.
 	struct Display {
@@ -1606,9 +1616,25 @@ private:
 		VkFormat eyeFormat = VK_FORMAT_UNDEFINED;
 		uint32_t eyeWidth = 0, eyeHeight = 0;
 		unsigned submitted = 0, taken = 0, reported = 0;
+		// Warm work, made the first time it is wanted. from is cleared once and
+		// stays a blit's source; to stays a blit's destination.
+		bool warmReady = false, warmFailed = false, warmCleared = false;
+		WarmSlot warm[kWarmSlots];
+		VkImage warmFrom = VK_NULL_HANDLE, warmTo = VK_NULL_HANDLE;
+		VkDeviceMemory warmFromMemory = VK_NULL_HANDLE, warmToMemory = VK_NULL_HANDLE;
+		VkQueryPool warmQueries = VK_NULL_HANDLE; // two timestamps a slot, when the queue has them
+		int warmBlits = 0;      // for the next warm command buffer
+		int warmLastBlits = 0;  // of the last one handed over
+		int64_t warmLast = -1;  // microseconds the last one measured took on the GPU; -1 none yet
+		unsigned warmSent = 0, warmSkipped = 0; // handed over; not, for want of a free slot
+		uint64_t warmMicros = 0; // all that was measured
 	} m_display;
 	bool displayCreate();
 	void displayCollect(bool wait);
+	bool displayWarmCreate();
+	int displayWarmRecord();
+	bool displayWarmSubmit(int slot);
+	void displayWarmMeasured(WarmSlot &slot, int index);
 	VkPipeline displayPipeline(unsigned program, int blend, bool colorWrite, VkFormat format);
 	// The game's thread's side.
 	bool displayQueueSubmit(Submission &sent);
@@ -1714,6 +1740,27 @@ private:
 	unsigned m_pubDropped = 0; // publications that went back untaken for want of room (m_published is held)
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
+	// debug.gxvk.warm: microseconds of work of no use that the display thread
+	// puts on the queue behind its eyes while the game hands over nothing (0:
+	// never). Measured in the heavy match: the runtime dropped frames only in
+	// the seconds when the GPU's clock fell from 640 to 350 MHz, which it did
+	// while the game's thread stalled on the CPU for 100 to 300 ms with the
+	// eyes alone on the GPU; the game's first frames after took twice as long
+	// on the GPU, and the eyes behind them were late. So the GPU is kept busy
+	// through such a stall: after debug.gxvk.warmafter frames of eyes with no
+	// Present of the game's on the queue, and with the GPU done with the
+	// game's commands; debug.gxvk.warmmost times in a row at most, so that a
+	// loading screen or a paused game does not burn power for ever.
+	// debug.gxvk.warmblits: so many blits each time instead of as many as take
+	// the time asked for by the GPU's timestamps (16 if the queue has none).
+	int m_warm = 0, m_warmAfter = 2, m_warmMost = 72, m_warmFixed = 0;
+	bool m_warmTimed = false; // the queue has timestamps: the warm work is measured
+	double m_warmTickNs = 0;     // VkPhysicalDeviceLimits::timestampPeriod
+	uint64_t m_warmTickMask = 0; // the bits of a timestamp that count
+	// m_gate held for writing: frames of eyes on the queue since a Present of
+	// the game's went there, and warm submissions since. Read without it to
+	// decide whether to record warm work at all.
+	std::atomic<unsigned> m_warmEyes{0}, m_warmRun{0};
 	bool displayGpuIdle(uint32_t thread); // thread: for the trace (GAME_DONE)
 	void displayForget(const std::vector<VkFence> &fences);
 	// What went onto the queue since the display thread's last eyes, and how
@@ -2097,6 +2144,42 @@ bool GXVkPipeline::createDevice()
 		gxvkLog("debug.gxvk.gatelong %d, debug.gxvk.gatewide %d: right behind the eyes the window is %d us %s",
 		        (int)(m_gateWindowLong / 1000), m_gateWideMode, (int)(m_gateWindowLong / 1000),
 		        m_gateWideMode == 1 ? "always" : m_gateWideMode == 2 ? "while the game's thread waits for the GPU at its frame boundaries, otherwise as above" : "never, it is as above");
+	if (m_present) {
+		m_warm = std::min(12000, std::max(0, gxvkSetting("debug.gxvk.warm", "GXVK_WARM")));
+		m_warmAfter = std::min(72, std::max(1, gxvkSetting("debug.gxvk.warmafter", "GXVK_WARMAFTER", 2)));
+		m_warmMost = std::min(7200, std::max(1, gxvkSetting("debug.gxvk.warmmost", "GXVK_WARMMOST", 72)));
+		m_warmFixed = std::min(512, std::max(0, gxvkSetting("debug.gxvk.warmblits", "GXVK_WARMBLITS")));
+	}
+	if (m_warm > 0) {
+		VkFormatProperties format{};
+		vkGetPhysicalDeviceFormatProperties(m_physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+		const VkFormatFeatureFlags need =
+			VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+		if ((format.optimalTilingFeatures & need) != need) {
+			gxvkLog("debug.gxvk.warm: the device cannot blit RGBA8 images with filtering; no warm work");
+			m_warm = 0;
+		}
+	}
+	if (m_warm > 0) {
+		uint32_t familyCount = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(m_physical, &familyCount, nullptr);
+		std::vector<VkQueueFamilyProperties> families(familyCount);
+		vkGetPhysicalDeviceQueueFamilyProperties(m_physical, &familyCount, families.data());
+		const uint32_t bits = m_queueFamily < familyCount ? families[m_queueFamily].timestampValidBits : 0;
+		VkPhysicalDeviceProperties props{};
+		vkGetPhysicalDeviceProperties(m_physical, &props);
+		m_warmTickNs = props.limits.timestampPeriod;
+		m_warmTickMask = bits >= 64 ? ~0ull : bits ? (1ull << bits) - 1 : 0;
+		m_warmTimed = bits > 0 && m_warmTickNs > 0;
+		if (!m_warmTimed && m_warmFixed == 0) m_warmFixed = 16;
+		if (m_warmFixed == 0)
+			gxvkLog("debug.gxvk.warm %d: while the game hands over nothing, after %d frames of eyes and %d times in a row at most, blits that take %d us on the GPU go behind the eyes (their number set by the GPU's timestamps)",
+			        m_warm, m_warmAfter, m_warmMost, m_warm);
+		else
+			gxvkLog("debug.gxvk.warm %d: while the game hands over nothing, after %d frames of eyes and %d times in a row at most, %d blits go behind the eyes (%s)",
+			        m_warm, m_warmAfter, m_warmMost, m_warmFixed,
+			        m_warmTimed ? "debug.gxvk.warmblits; their time is measured, not aimed at" : "the queue has no timestamps; their time is not known");
+	}
 	m_deviceReady = true;
 	return true;
 }

@@ -78,6 +78,7 @@
 	X(vkCmdBindVertexBuffers) \
 	X(vkCmdBlitImage) \
 	X(vkCmdClearAttachments) \
+	X(vkCmdClearColorImage) \
 	X(vkCmdCopyImage) \
 	X(vkCmdCopyBufferToImage) \
 	X(vkCmdCopyImageToBuffer) \
@@ -86,6 +87,7 @@
 	X(vkCmdEndRendering) \
 	X(vkCmdPipelineBarrier) \
 	X(vkCmdPushConstants) \
+	X(vkCmdResetQueryPool) \
 	X(vkCmdSetCullMode) \
 	X(vkCmdSetDepthBias) \
 	X(vkCmdSetDepthBiasEnable) \
@@ -100,6 +102,7 @@
 	X(vkCmdSetStencilTestEnable) \
 	X(vkCmdSetStencilWriteMask) \
 	X(vkCmdSetViewport) \
+	X(vkCmdWriteTimestamp) \
 	X(vkCreateBuffer) \
 	X(vkCreateCommandPool) \
 	X(vkCreateDescriptorPool) \
@@ -110,6 +113,7 @@
 	X(vkCreateImageView) \
 	X(vkCreatePipelineCache) \
 	X(vkCreatePipelineLayout) \
+	X(vkCreateQueryPool) \
 	X(vkCreateSampler) \
 	X(vkCreateShaderModule) \
 	X(vkDestroyBuffer) \
@@ -124,6 +128,7 @@
 	X(vkGetFenceStatus) \
 	X(vkGetImageMemoryRequirements) \
 	X(vkGetPipelineCacheData) \
+	X(vkGetQueryPoolResults) \
 	X(vkMapMemory) \
 	X(vkMergePipelineCaches) \
 	X(vkQueueSubmit) \

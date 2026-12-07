@@ -153,8 +153,9 @@ bool gxvk_DisplaySubmit(void);
 void gxvk_DisplayRest(void);
 // Measurements. WaitEyes: waits, `microseconds` at most, for the eyes handed
 // over last to come off the GPU; returns the microseconds from handing over
-// to then, -1 if they are still there, -2 if there are none. GateStats: thirteen
-// counts (vk_display.cpp, displayGateStats; the last is in milliseconds).
+// to then, -1 if they are still there, -2 if there are none. GateStats: sixteen
+// counts (vk_display.cpp, displayGateStats; the thirteenth is in milliseconds,
+// the last three are the warm work's, debug.gxvk.warm).
 int gxvk_DisplayWaitEyes(int microseconds);
 // After a frame's end (xrEndFrame), before the wait for the next, every time
 // gxvk_DisplaySubmit was called: only now does anything of the game's follow
@@ -175,6 +176,14 @@ int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned 
 // and how much of that the game's thread waited for the GPU at its frame
 // boundaries, both in microseconds.
 int gxvk_TestWindowChoice(long long elapsedMicros, long long waitedMicros);
+// The rig: the warm work's counts (debug.gxvk.warm), nine of them: handed
+// over, microseconds measured on the GPU in all, blits of the last one, frames
+// of eyes since the game's last Present went onto the queue, warm work handed
+// over since then, refreshes without it for want of a free slot, the setting,
+// 1 if its objects exist, blits for the next one. wait: everything the
+// display thread handed over is waited for first. The display thread's
+// thread, or while it rests.
+void gxvk_TestWarm(unsigned *out, int wait);
 // A refresh of the display thread's without eyes: what the game's thread
 // left waiting for the eyes goes onto the queue now.
 void gxvk_DisplayIdle(void);
@@ -190,8 +199,8 @@ void gxvk_DisplayForgetImages(void);
 // Off unless the switch is 1: then there is no ring and every call below does
 // nothing. Any thread; nothing here waits for anything.
 //
-// The kinds, and what a, b and c are. The backend records 3, 5 to 12; the
-// host the rest.
+// The kinds, and what a, b and c are. The backend records 3, 5 to 12 and 15;
+// the host the rest.
 #define GXVK_TRACE_WAKE 1u        // display thread, xrWaitFrame returned: predictedDisplayTime, predictedDisplayPeriod, shouldRender
 #define GXVK_TRACE_BEGUN 2u       // display thread, xrBeginFrame returned: its XrResult
 #define GXVK_TRACE_EYES_SENT 3u   // display thread, the eyes onto the queue: rule of the queue (2 or 3; 0 or 1 below gateone 2),
@@ -210,6 +219,10 @@ void gxvk_DisplayForgetImages(void);
 #define GXVK_TRACE_BOUNDARY 12u   // game's thread, a frame boundary waited more than 1 ms for the GPU: ns waited
 #define GXVK_TRACE_DROPS 13u      // game's thread, the runtime's counters read (D1): frames dropped since the last, in total
 #define GXVK_TRACE_BENCH 14u      // game's thread, the bench: 1 its measured window opens, 2 it closes
+#define GXVK_TRACE_WARM 15u       // display thread, warm work onto the queue behind the eyes (debug.gxvk.warm): its blits,
+                                  // microseconds the last one measured took on the GPU (-1 none yet), frames of eyes since
+                                  // the game's last Present went onto the queue
+#define GXVK_TRACE_CLOCK 16u      // display thread, at each wake-up (Android): the GPU's clock in MHz
 // The thread an event of the host's is put down to goes in kind's high bits:
 // kind | GXVK_TRACE_DISPLAY for the display thread; without it, the game's.
 #define GXVK_TRACE_DISPLAY (1u << 16)

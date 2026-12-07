@@ -13,8 +13,9 @@ import statistics
 import sys
 
 NAMES = {1: "WAKE", 2: "BEGUN", 3: "EYES_SENT", 4: "END", 5: "EYES_DONE", 6: "PRESENT_IN", 7: "PRESENT_ON", 8: "GAME_DONE",
-         9: "PUBLISH", 10: "ORDER", 11: "WIDE", 12: "BOUNDARY", 13: "DROPS", 14: "BENCH"}
-WAKE, BEGUN, EYES_SENT, END, EYES_DONE, PRESENT_IN, PRESENT_ON, GAME_DONE, PUBLISH, ORDER, WIDE, BOUNDARY, DROPS, BENCH = range(1, 15)
+         9: "PUBLISH", 10: "ORDER", 11: "WIDE", 12: "BOUNDARY", 13: "DROPS", 14: "BENCH", 15: "WARM", 16: "CLOCK"}
+(WAKE, BEGUN, EYES_SENT, END, EYES_DONE, PRESENT_IN, PRESENT_ON, GAME_DONE, PUBLISH, ORDER, WIDE, BOUNDARY, DROPS, BENCH, WARM,
+ CLOCK) = range(1, 17)
 THREADS = {0: "game", 1: "display", 2: "other"}
 WHY = {0: "behind the eyes", 1: "watch after the frame's end", 2: "forced after waiting in vain", 3: "refresh without eyes / at rest"}
 MS = 1e6
@@ -28,8 +29,10 @@ def read(path):
             if not line:
                 continue
             if line.startswith("#"):
-                # "# 1=WAKE 2=BEGUN ...": the file's own names win.
-                for word in line[1:].replace(";", " ").split():
+                # "# 1=WAKE 2=BEGUN ...; thread 0=game ...": the file's own
+                # names of the kinds win (only those: the threads' names after
+                # the semicolon are not kinds).
+                for word in line[1:].split(";")[0].split():
                     key, _, name = word.partition("=")
                     if key.isdigit() and name:
                         NAMES[int(key)] = name
@@ -79,6 +82,10 @@ def describe(r, origin):
         fields = "dropped=%d total=%d" % (a, b)
     elif kind == BENCH:
         fields = "window=%s" % ("opens" if a == 1 else "closes" if a == 2 else str(a))
+    elif kind == WARM:
+        fields = "blits=%d last_took=%s eyes_since_present=%d" % (a, "none yet" if b < 0 else "%dus" % b, c)
+    elif kind == CLOCK:
+        fields = "gpu_clock=%dMHz" % a
     else:
         fields = "a=%d b=%d c=%d" % (a, b, c)
     return "%+9.2f %-7s %-10s %s" % ((ns - origin) / MS, THREADS.get(thread, str(thread)), name, fields)
@@ -165,6 +172,11 @@ def main():
             wide = last_before(records, WIDE, origin)
             eyes = last_before(records, EYES_SENT, after[0])
             present_on = last_before(records, PRESENT_ON, after[0])
+            # The GPU's clock at the wake-ups around it, a change at a time.
+            clocks = []
+            for r in records:
+                if r[1] == CLOCK and origin - 60 * MS <= r[0] <= after[0] + 30 * MS and (not clocks or clocks[-1] != r[3]):
+                    clocks.append(r[3])
             print("miss of %d refresh%s at %+.3f s: game's longest Present gap in 300 ms before %.1f ms; rule %d (%s); wide %s; "
                   "eyes before it found the game's commands unfinished: %s; last PRESENT_ON %s" %
                   (missed, "" if missed == 1 else "es", (origin - t0) / 1e9, gap, rule, "ORDER seen" if order else "from EYES_SENT",
@@ -172,8 +184,9 @@ def main():
                    ("yes" if eyes[4] == 1 else "no" if eyes[4] == 0 else "?") + (" (at %+.2f ms)" % ((eyes[0] - origin) / MS)) if eyes else "no eyes",
                    ("%.2f ms before the earlier wake-up" % ((origin - present_on[0]) / MS)) if present_on and present_on[0] <= origin else
                    ("%+.2f ms after the earlier wake-up" % ((present_on[0] - origin) / MS)) if present_on else "none"))
-            print("  (times in ms from the earlier wake-up; the later one is at %+.2f ms, display times %.2f ms apart)" %
-                  ((after[0] - origin) / MS, (after[3] - before[3]) / MS))
+            print("  (times in ms from the earlier wake-up; the later one is at %+.2f ms, display times %.2f ms apart; GPU clock %s)" %
+                  ((after[0] - origin) / MS, (after[3] - before[3]) / MS,
+                   " -> ".join("%d" % c for c in clocks) + " MHz" if clocks else "not traced"))
             for r in every:
                 if origin - 60 * MS <= r[0] <= after[0] + 30 * MS:
                     print("  " + describe(r, origin))
@@ -195,6 +208,13 @@ def main():
         print("frame boundaries waiting over 1 ms: %d, %.1f ms in all, worst %.1f ms" % (len(bounds), sum(bounds), max(bounds)))
     drops = [r for r in records if r[1] == DROPS]
     print("runtime's dropped frames (DROPS): %d in %d readouts" % (sum(max(r[3], 0) for r in drops), len(drops)))
+    warm = [r for r in records if r[1] == WARM]
+    print("warm: %d submissions" % len(warm))
+    clocks = [r[3] for r in records if r[1] == CLOCK]
+    if clocks:
+        shares = sorted(((c, clocks.count(c)) for c in set(clocks)), key=lambda x: -x[0])
+        print("clock: " + ", ".join("%d MHz %.1f%%" % (c, 100.0 * n / len(clocks)) for c, n in shares) +
+              " (%d wake-ups of %d with the clock read)" % (len(clocks), len(wakes)))
     for kind in (ORDER, WIDE):
         changes = [r for r in records if r[1] == kind]
         print("%s changes: %d%s" % (NAMES[kind], len(changes), "".join(

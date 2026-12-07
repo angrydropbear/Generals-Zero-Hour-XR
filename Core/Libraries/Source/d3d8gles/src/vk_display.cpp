@@ -134,6 +134,10 @@ bool GXVkPipeline::displaySend(const Submission &sent)
 	m_sinceComposite++;
 	if (sent.present) m_presentsSinceComposite++;
 	if (ok) m_worldFence = sent.fence;
+	if (ok && sent.present && m_warm > 0) {
+		m_warmEyes.store(0);
+		m_warmRun.store(0);
+	}
 	return ok;
 }
 
@@ -520,6 +524,16 @@ void GXVkPipeline::displayCollect(bool wait)
 		if (frame.publication) frame.publication->uses--;
 		frame.publication = nullptr;
 	}
+	for (int i = 0; i < kWarmSlots; i++) {
+		WarmSlot &slot = d.warm[i];
+		if (!slot.busy) continue;
+		const VkResult status = wait ? vkWaitForFences(m_device, 1, &slot.fence, VK_TRUE, 5000000000ull) :
+		                               vkGetFenceStatus(m_device, slot.fence);
+		if (status != VK_SUCCESS) continue;
+		vkResetFences(m_device, 1, &slot.fence);
+		slot.busy = false;
+		displayWarmMeasured(slot, i);
+	}
 	if (d.retiring.empty()) return;
 	std::lock_guard<std::mutex> hold(m_published);
 	for (size_t i = 0; i < d.retiring.size();) {
@@ -865,6 +879,9 @@ bool GXVkPipeline::displaySubmit()
 	unsigned held = 0, direct = 0, forced = 0;
 	int changed = 0; // rule 4 took rule 3 (1) or gave it up (-1)
 	unsigned countEyes = 0, countPresents = 0, countBusy = 0, countHold = 0;
+	// Recorded before the gate is taken, which the game's thread may be
+	// waiting for; handed over below only if it is still wanted then.
+	const int warmSlot = ok && m_warm > 0 ? displayWarmRecord() : -1;
 	{
 		std::lock_guard<std::mutex> hold(m_gate);
 		if (ok) {
@@ -872,6 +889,7 @@ bool GXVkPipeline::displaySubmit()
 			info.commandBufferCount = 1;
 			info.pCommandBuffers = &frame.cmd;
 			ok = gxvkOk(vkQueueSubmit(m_queue, 1, &info, frame.fence), "vkQueueSubmit(display)");
+			if (ok && m_warm > 0) m_warmEyes.fetch_add(1);
 		}
 		m_lastComposite = gxvkNanos();
 		frame.submitted = m_lastComposite;
@@ -934,6 +952,7 @@ bool GXVkPipeline::displaySubmit()
 			m_gateShut = false;
 			displayFlushParked(false, 0, 1);
 		}
+		if (ok && warmSlot >= 0) displayWarmSubmit(warmSlot);
 		held = m_gateHeld;
 		direct = m_gateDirect;
 		forced = m_gateForced;
@@ -954,6 +973,179 @@ bool GXVkPipeline::displaySubmit()
 		gxvkLog("display: %u frames of eyes handed over, %u publications taken; of the game's submissions %u waited for the eyes, %u went straight on, %u were sent after waiting in vain",
 		        d.submitted, d.taken, held, direct, forced);
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Warm work (debug.gxvk.warm, m_warm in vk_pipeline.cpp)
+// ---------------------------------------------------------------------------
+
+// The first time warm work is wanted. Blits need no shader or pipeline; the
+// images' memory comes straight from the device, as the vertex buffer's does.
+bool GXVkPipeline::displayWarmCreate()
+{
+	Display &d = m_display;
+	if (d.warmReady) return true;
+	if (d.warmFailed || !d.ready) return false;
+	d.warmFailed = true; // until everything below exists
+	for (WarmSlot &slot : d.warm) {
+		VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+		alloc.commandPool = d.pool;
+		alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		alloc.commandBufferCount = 1;
+		VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		if (!gxvkOk(vkAllocateCommandBuffers(m_device, &alloc, &slot.cmd), "warm command buffer") ||
+		    !gxvkOk(vkCreateFence(m_device, &fence, nullptr, &slot.fence), "warm fence")) {
+			gxvkLog("display: no warm work");
+			return false;
+		}
+	}
+	if (m_warmTimed) {
+		VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		queries.queryCount = 2 * kWarmSlots;
+		if (!gxvkOk(vkCreateQueryPool(m_device, &queries, nullptr, &d.warmQueries), "warm query pool")) {
+			gxvkLog("display: no warm work");
+			return false;
+		}
+	}
+	const auto image = [&](VkImage &made, VkDeviceMemory &memory, uint32_t size, VkImageUsageFlags usage) {
+		VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		info.imageType = VK_IMAGE_TYPE_2D;
+		info.format = VK_FORMAT_R8G8B8A8_UNORM;
+		info.extent = {size, size, 1};
+		info.mipLevels = info.arrayLayers = 1;
+		info.samples = VK_SAMPLE_COUNT_1_BIT;
+		info.tiling = VK_IMAGE_TILING_OPTIMAL;
+		info.usage = usage;
+		if (!gxvkOk(vkCreateImage(m_device, &info, nullptr, &made), "warm image")) return false;
+		VkMemoryRequirements need{};
+		vkGetImageMemoryRequirements(m_device, made, &need);
+		VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		allocate.allocationSize = need.size;
+		uint32_t type = 0;
+		return findMemoryType(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, type) && (allocate.memoryTypeIndex = type, true) &&
+		       gxvkOk(vkAllocateMemory(m_device, &allocate, nullptr, &memory), "warm image memory") &&
+		       gxvkOk(vkBindImageMemory(m_device, made, memory, 0), "warm image bind");
+	};
+	if (!image(d.warmFrom, d.warmFromMemory, 512, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+	    !image(d.warmTo, d.warmToMemory, 1024, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+		gxvkLog("display: no warm work");
+		return false;
+	}
+	d.warmBlits = m_warmFixed ? m_warmFixed : 4;
+	d.warmFailed = false;
+	d.warmReady = true;
+	return true;
+}
+
+// Warm work for this frame of eyes, recorded if it may be wanted (the gate
+// decides, displayWarmSubmit): the slot it is in, or -1. None while the warm
+// work handed over last is still with the GPU in every slot.
+int GXVkPipeline::displayWarmRecord()
+{
+	Display &d = m_display;
+	if (m_warmEyes.load() + 1 < (unsigned)m_warmAfter || m_warmRun.load() >= (unsigned)m_warmMost || !displayWarmCreate()) return -1;
+	int index = -1;
+	for (int i = 0; i < kWarmSlots && index < 0; i++) {
+		if (!d.warm[i].busy) index = i;
+	}
+	if (index < 0) {
+		d.warmSkipped++;
+		return -1;
+	}
+	WarmSlot &slot = d.warm[index];
+	const VkCommandBuffer cmd = slot.cmd;
+	vkResetCommandBuffer(cmd, 0);
+	VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (!gxvkOk(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer(warm)")) return -1;
+	if (m_warmTimed) {
+		vkCmdResetQueryPool(cmd, d.warmQueries, 2 * (uint32_t)index, 2);
+		// Once everything before it on the queue has finished: the eyes' time
+		// is not counted as the warm work's.
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.warmQueries, 2 * (uint32_t)index);
+	}
+	const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	if (!d.warmCleared) {
+		VkImageMemoryBarrier barriers[2]{};
+		for (VkImageMemoryBarrier &barrier : barriers) {
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barrier.subresourceRange = whole;
+		}
+		barriers[0].image = d.warmFrom;
+		barriers[1].image = d.warmTo;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+		const VkClearColorValue grey{{0.5f, 0.5f, 0.5f, 1.0f}};
+		vkCmdClearColorImage(cmd, d.warmFrom, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &whole);
+		barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, barriers);
+	}
+	VkImageBlit region{};
+	region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	region.srcOffsets[1] = {512, 512, 1};
+	region.dstOffsets[1] = {1024, 1024, 1};
+	VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+	after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	after.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	for (int i = 0; i < d.warmBlits; i++) {
+		// Each blit writes over the one before it, the warm work before included.
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+		vkCmdBlitImage(cmd, d.warmFrom, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.warmTo, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+		               VK_FILTER_LINEAR);
+	}
+	if (m_warmTimed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d.warmQueries, 2 * (uint32_t)index + 1);
+	if (!gxvkOk(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(warm)")) return -1;
+	slot.blits = d.warmBlits;
+	return index;
+}
+
+// m_gate held, after the eyes and what went on behind them: the warm work
+// recorded for them goes onto the queue if the game has handed nothing over
+// for long enough, and has nothing waiting and nothing left on the GPU.
+bool GXVkPipeline::displayWarmSubmit(int index)
+{
+	Display &d = m_display;
+	const unsigned eyes = m_warmEyes.load();
+	if (eyes < (unsigned)m_warmAfter || m_warmRun.load() >= (unsigned)m_warmMost || !m_parked.empty() || !displayGpuIdle(1)) return false;
+	WarmSlot &slot = d.warm[index];
+	VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	info.commandBufferCount = 1;
+	info.pCommandBuffers = &slot.cmd;
+	if (!gxvkOk(vkQueueSubmit(m_queue, 1, &info, slot.fence), "vkQueueSubmit(warm)")) return false;
+	m_warmRun.fetch_add(1);
+	slot.busy = true;
+	d.warmCleared = true;
+	d.warmSent++;
+	d.warmLastBlits = slot.blits;
+	trace(GXVK_TRACE_WARM, 1, slot.blits, d.warmLast, eyes);
+	return true;
+}
+
+// Warm work the GPU has finished: how long it took, and from that how many
+// blits the next gets, at most twice or half as many as this one had.
+void GXVkPipeline::displayWarmMeasured(WarmSlot &slot, int index)
+{
+	Display &d = m_display;
+	if (!m_warmTimed) return;
+	uint64_t stamps[2] = {};
+	if (vkGetQueryPoolResults(m_device, d.warmQueries, 2 * (uint32_t)index, 2, sizeof(stamps), stamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) !=
+	    VK_SUCCESS)
+		return;
+	const uint64_t ticks = (stamps[1] - stamps[0]) & m_warmTickMask;
+	const int64_t micros = (int64_t)((double)ticks * m_warmTickNs / 1000.0 + 0.5);
+	d.warmLast = micros;
+	d.warmMicros += (uint64_t)micros;
+	if (m_warmFixed) return;
+	const double want = micros > 0 ? (double)slot.blits * m_warm / (double)micros : 2.0 * slot.blits;
+	const double next = std::min(2.0 * slot.blits, std::max(0.5 * slot.blits, want));
+	d.warmBlits = std::min(512, std::max(1, (int)(next + 0.5)));
 }
 
 // Before the display thread stops drawing for a while (the session ends, or
@@ -1084,7 +1276,7 @@ int GXVkPipeline::traceDump(const char *path)
 	}
 	fputs("# gxvk trace v1\n", file);
 	fputs("# 1=WAKE 2=BEGUN 3=EYES_SENT 4=END 5=EYES_DONE 6=PRESENT_IN 7=PRESENT_ON 8=GAME_DONE 9=PUBLISH 10=ORDER 11=WIDE "
-	      "12=BOUNDARY 13=DROPS 14=BENCH; thread 0=game 1=display 2=other; ns: steady clock\n",
+	      "12=BOUNDARY 13=DROPS 14=BENCH 15=WARM 16=CLOCK; thread 0=game 1=display 2=other; ns: steady clock\n",
 	      file);
 	for (const TraceRecord &r : records)
 		fprintf(file, "%lld,%u,%u,%lld,%lld,%lld\n", (long long)r.ns, r.kind, r.thread, (long long)r.a, (long long)r.b, (long long)r.c);
@@ -1229,9 +1421,15 @@ void GXVkPipeline::displayAfterFrame()
 // room (displayPublish), whether the wide window after the eyes holds now
 // (rule 3 and debug.gxvk.gatewide), and how many whole milliseconds the
 // game's thread has waited for the GPU at its frame boundaries since the
-// start (m_boundaryWaitNs, nextGeneration). Thirteen counts.
+// start (m_boundaryWaitNs, nextGeneration). Then the warm work's: how often
+// it went onto the queue, how many microseconds of it were measured on the
+// GPU (both since the start), and how many blits the last one had (the
+// display thread's own counts: it is the only caller). Sixteen counts.
 void GXVkPipeline::displayGateStats(unsigned *out)
 {
+	out[13] = m_display.warmSent;
+	out[14] = (unsigned)m_display.warmMicros;
+	out[15] = (unsigned)m_display.warmLastBlits;
 	{
 		std::lock_guard<std::mutex> hold(m_published);
 		out[10] = m_pubDropped;
@@ -1264,8 +1462,29 @@ extern "C" void gxvk_DisplayAfterFrame(void)
 }
 extern "C" void gxvk_DisplayGateStats(unsigned *out)
 {
-	for (int i = 0; i < 13; i++) out[i] = 0;
+	for (int i = 0; i < 16; i++) out[i] = 0;
 	if (GXVkPipeline *host = gxvkHost()) host->displayGateStats(out);
+}
+// The rig: the warm work's counts. wait: everything the display thread
+// handed over is waited for first, so that each counts as finished.
+void GXVkPipeline::displayWarmTest(unsigned *out, bool wait)
+{
+	Display &d = m_display;
+	if (wait) displayCollect(true);
+	out[0] = d.warmSent;
+	out[1] = (unsigned)d.warmMicros;
+	out[2] = (unsigned)d.warmLastBlits;
+	out[3] = m_warmEyes.load();
+	out[4] = m_warmRun.load();
+	out[5] = d.warmSkipped;
+	out[6] = (unsigned)m_warm;
+	out[7] = d.warmReady ? 1 : 0;
+	out[8] = (unsigned)d.warmBlits;
+}
+extern "C" void gxvk_TestWarm(unsigned *out, int wait)
+{
+	for (int i = 0; i < 9; i++) out[i] = 0;
+	if (GXVkPipeline *host = gxvkHost()) host->displayWarmTest(out, wait != 0);
 }
 extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *state)
 {

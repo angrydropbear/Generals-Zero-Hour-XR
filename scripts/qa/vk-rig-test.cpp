@@ -2819,7 +2819,7 @@ static void caseTrace()
 	check(file != nullptr, "%s: %s is there", n, path.c_str());
 	if (!file) return;
 	char line[256];
-	int lines = 0, eyes = 0, presents = 0, publications = 0, bench = 0, backwards = 0, bad = 0;
+	int lines = 0, eyes = 0, presents = 0, publications = 0, bench = 0, backwards = 0, bad = 0, warm = 0;
 	bool header = false, kinds = false;
 	long long last = 0;
 	while (fgets(line, sizeof(line), file)) {
@@ -2844,6 +2844,7 @@ static void caseTrace()
 		presents += kind == GXVK_TRACE_PRESENT_IN && thread == 0;
 		publications += kind == GXVK_TRACE_PUBLISH && thread == 0;
 		bench += kind == GXVK_TRACE_BENCH;
+		warm += kind == GXVK_TRACE_WARM && thread == 1;
 	}
 	fclose(file);
 	check(header && kinds, "%s: the file begins with its two lines of header", n);
@@ -2852,6 +2853,9 @@ static void caseTrace()
 	      presents, publications);
 	check(bench == 2, "%s: the window opened and closed (%d)", n, bench);
 	check(backwards == 0, "%s: the time column never goes back (%d times it did)", n, backwards);
+	unsigned counts[9];
+	gxvk_TestWarm(counts, 0);
+	check(counts[6] ? warm > 0 : warm == 0, "%s: warm work on the queue %d times (debug.gxvk.warm %u)", n, warm, counts[6]);
 }
 
 static void caseDisplay(IDirect3DDevice8 *dev)
@@ -3092,6 +3096,87 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 	check(last.rgba == lastByGame.rgba, "%s: after %d frames with both threads at work the eye shows the last frame, byte for byte", n, kFrames);
 	check(g_displayReleased.load() >= published - 2, "%s: publications the display thread is done with come back (%d of %d)", n,
 	      g_displayReleased.load(), published);
+
+	// ---- Warm work (debug.gxvk.warm; GXVK_WARM here) ---------------------------
+	// Frames of eyes while the game hands over nothing: after warmafter of them
+	// warm work goes behind the eyes, warmmost times in a row at most, and none
+	// from the game's next Present on until warmafter frames of eyes again.
+	// Unset, none ever, and nothing of it is made.
+	{
+		const char *w = "warm";
+		const auto setting = [](const char *name, int unset, int low, int high) {
+			const char *value = getenv(name);
+			return std::min(high, std::max(low, value && *value ? atoi(value) : unset));
+		};
+		const int target = setting("GXVK_WARM", 0, 0, 12000), after = setting("GXVK_WARMAFTER", 2, 1, 72),
+		          most = setting("GXVK_WARMMOST", 72, 1, 7200);
+		unsigned counts[9];
+		gxvk_TestWarm(counts, 0);
+		check(counts[6] == (unsigned)target, "%s: the setting is %u (GXVK_WARM asks for %d)", w, counts[6], target);
+		const unsigned before = counts[0]; // (frames of eyes with the game slower than them above may have had some)
+		// A frame of the game's that goes straight onto the queue (the display
+		// thread has not drawn for longer than it waits for), and its picture.
+		const auto present = [&](int turn) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			displayBoardFrame(dev, eyeA, eyeB, turn);
+			keepWorld();
+		};
+		// So many frames of eyes on a thread of their own, each waited for with
+		// its warm work: whether each handed warm work over.
+		const auto frames = [&](int count) {
+			std::vector<int> warmed;
+			std::thread([&] {
+				unsigned before[9], now[9];
+				gxvk_TestWarm(before, 1);
+				for (int i = 0; i < count; i++) {
+					unsigned shown = 0;
+					displayFrame(&shown, nullptr);
+					gxvk_TestWarm(now, 1);
+					warmed.push_back((int)(now[0] - before[0]));
+					before[0] = now[0];
+				}
+				gxvk_DisplayRest();
+			}).join();
+			return warmed;
+		};
+		const auto none = [](const std::vector<int> &warmed, int from, int to) {
+			int sum = 0;
+			for (int i = from; i < to && i < (int)warmed.size(); i++) sum += warmed[(size_t)i];
+			return sum == 0;
+		};
+		const auto every = [](const std::vector<int> &warmed, int from, int to) {
+			bool all = to <= (int)warmed.size();
+			for (int i = from; i < to && all; i++) all = warmed[(size_t)i] == 1;
+			return all;
+		};
+		const int first = std::min(10, most);
+		present(100);
+		const std::vector<int> one = frames(after - 1 + first);
+		if (!target) {
+			const std::vector<int> two = frames(after + 5);
+			gxvk_TestWarm(counts, 0);
+			check(none(one, 0, (int)one.size()) && none(two, 0, (int)two.size()) && counts[0] == 0 && before == 0,
+			      "%s: off, no warm work behind %d frames of eyes with the game handing over nothing (%u)", w, (int)(one.size() + two.size()),
+			      counts[0]);
+			check(counts[7] == 0 && counts[5] == 0, "%s: off, nothing of it was made", w);
+		} else {
+			check(none(one, 0, after - 1), "%s: none in the first %d frames of eyes after the game's Present", w, after - 1);
+			check(every(one, after - 1, after - 1 + first), "%s: then with every frame of eyes (%d)", w, first);
+			present(101);
+			const int count = after - 1 + most + 5;
+			const std::vector<int> two = frames(count);
+			gxvk_TestWarm(counts, 0);
+			check(!two.empty() && two[0] == 0, "%s: none with the first frame of eyes after the game's next Present", w);
+			check(none(two, 0, after - 1), "%s: none in the first %d frames of eyes after it", w, after - 1);
+			check(every(two, after - 1, after - 1 + most), "%s: then %d in a row: the count began again at the Present", w, most);
+			check(none(two, after - 1 + most, count) && counts[4] == (unsigned)most, "%s: and no more after %d in a row (%u)", w, most, counts[4]);
+			check(counts[3] == (unsigned)count, "%s: %u frames of eyes counted since the game's last Present (%d)", w, counts[3], count);
+			check(counts[5] == 0, "%s: never without a free slot when each was waited for (%u)", w, counts[5]);
+			check(counts[0] - before == (unsigned)(first + most), "%s: %u handed over here (%d)", w, counts[0] - before, first + most);
+			printf("warm: %u handed over, %u us measured on the GPU in all (mean %u us, target %d), the last with %u blits, the next with %u\n",
+			       counts[0], counts[1], counts[0] ? counts[1] / counts[0] : 0, target, counts[2], counts[8]);
+		}
+	}
 	caseTrace();
 	d3d8gles_BeginXRFrame(false, false);
 }
