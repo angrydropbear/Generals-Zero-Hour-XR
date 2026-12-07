@@ -2792,12 +2792,75 @@ static int plainError(const Frame &want, const Frame &got, int limit, int &count
 	return worst;
 }
 
+// The trace of display mode (debug.gxvk.trace; GXVK_TRACE here). Unset: no
+// trace, nothing recorded, nothing written. Set to 1: after the frames of
+// caseDisplay it holds their events, and is written out as text.
+static void caseTrace()
+{
+	const char *n = "trace";
+	const char *asked = getenv("GXVK_TRACE");
+	const std::string path = g_outDir + "/gxvk_trace.csv";
+	remove(path.c_str());
+	if (!asked || !*asked) {
+		check(gxvk_TraceOn() == 0, "%s: off unless asked for", n);
+		gxvk_Trace(GXVK_TRACE_BENCH, 2, 0, 0);
+		check(gxvk_TraceDump(path.c_str()) == 0, "%s: off, a dump writes no records", n);
+		FILE *file = fopen(path.c_str(), "rb");
+		check(file == nullptr, "%s: off, a dump writes no file", n);
+		if (file) fclose(file);
+		return;
+	}
+	if (atoi(asked) != 1) return;
+	check(gxvk_TraceOn() == 1, "%s: on with GXVK_TRACE=1", n);
+	gxvk_Trace(GXVK_TRACE_BENCH, 2, 0, 0);
+	const int records = gxvk_TraceDump(path.c_str());
+	check(records > 0, "%s: the dump wrote %d records to %s", n, records, path.c_str());
+	FILE *file = fopen(path.c_str(), "rb");
+	check(file != nullptr, "%s: %s is there", n, path.c_str());
+	if (!file) return;
+	char line[256];
+	int lines = 0, eyes = 0, presents = 0, publications = 0, bench = 0, backwards = 0, bad = 0;
+	bool header = false, kinds = false;
+	long long last = 0;
+	while (fgets(line, sizeof(line), file)) {
+		lines++;
+		if (lines == 1) {
+			header = strcmp(line, "# gxvk trace v1\n") == 0;
+			continue;
+		}
+		if (lines == 2) {
+			kinds = strncmp(line, "# 1=WAKE ", 9) == 0;
+			continue;
+		}
+		long long ns = 0, a = 0, b = 0, c = 0;
+		unsigned kind = 0, thread = 0;
+		if (sscanf(line, "%lld,%u,%u,%lld,%lld,%lld", &ns, &kind, &thread, &a, &b, &c) != 6) {
+			bad++;
+			continue;
+		}
+		if (ns < last) backwards++;
+		last = ns;
+		eyes += kind == GXVK_TRACE_EYES_SENT && thread == 1;
+		presents += kind == GXVK_TRACE_PRESENT_IN && thread == 0;
+		publications += kind == GXVK_TRACE_PUBLISH && thread == 0;
+		bench += kind == GXVK_TRACE_BENCH;
+	}
+	fclose(file);
+	check(header && kinds, "%s: the file begins with its two lines of header", n);
+	check(bad == 0 && lines - 2 == records, "%s: %d lines of six numbers, as many as records (%d, %d not read)", n, lines - 2, records, bad);
+	check(eyes > 0 && presents > 0 && publications > 0, "%s: eyes on the queue %d, Presents handed over %d, publications %d", n, eyes,
+	      presents, publications);
+	check(bench == 2, "%s: the window opened and closed (%d)", n, bench);
+	check(backwards == 0, "%s: the time column never goes back (%d times it did)", n, backwards);
+}
+
 static void caseDisplay(IDirect3DDevice8 *dev)
 {
 	const char *n = "display";
 	const float transparent[4] = {0, 0, 0, 0};
 	g_displayEye = gxvk_TestEyeImage(kFormatSRGB, kHostEye, kHostEye);
 	check(g_displayEye != nullptr && g_xrVk.reaim != 0, "%s: an image for the display thread's eye, and the re-aim program", n);
+	gxvk_Trace(GXVK_TRACE_BENCH, 1, 0, 0); // with GXVK_TRACE=1: what follows is the trace's window, as the bench's is
 	int published = 0;
 	const auto publish = [&](XrVkList *list) {
 		gxvk_Publish(list, displayRelease);
@@ -3029,6 +3092,7 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 	check(last.rgba == lastByGame.rgba, "%s: after %d frames with both threads at work the eye shows the last frame, byte for byte", n, kFrames);
 	check(g_displayReleased.load() >= published - 2, "%s: publications the display thread is done with come back (%d of %d)", n,
 	      g_displayReleased.load(), published);
+	caseTrace();
 	d3d8gles_BeginXRFrame(false, false);
 }
 

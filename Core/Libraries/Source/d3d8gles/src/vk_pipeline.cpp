@@ -1613,7 +1613,10 @@ private:
 	// The game's thread's side.
 	bool displayQueueSubmit(Submission &sent);
 	bool displaySend(const Submission &sent);
-	void displayFlushParked(bool all = true);
+	// why and thread: only for the trace (PRESENT_ON). why: 0 behind the eyes,
+	// 1 the display thread's watch after the frame's end, 2 sent after waiting
+	// in vain, 3 a refresh without eyes or the display thread coming to rest.
+	void displayFlushParked(bool all, int why, uint32_t thread);
 	void displayBeforeWait(const std::vector<Submission> &submissions);
 	void displayCapture();
 	void displayDropPictures(Pictures *pictures);
@@ -1711,7 +1714,7 @@ private:
 	unsigned m_pubDropped = 0; // publications that went back untaken for want of room (m_published is held)
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
 	VkFence m_worldFence = VK_NULL_HANDLE; // the game's last submission on the queue, until it is known to be finished
-	bool displayGpuIdle();
+	bool displayGpuIdle(uint32_t thread); // thread: for the trace (GAME_DONE)
 	void displayForget(const std::vector<VkFence> &fences);
 	// What went onto the queue since the display thread's last eyes, and how
 	// often its eyes found more than one submission before them.
@@ -1726,6 +1729,33 @@ private:
 	std::mutex m_published; // the two lists below
 	std::vector<Publication *> m_pubPending, m_pubReturned;
 	unsigned m_pubSerial = 0;
+	// debug.gxvk.trace 1 (GXVK_TRACE elsewhere): what happened around each
+	// refresh, event by event, with one clock (gxvkNanos), for a look at the
+	// frames the runtime drops (vk_display.cpp, gxvk_Trace; the kinds are
+	// GXVK_TRACE_* in gxvk_host.h). A ring of the newest records, written by
+	// any thread without a lock: each takes the next index. Off, there is no
+	// ring and a trace point is one test of m_trace.
+	struct TraceRecord {
+		int64_t ns;
+		uint32_t kind;
+		uint32_t thread; // 0 the game's, 1 the display thread, 2 another
+		int64_t a, b, c;
+	};
+	static constexpr uint64_t kTraceRecords = 1u << 17;
+	TraceRecord *m_trace = nullptr; // set once, before any thread but the first exists
+	std::atomic<uint64_t> m_traceNext{0};
+	int64_t m_traceEyesSent = 0; // the display thread's: when the eyes handed over last went on (their EYES_SENT), 0 once traced
+public:
+	// The time of the record, or 0 with the trace off.
+	int64_t trace(uint32_t kind, uint32_t thread, int64_t a = 0, int64_t b = 0, int64_t c = 0)
+	{
+		return m_trace ? traceWrite(kind, thread, a, b, c) : 0;
+	}
+	int64_t traceWrite(uint32_t kind, uint32_t thread, int64_t a, int64_t b, int64_t c);
+	bool traceOn() const { return m_trace != nullptr; }
+	int traceDump(const char *path);
+	void traceEyesDone(int64_t waitedMicros);
+private:
 	std::mutex m_hostProgramLock; // m_hostPrograms, which the display thread copies
 
 	// The texture draws go to; null for the backbuffer.
@@ -2044,6 +2074,10 @@ bool GXVkPipeline::createDevice()
 	if (m_threadSetting > 0) startRecorder();
 	// Display mode (vk_display.cpp): off unless asked for.
 	m_present = gxvkSetting("debug.gxvk.present", "GXVK_PRESENT") > 0 ? 1 : 0;
+	if (gxvkSetting("debug.gxvk.trace", "GXVK_TRACE") == 1 && !m_trace) {
+		m_trace = new TraceRecord[kTraceRecords](); // all zero: a record not yet written has no time
+		gxvkLog("debug.gxvk.trace: the newest %u events of display mode are kept for gxvk_TraceDump", (unsigned)kTraceRecords);
+	}
 	m_gateWindow = (int64_t)gxvkSetting("debug.gxvk.gate", "GXVK_GATE", 4000) * 1000;
 	m_gateOne = gxvkSetting("debug.gxvk.gateone", "GXVK_GATEONE", 4);
 	m_gateWindowLong = (int64_t)gxvkSetting("debug.gxvk.gatelong", "GXVK_GATELONG", 11000) * 1000;
@@ -2530,16 +2564,22 @@ bool GXVkPipeline::waitForGpu()
 // nearly always finished), which frees the part of the streaming buffer the
 // new generation will fill. Nothing may be recorded and not yet handed over
 // when this is called. In display mode the time the wait takes is added to
-// m_boundaryWaitNs: what the window after the eyes under rule 3 goes by.
+// m_boundaryWaitNs: what the window after the eyes under rule 3 goes by. A
+// wait of more than a millisecond is traced (BOUNDARY).
 static int64_t gxvkNanos(); // vk_display.cpp
 void GXVkPipeline::nextGeneration()
 {
 	m_settleDue = false;
 	m_hostEyesInFlight = 0;
 	if (m_flights.size() >= m_flightDepth) {
-		const int64_t began = m_present ? gxvkNanos() : 0;
+		const bool timed = m_present || m_trace;
+		const int64_t began = timed ? gxvkNanos() : 0;
 		while (m_flights.size() >= m_flightDepth) finishOldest();
-		if (m_present) m_boundaryWaitNs.fetch_add(gxvkNanos() - began);
+		if (timed) {
+			const int64_t waited = gxvkNanos() - began;
+			if (m_present) m_boundaryWaitNs.fetch_add(waited);
+			if (waited > 1000000) trace(GXVK_TRACE_BOUNDARY, 0, waited);
+		}
 	}
 	Flight ended;
 	ended.serial = m_submitSerial;

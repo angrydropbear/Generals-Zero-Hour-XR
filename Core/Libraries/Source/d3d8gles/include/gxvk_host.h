@@ -182,6 +182,53 @@ void gxvk_DisplayIdle(void);
 // swapchain is destroyed.
 void gxvk_DisplayForgetImages(void);
 
+// ---- The trace (debug.gxvk.trace 1, GXVK_TRACE=1 elsewhere) ----------------
+//
+// Events of display mode, refresh by refresh, with one clock (the backend's
+// steady clock in nanoseconds), kept in a ring of the newest 131072 (about
+// two minutes of the heavy match) for a look at the frames the runtime drops.
+// Off unless the switch is 1: then there is no ring and every call below does
+// nothing. Any thread; nothing here waits for anything.
+//
+// The kinds, and what a, b and c are. The backend records 3, 5 to 12; the
+// host the rest.
+#define GXVK_TRACE_WAKE 1u        // display thread, xrWaitFrame returned: predictedDisplayTime, predictedDisplayPeriod, shouldRender
+#define GXVK_TRACE_BEGUN 2u       // display thread, xrBeginFrame returned: its XrResult
+#define GXVK_TRACE_EYES_SENT 3u   // display thread, the eyes onto the queue: rule of the queue (2 or 3; 0 or 1 below gateone 2),
+                                  // 1 if the GPU had not finished the game's commands, serial of the publication shown (-1 none)
+#define GXVK_TRACE_END 4u         // display thread, xrEndFrame returned: eyes shown, a picture not shown before, 0
+#define GXVK_TRACE_EYES_DONE 5u   // display thread, at the wake-up after eyes: 1 if they were off the GPU by then, their EYES_SENT
+                                  // time, microseconds gxvk_DisplayWaitEyes measured (-1 not used, -2 it waited in vain)
+#define GXVK_TRACE_PRESENT_IN 6u  // game's thread, a Present handed over: its serial, 1 parked / 0 straight on, ns since the eyes went on
+#define GXVK_TRACE_PRESENT_ON 7u  // a parked Present onto the queue: its serial, why (0 behind the eyes, 1 the display thread's
+                                  // watch after the frame's end, 2 sent after waiting in vain, 3 a refresh without eyes or at rest)
+#define GXVK_TRACE_GAME_DONE 8u   // the backend learnt that the GPU finished the game's commands: 0 by a look (it finished
+                                  // then or before: an upper bound), 1 the game's thread waited for them
+#define GXVK_TRACE_PUBLISH 9u     // game's thread, gxvk_Publish: the publication's serial, 1 if one went back unseen for it
+#define GXVK_TRACE_ORDER 10u      // display thread, rule 4 changed its choice: the new rule (2 or 3), eyes and Presents of the count
+#define GXVK_TRACE_WIDE 11u       // display thread, the wide window changed: new value, ns the game waited and ns the count took
+#define GXVK_TRACE_BOUNDARY 12u   // game's thread, a frame boundary waited more than 1 ms for the GPU: ns waited
+#define GXVK_TRACE_DROPS 13u      // game's thread, the runtime's counters read (D1): frames dropped since the last, in total
+#define GXVK_TRACE_BENCH 14u      // game's thread, the bench: 1 its measured window opens, 2 it closes
+// The thread an event of the host's is put down to goes in kind's high bits:
+// kind | GXVK_TRACE_DISPLAY for the display thread; without it, the game's.
+#define GXVK_TRACE_DISPLAY (1u << 16)
+
+// 1 if the trace is on: the host can skip working out what it would record.
+int gxvk_TraceOn(void);
+// One event, the time taken here. kind: a GXVK_TRACE_*, | GXVK_TRACE_DISPLAY
+// from the display thread.
+void gxvk_Trace(unsigned kind, long long a, long long b, long long c);
+// The display thread, right after the wake-up: EYES_DONE for the eyes handed
+// over in the refresh before, if any (a look at their fence, no wait).
+// waitedMicros: what gxvk_DisplayWaitEyes returned for them, -1 if it was
+// not called, -2 if it waited in vain.
+void gxvk_TraceEyesDone(long long waitedMicros);
+// Writes the ring, oldest first, as text to `path`: "# gxvk trace v1", a line
+// naming the kinds, then one record a line: ns,kind,thread,a,b,c. Returns the
+// records written; 0 (and no file) with the trace off.
+int gxvk_TraceDump(const char *path);
+
 // Either thread. Both threads use one queue, and an OpenXR runtime uses it
 // too inside xrBeginFrame, xrEndFrame and the calls that acquire, wait for
 // and release a swapchain image: those calls go between these two.

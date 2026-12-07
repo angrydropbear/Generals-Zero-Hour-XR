@@ -1963,6 +1963,19 @@ static void xrBenchFrame(XrHello &x,double nowMs,double waitMs,double engineMs,d
 	const XrBenchPhase before=x.benchPhase;
 	x.benchPhase=phase;
 	XR_LOG("B1 phase=%s lf=%u %s",xrBenchPhaseName(phase),logicFrame,XrGameBoot_BenchScene());
+	// GeneralsX @feature Vulkan 07/12/2026 debug.gxvk.trace (gxvk_host.h): the
+	// measured window in the trace; at its close the trace is written out, to
+	// the app's own files folder as the backend's captures are.
+	if(phase==XrBenchPhase::Measure) gxvk_Trace(GXVK_TRACE_BENCH,1,0,0);
+	if(before==XrBenchPhase::Measure && phase==XrBenchPhase::Done && gxvk_TraceOn()) {
+		gxvk_Trace(GXVK_TRACE_BENCH,2,0,0);
+		const char *folder=getenv("GXVK_CAPTURE_DIR");
+		if(folder && *folder) {
+			const std::string path=std::string(folder)+"/gxvk_trace.csv";
+			const int records=gxvk_TraceDump(path.c_str());
+			XR_LOG("T1 trace: %d records to %s",records,path.c_str());
+		} else XR_LOGE("T1 trace: no files folder to write it to (GXVK_CAPTURE_DIR)");
+	}
 	if(phase==XrBenchPhase::Measure) {
 		int width=0,height=0;xrStereoExtent(x.viewWidth,x.viewHeight,width,height,x.layout.resolutionTier);
 		XR_LOG("B1 scene eye=%dx%d tier=%d zoom=%.2f coverage=%.3f board=%.2fm stereo=%d multiview=%d pose=%d",width,height,

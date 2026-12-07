@@ -92,6 +92,9 @@ static void updateDiagnostics(XrHello &x,const XrView *views,const XrControllerS
 			// drop = compositor frames dropped since the previous line / in total;
 			// lf = logic frame, tick = logic ticks per second, draws = per frame.
 			const float dropTotal=d.runtime.dropped,dropped=xrDiagSince(dropTotal,d.droppedLogged);
+			// GeneralsX @feature Vulkan 07/12/2026 The same two numbers in the
+			// trace (debug.gxvk.trace, gxvk_host.h), as they stand in this line.
+			gxvk_Trace(GXVK_TRACE_DROPS,(long long)dropped,(long long)dropTotal,0);
 			XR_LOG("D1 fps=%.1f/%.0f frame=%.1f max=%.1f stale=%u game=%.1f eyes=%.1f hands=%.2f hud=%.2f wait=%.1f gpu=%.1fms/%.0f%% cpu=%.1fms/%.0f%% drop=%.0f/%.0f lf=%u tick=%.1f draws=%.0f | source=%d board=%d(%s) down=%u tap=%u drag=%u atk=%u swipe=%u void=%u cancel=%u lostL=%u lostR=%u last=%s",
 				p.fps,p.periodMs>0 ? 1000/p.periodMs:0.0f,p.shown.frame,p.shown.frameMax,p.staleTotal,p.shown.engine,p.shown.eyes,
 				p.shown.hands,p.shown.hud,p.shown.wait,d.runtime.appGpuMs,d.runtime.gpuPercent,d.runtime.appCpuMs,d.runtime.cpuPercent,

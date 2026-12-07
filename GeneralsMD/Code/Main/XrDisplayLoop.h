@@ -192,7 +192,7 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 	uint32_t count=0;
 	const int session=d.sessionState.load();
 	const bool visible=session==XR_SESSION_STATE_VISIBLE || session==XR_SESSION_STATE_FOCUSED;
-	unsigned serial=0;bool eyes=true;
+	unsigned serial=0;bool eyes=true,fresh=false;
 	const auto *scene=static_cast<const XrDisplayScene *>(gxvk_DisplayAcquire(&serial));
 	d.lap(2,xrPerfNow());
 	if(scene) {
@@ -202,7 +202,8 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 			layer.space=x.localSpace;layer.viewCount=2;layer.views=layerViews;
 			layers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
 			++d.shown;
-			if(serial!=d.lastSerial) ++d.pictures;
+			fresh=serial!=d.lastSerial;
+			if(fresh) ++d.pictures;
 			d.lastSerial=serial;
 		} else {++d.roomOnly;eyes=false;}
 	} else {++d.roomOnly;eyes=false;}
@@ -216,6 +217,7 @@ static bool xrDisplayFrame(XrHello &x,const XrFrameState &state) {
 	xrDisplayLock(d);
 	const XrResult ended=xrEndFrame(x.session,&end);
 	gxvk_QueueUnlock();
+	if(d.trace) gxvk_Trace(GXVK_TRACE_END|GXVK_TRACE_DISPLAY,eyes ? 1:0,fresh ? 1:0,0);
 	d.lap(8,xrPerfNow());
 	if(!XR_SUCCEEDED(ended)) XR_LOGE("display: xrEndFrame failed: %d",int(ended));
 	return XR_SUCCEEDED(ended);
@@ -225,6 +227,7 @@ static void xrDisplayLoop(XrHello &x) {
 	XrDisplayThread &d=x.display;
 	pthread_setname_np(pthread_self(),"xr-display");
 	d.hands.display=true;
+	d.trace=gxvk_TraceOn()!=0; // debug.gxvk.trace: set once, when the backend started
 	bool named=false;
 	bool worked=false; // frames were made since the thread last came to rest
 	for(;;) {
@@ -265,11 +268,19 @@ static void xrDisplayLoop(XrHello &x) {
 		XrResult r=xrWaitFrame(x.session,&waitInfo,&state);
 		const double began=xrPerfNow();
 		if(XR_SUCCEEDED(r)) {
+			if(d.trace) {
+				// The wake-up, and whether the eyes of the refresh before were off
+				// the GPU by now (gxvk_host.h, the trace).
+				gxvk_Trace(GXVK_TRACE_WAKE|GXVK_TRACE_DISPLAY,state.predictedDisplayTime,state.predictedDisplayPeriod,state.shouldRender);
+				gxvk_TraceEyesDone(d.traceWaited);
+				d.traceWaited=-1;
+			}
 			XrFrameBeginInfo beginInfo={XR_TYPE_FRAME_BEGIN_INFO,nullptr};
 			d.mark=began;d.locked=0;
 			xrDisplayLock(d);
 			r=xrBeginFrame(x.session,&beginInfo);
 			gxvk_QueueUnlock();
+			if(d.trace) gxvk_Trace(GXVK_TRACE_BEGUN|GXVK_TRACE_DISPLAY,int(r),0,0);
 			d.lap(1,xrPerfNow());
 		}
 		bool ok=XR_SUCCEEDED(r);
@@ -303,6 +314,7 @@ static void xrDisplayLoop(XrHello &x) {
 			// watches its eyes come off the GPU, up to 12 ms after this one.
 			const double left=12.0-(xrPerfNow()-began);
 			const int micros=gxvk_DisplayWaitEyes(left>0 ? int(left*1000):0);
+			d.traceWaited=micros>=0 ? micros:micros==-1 ? -2:-1; // for the next EYES_DONE
 			if(micros==-1) ++d.gpuMissed;
 			else if(micros>=0) {
 				const double done=xrPerfNow()-began;

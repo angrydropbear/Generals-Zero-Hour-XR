@@ -138,12 +138,14 @@ bool GXVkPipeline::displaySend(const Submission &sent)
 }
 
 // m_gate is held. Whether the GPU has finished everything the game's thread
-// has put on the queue.
-bool GXVkPipeline::displayGpuIdle()
+// has put on the queue. The first call that finds it so is traced (GAME_DONE,
+// a = 0): a look, not a signal, so the GPU finished at that time or before.
+bool GXVkPipeline::displayGpuIdle(uint32_t thread)
 {
 	if (m_worldFence == VK_NULL_HANDLE) return true;
 	if (vkGetFenceStatus(m_device, m_worldFence) != VK_SUCCESS) return false;
 	m_worldFence = VK_NULL_HANDLE;
+	trace(GXVK_TRACE_GAME_DONE, thread, 0);
 	return true;
 }
 
@@ -152,26 +154,32 @@ void GXVkPipeline::displayForget(const std::vector<VkFence> &fences)
 {
 	std::lock_guard<std::mutex> hold(m_gate);
 	for (const VkFence fence : fences) {
-		if (fence == m_worldFence) m_worldFence = VK_NULL_HANDLE;
+		if (fence != m_worldFence) continue;
+		m_worldFence = VK_NULL_HANDLE;
+		trace(GXVK_TRACE_GAME_DONE, 0, 1); // learnt by waiting for it (a = 1)
 	}
 }
 
 // m_gate is held. all: everything that waits goes on. Otherwise (behind the
 // display thread's eyes, debug.gxvk.gateone): up to the second Present, which
 // waits for the eyes after these with whatever is behind it.
-void GXVkPipeline::displayFlushParked(bool all)
+void GXVkPipeline::displayFlushParked(bool all, int why, uint32_t thread)
 {
+	const auto send = [&](const Submission &parked) {
+		displaySend(parked);
+		if (parked.present) trace(GXVK_TRACE_PRESENT_ON, thread, (int64_t)parked.serial, why);
+	};
 	if (all) m_gateShut = false;
 	if (!all && m_gateOne >= 2) {
 		// What is not a frame's end waited only for the eyes' frame to end.
 		// Then one Present with what follows it, and that only with the GPU
 		// free of the game's commands.
-		const bool idle = displayGpuIdle();
+		const bool idle = displayGpuIdle(thread);
 		size_t sent = 0;
-		while (sent < m_parked.size() && !m_parked[sent].present) displaySend(m_parked[sent++]);
+		while (sent < m_parked.size() && !m_parked[sent].present) send(m_parked[sent++]);
 		if (idle && sent < m_parked.size()) {
-			displaySend(m_parked[sent++]);
-			while (sent < m_parked.size() && !m_parked[sent].present) displaySend(m_parked[sent++]);
+			send(m_parked[sent++]);
+			while (sent < m_parked.size() && !m_parked[sent].present) send(m_parked[sent++]);
 		}
 		m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
 		if (sent && !m_parked.empty()) m_parkedSince = gxvkNanos();
@@ -180,7 +188,7 @@ void GXVkPipeline::displayFlushParked(bool all)
 	size_t sent = 0;
 	for (; sent < m_parked.size(); sent++) {
 		if (!all && m_gateOne == 1 && m_parked[sent].present && m_presentsSinceComposite > 0) break;
-		displaySend(m_parked[sent]);
+		send(m_parked[sent]);
 	}
 	m_parked.erase(m_parked.begin(), m_parked.begin() + (ptrdiff_t)sent);
 	if (!m_parked.empty()) m_parkedSince = gxvkNanos();
@@ -196,7 +204,7 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 	if (sent.present) m_orderPresents++;
 	// Nobody came for them (the display thread is not drawing): on they go.
 	if (!m_parked.empty() && now - m_parkedSince > (m_gateOne >= 2 ? 50000000 : 25000000)) {
-		displayFlushParked();
+		displayFlushParked(true, 2, 0);
 		m_gateForced++;
 	}
 	// Behind something that waits, everything waits: the order is the game's.
@@ -206,9 +214,10 @@ bool GXVkPipeline::displayQueueSubmit(Submission &sent)
 		park = true; // whatever it is: the eyes' frame has not ended
 	} else if (!park && m_gatePresent && m_gateWindow >= 0) {
 		if (since >= 30000000) park = false; // the display thread is not drawing
-		else if (m_gateOne >= 2) park = since > gateWindow() || !displayGpuIdle();
+		else if (m_gateOne >= 2) park = since > gateWindow() || !displayGpuIdle(0);
 		else park = since > m_gateWindow || (m_gateOne && m_presentsSinceComposite > 0);
 	}
+	if (sent.present) trace(GXVK_TRACE_PRESENT_IN, 0, (int64_t)sent.serial, park ? 1 : 0, since);
 	if (park) {
 		if (m_parked.empty()) m_parkedSince = now;
 		m_parked.push_back(sent);
@@ -236,7 +245,7 @@ void GXVkPipeline::displayBeforeWait(const std::vector<Submission> &submissions)
 	if (!waiting()) return;
 	m_gateTaken.wait_for(hold, std::chrono::milliseconds(m_gateOne >= 2 ? 50 : 16), [&]() { return !waiting(); });
 	if (waiting()) {
-		displayFlushParked();
+		displayFlushParked(true, 2, 0);
 		m_gateForced++;
 	}
 }
@@ -405,6 +414,7 @@ void GXVkPipeline::displayPublish(void *payload, void (*release)(void *))
 	publication->payload = payload;
 	publication->release = release;
 	publication->serial = ++m_pubSerial;
+	bool unseen = false;
 	std::lock_guard<std::mutex> hold(m_published);
 	// The oldest may be the one the display thread can take now, the newest
 	// is the one it should end up with. What is in between stays as well, as
@@ -420,8 +430,10 @@ void GXVkPipeline::displayPublish(void *payload, void (*release)(void *))
 		m_pubReturned.push_back(m_pubPending.back());
 		m_pubPending.pop_back();
 		m_pubDropped++;
+		unseen = true;
 	}
 	m_pubPending.push_back(publication);
+	trace(GXVK_TRACE_PUBLISH, 0, publication->serial, unseen ? 1 : 0);
 }
 
 // The rig: an eye image the display thread drew, read on the game's thread
@@ -865,14 +877,21 @@ bool GXVkPipeline::displaySubmit()
 		frame.submitted = m_lastComposite;
 		// What these eyes found of the game's before them; and after 72 frames
 		// of eyes, which rule holds from here on (rule 4).
-		if (ok && m_gateOne >= 2 && m_gateWindow >= 0) {
+		const bool counted = ok && m_gateOne >= 2 && m_gateWindow >= 0;
+		const int busy = counted || (ok && m_trace) ? (displayGpuIdle(1) ? 0 : 1) : 0;
+		// The trace (EYES_SENT): the rule as it held for these eyes, and the
+		// publication they show. Its time is also what their EYES_DONE names.
+		if (ok && m_trace)
+			m_traceEyesSent = trace(GXVK_TRACE_EYES_SENT, 1, m_gateOne < 2 ? (m_gateOne > 0 ? 1 : 0) : gateBehind() ? 3 : 2, busy,
+			                        frame.publication ? (int64_t)frame.publication->serial : -1);
+		if (counted) {
 			if (!m_orderSince) {
 				// The first count begins: what the game's thread waited before it is not the count's.
 				m_orderSince = m_lastComposite;
 				m_boundaryWaitAllNs += m_boundaryWaitNs.exchange(0);
 			}
 			m_orderEyes++;
-			if (!displayGpuIdle()) {
+			if (busy) {
 				m_orderBusy++;
 				m_orderBusyAll++;
 			}
@@ -884,12 +903,15 @@ bool GXVkPipeline::displaySubmit()
 				// eyes (heavy match, build 39: 0.9 ms a frame against 0.4 with two
 				// in flight): the gate's own doing would count as the GPU's. Never
 				// wide.
+				const bool wideBefore = m_gateWide;
 				m_gateWide = m_flightDepth >= 2 && gxvkWindowChoice(m_lastComposite - m_orderSince, waited);
+				if (m_gateWide != wideBefore) trace(GXVK_TRACE_WIDE, 1, m_gateWide ? 1 : 0, waited, m_lastComposite - m_orderSince);
 				m_orderSince = m_lastComposite;
 				if (m_gateOne >= 4) {
 					const bool before = m_gateLong;
 					m_gateLong = gxvkOrderChoice(before, m_orderEyes, m_orderPresents, m_orderBusy, m_order);
 					if (m_gateLong != before) {
+						trace(GXVK_TRACE_ORDER, 1, m_gateLong ? 3 : 2, m_orderEyes, m_orderPresents);
 						changed = m_gateLong ? 1 : -1;
 						countEyes = m_orderEyes;
 						countPresents = m_orderPresents;
@@ -910,7 +932,7 @@ bool GXVkPipeline::displaySubmit()
 			m_gateShut = true;
 		} else {
 			m_gateShut = false;
-			displayFlushParked(false);
+			displayFlushParked(false, 0, 1);
 		}
 		held = m_gateHeld;
 		direct = m_gateDirect;
@@ -980,7 +1002,7 @@ void GXVkPipeline::displayIdle()
 		std::lock_guard<std::mutex> hold(m_gate);
 		m_gateShut = false;
 		if (m_parked.empty()) return;
-		displayFlushParked();
+		displayFlushParked(true, 3, 1); // (the game's thread too, from displayForgetImages: traced as the display thread's)
 	}
 	m_gateTaken.notify_all();
 }
@@ -1000,6 +1022,99 @@ void GXVkPipeline::displayForgetImages()
 		if (entry.second.view) vkDestroyImageView(m_device, entry.second.view, nullptr);
 	}
 	d.eyes.clear();
+}
+
+// ---------------------------------------------------------------------------
+// The trace (debug.gxvk.trace, m_trace)
+// ---------------------------------------------------------------------------
+
+// Any thread. The record's place is taken first and filled after: a dump made
+// at that moment may find it half written (it is a diagnostic; the dump goes
+// by time, and the ring has room for minutes).
+int64_t GXVkPipeline::traceWrite(uint32_t kind, uint32_t thread, int64_t a, int64_t b, int64_t c)
+{
+	const int64_t ns = gxvkNanos();
+	TraceRecord &record = m_trace[m_traceNext.fetch_add(1, std::memory_order_relaxed) & (kTraceRecords - 1)];
+	record.ns = ns;
+	record.kind = kind;
+	record.thread = thread;
+	record.a = a;
+	record.b = b;
+	record.c = c;
+	return ns;
+}
+
+// The display thread, right after the runtime's wake-up: whether the eyes it
+// handed over last have come off the GPU by now (EYES_DONE). Their frame is
+// the last one begun (d.frame); its fence is only looked at, never waited for.
+// A frame no longer busy is known to be finished (displayCollect or
+// displayWaitEyes found it so). Nothing is traced if no eyes went on since
+// the last call.
+void GXVkPipeline::traceEyesDone(int64_t waitedMicros)
+{
+	Display &d = m_display;
+	if (!m_trace || !m_traceEyesSent || d.open || d.frame < 0) return;
+	const DisplayFrame &frame = d.frames[d.frame];
+	const bool done = !frame.busy || vkGetFenceStatus(m_device, frame.fence) == VK_SUCCESS;
+	trace(GXVK_TRACE_EYES_DONE, 1, done ? 1 : 0, m_traceEyesSent, waitedMicros);
+	m_traceEyesSent = 0;
+}
+
+// Any thread: the ring as it is, oldest first, as text. It is copied first and
+// written after, with no lock of the queue's held. Records go by time: two
+// threads may take their places in one order and their times in the other.
+int GXVkPipeline::traceDump(const char *path)
+{
+	if (!m_trace || !path || !*path) return 0;
+	const uint64_t next = m_traceNext.load();
+	const uint64_t count = next < kTraceRecords ? next : kTraceRecords;
+	std::vector<TraceRecord> records;
+	records.reserve((size_t)count);
+	for (uint64_t i = next - count; i < next; i++) {
+		const TraceRecord &record = m_trace[i & (kTraceRecords - 1)];
+		if (record.ns) records.push_back(record);
+	}
+	std::stable_sort(records.begin(), records.end(), [](const TraceRecord &x, const TraceRecord &y) { return x.ns < y.ns; });
+	// Written under another name first: whoever fetches it never sees half a file.
+	const std::string whole = path, partial = whole + ".part";
+	FILE *file = fopen(partial.c_str(), "wb");
+	if (!file) {
+		gxvkLog("trace: cannot write %s", partial.c_str());
+		return 0;
+	}
+	fputs("# gxvk trace v1\n", file);
+	fputs("# 1=WAKE 2=BEGUN 3=EYES_SENT 4=END 5=EYES_DONE 6=PRESENT_IN 7=PRESENT_ON 8=GAME_DONE 9=PUBLISH 10=ORDER 11=WIDE "
+	      "12=BOUNDARY 13=DROPS 14=BENCH; thread 0=game 1=display 2=other; ns: steady clock\n",
+	      file);
+	for (const TraceRecord &r : records)
+		fprintf(file, "%lld,%u,%u,%lld,%lld,%lld\n", (long long)r.ns, r.kind, r.thread, (long long)r.a, (long long)r.b, (long long)r.c);
+	const bool ok = fclose(file) == 0;
+	remove(whole.c_str());
+	if (!ok || rename(partial.c_str(), whole.c_str()) != 0) {
+		gxvkLog("trace: cannot write %s", whole.c_str());
+		return 0;
+	}
+	return (int)records.size();
+}
+
+extern "C" int gxvk_TraceOn(void)
+{
+	GXVkPipeline *host = gxvkHost();
+	return host && host->traceOn() ? 1 : 0;
+}
+extern "C" void gxvk_Trace(unsigned kind, long long a, long long b, long long c)
+{
+	GXVkPipeline *host = gxvkHost();
+	if (host) host->trace(kind & 0xFFFFu, kind >> 16 > 2 ? 2u : kind >> 16, a, b, c);
+}
+extern "C" void gxvk_TraceEyesDone(long long waitedMicros)
+{
+	if (GXVkPipeline *host = gxvkHost()) host->traceEyesDone(waitedMicros);
+}
+extern "C" int gxvk_TraceDump(const char *path)
+{
+	GXVkPipeline *host = gxvkHost();
+	return host ? host->traceDump(path) : 0;
 }
 
 // ---- C entry points (gxvk_host.h) ------------------------------------------
@@ -1087,7 +1202,7 @@ void GXVkPipeline::displayAfterFrame()
 			open = gxvkNanos() - m_lastComposite <= gateWindow();
 			if (!m_parked.empty() && (ended || open)) {
 				const size_t before = m_parked.size();
-				displayFlushParked(false);
+				displayFlushParked(false, 1, 1);
 				sent = m_parked.size() != before;
 			}
 		}
