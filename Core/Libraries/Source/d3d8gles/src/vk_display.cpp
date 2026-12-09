@@ -67,8 +67,7 @@ static int64_t gxvkNanos()
 // took 13 ms of GPU, none where they took 10. With it 11 ms, build 41: 280 to
 // 315 eyes in 360 found them in the lighter match, its frames 9 ms of GPU, and
 // rule 3 was never given up; which is why the window under rule 3 is the wide
-// one only while the game's side waits for the GPU at its frame boundaries,
-// gxvkWindowChoice.)
+// one only while the game's side waits for the GPU, gxvkWindowChoice.)
 //
 // hold is two counts to begin with. (Every change costs the runtime a moment
 // to follow, and a game that is behind does not keep up for two seconds by
@@ -100,17 +99,19 @@ static bool gxvkOrderChoice(bool isLong, unsigned eyes, unsigned presents, unsig
 // The window after the eyes under rule 3 (debug.gxvk.gatewide, vk_pipeline.cpp
 // above m_gateWindowLong): from one count of frames of eyes, whether it is to
 // be the wide one from here on. elapsed: how long the count took; waited: how
-// much of that the game's thread spent at its frame boundaries waiting for
-// the GPU to finish an older generation (nextGeneration, m_boundaryWaitNs).
-// Wide while that was at least a fifth of the time. Measured behind the
-// fifth: in the heavy match, a game held up by its CPU, 0.4 ms a frame at 46
-// frames a second, 2% of the time (flights 2). That a game held up by the GPU
-// waits there for most of a frame is expected, not yet measured; D5 shows the
-// figure (waited=). Taken every count whatever the rule, so that it is right
-// when rule 3 is taken.
+// much of that the game's thread spent blocked on the GPU's fences, at its
+// frame boundaries or elsewhere (finish, m_gpuWait). Wide while that was at
+// least a fifth of the time. Measured behind the fifth: in the heavy match, a
+// game held up by its CPU, 0.4 ms a frame at 46 frames a second, 2% of the
+// time (flights 2; then measured with the wait for a parked submission to
+// reach the queue in it, which is no longer counted). That a game held up by
+// the GPU waits there for most of a frame is expected, not yet measured; D5
+// shows the figure (waited=). Taken every count whatever the rule, so that it
+// is right when rule 3 is taken. (waited * 5 >= elapsed, put so that it
+// cannot overflow.)
 static bool gxvkWindowChoice(int64_t elapsedNs, int64_t waitedNs)
 {
-	return elapsedNs > 0 && waitedNs * 5 >= elapsedNs;
+	return elapsedNs > 0 && waitedNs >= elapsedNs / 5 + (elapsedNs % 5 ? 1 : 0);
 }
 
 // The blits of the next warm command buffer (debug.gxvk.warm), from those of
@@ -945,9 +946,12 @@ bool GXVkPipeline::displaySubmit()
 			                        frame.publication ? (int64_t)frame.publication->serial : -1);
 		if (counted) {
 			if (!m_orderSince) {
-				// The first count begins: what the game's thread waited before it is not the count's.
+				// A count begins, the first or the first after a rest: what the
+				// game's thread waited before it, and the Presents it handed over,
+				// are not the count's.
 				m_orderSince = m_lastComposite;
-				m_boundaryWaitAllNs += m_boundaryWaitNs.exchange(0);
+				m_gpuWaitAllNs += gpuWaitTake(m_lastComposite);
+				m_orderPresents = 0;
 			}
 			m_orderEyes++;
 			if (busy) {
@@ -955,13 +959,16 @@ bool GXVkPipeline::displaySubmit()
 				m_orderBusyAll++;
 			}
 			if (m_orderEyes >= 72) {
-				const int64_t waited = m_boundaryWaitNs.exchange(0);
-				m_boundaryWaitAllNs += waited;
-				// With one generation in flight the wait at a boundary is for the
-				// frame before, which the gate may still be holding back for the
-				// eyes (heavy match, build 39: 0.9 ms a frame against 0.4 with two
-				// in flight): the gate's own doing would count as the GPU's. Never
-				// wide.
+				// What the game's thread waited in this count, a wait still running
+				// up to now (the rest of it goes to the next count).
+				const int64_t waited = gpuWaitTake(m_lastComposite);
+				m_gpuWaitAllNs += waited;
+				// With one generation in flight a boundary waits for the generation
+				// that ended at the boundary before (none at the first, or after
+				// everything was waited for), which the gate may have held back for
+				// the eyes until moments before (heavy match, build 39: 0.9 ms a
+				// frame against 0.4 with two in flight): the gate's own doing would
+				// count as the GPU's. Never wide.
 				const bool wideBefore = m_gateWide;
 				m_gateWide = m_flightDepth >= 2 && gxvkWindowChoice(m_lastComposite - m_orderSince, waited);
 				if (m_gateWide != wideBefore) trace(GXVK_TRACE_WIDE, 1, m_gateWide ? 1 : 0, waited, m_lastComposite - m_orderSince);
@@ -1197,6 +1204,13 @@ void GXVkPipeline::displayRest()
 	if (d.open) displaySubmit();
 	displayIdle(); // no frame's end will come for what waits
 	displayCollect(true);
+	{
+		// The count running is dropped: its time would take in the rest. The
+		// next frame of eyes begins a new one (displaySubmit).
+		std::lock_guard<std::mutex> hold(m_gate);
+		m_orderSince = 0;
+		m_orderEyes = m_orderPresents = m_orderBusy = 0;
+	}
 	if (d.submitted != d.reported) {
 		unsigned held = 0, direct = 0, forced = 0;
 		{
@@ -1459,9 +1473,10 @@ void GXVkPipeline::displayAfterFrame()
 // rule 4 has changed its choice, for how many counts of keeping up it holds
 // rule 3 now, how many of the game's pictures went back untaken for want of
 // room (displayPublish), whether the wide window after the eyes holds now
-// (rule 3 and debug.gxvk.gatewide), and how many whole milliseconds the
-// game's thread has waited for the GPU at its frame boundaries since the
-// start (m_boundaryWaitNs, nextGeneration). Then the warm work's: how often
+// (rule 3 and debug.gxvk.gatewide, as decided: gateWideNow), and how many
+// whole milliseconds the game's thread has been blocked on the GPU's fences
+// since the start (m_gpuWait, finish; a wait still running only up to the
+// last count's end). Then the warm work's: how often
 // it went onto the queue, how many microseconds of it were measured on the
 // GPU (both since the start), and how many blits the last one had (the
 // display thread's own counts: it is the only caller); and how many of the
@@ -1477,9 +1492,12 @@ void GXVkPipeline::displayGateStats(unsigned *out)
 		out[10] = m_pubDropped;
 	}
 	std::lock_guard<std::mutex> hold(m_gate);
-	out[11] = gateBehind() && gateWindow() == m_gateWindowLong ? 1 : 0;
-	// With what the count running now has not taken yet.
-	out[12] = (unsigned)((m_boundaryWaitAllNs + m_boundaryWaitNs.load()) / 1000000);
+	out[11] = gateWideNow() ? 1 : 0;
+	{
+		// With what the count running now has not taken yet.
+		std::lock_guard<std::mutex> waits(m_gpuWaitLock);
+		out[12] = (unsigned)((m_gpuWaitAllNs + m_gpuWait.waited) / 1000000);
+	}
 	out[6] = m_gateOne < 2 ? (unsigned)(m_gateOne > 0 ? 1 : 0) : gateBehind() ? 3u : 2u;
 	out[7] = m_orderBusyAll;
 	out[8] = m_orderChanges;
@@ -1552,7 +1570,24 @@ extern "C" int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents
 }
 extern "C" int gxvk_TestWindowChoice(long long elapsedMicros, long long waitedMicros)
 {
-	return gxvkWindowChoice((int64_t)elapsedMicros * 1000, (int64_t)waitedMicros * 1000) ? 1 : 0;
+	// Microseconds to nanoseconds, held where that cannot overflow.
+	const auto nanos = [](long long micros) {
+		const int64_t most = INT64_MAX / 1000;
+		return (int64_t)std::max<long long>(-most, std::min<long long>(most, micros)) * 1000;
+	};
+	return gxvkWindowChoice(nanos(elapsedMicros), nanos(waitedMicros)) ? 1 : 0;
+}
+extern "C" int gxvk_TestWaitClock(const long long *steps, int count, long long *taken)
+{
+	GXVkWaitClock clock;
+	int takes = 0;
+	for (int i = 0; i < count; i++) {
+		const int64_t now = (int64_t)steps[2 * i + 1] * 1000;
+		if (steps[2 * i] == 0) clock.begin(now);
+		else if (steps[2 * i] == 1) clock.end(now);
+		else taken[takes++] = (long long)(clock.take(now) / 1000);
+	}
+	return takes;
 }
 extern "C" void gxvk_DisplayIdle(void)
 {

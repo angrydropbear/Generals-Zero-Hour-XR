@@ -2911,13 +2911,36 @@ static void caseDisplay(IDirect3DDevice8 *dev)
 		check(gxvk_TestOrderChoice(0, 72, 45, 30, s) == 1 && s[1] == 2, "%s: behind again after 130 quiet counts: held for two", n);
 	}
 	// The window after the eyes under rule 3 (debug.gxvk.gatewide 2): wide only
-	// while the game's thread waits for the GPU at its frame boundaries.
+	// while the game's thread waits for the GPU.
 	{
 		check(gxvk_TestWindowChoice(0, 0) == 0, "%s: a count that took no time: the window is not the wide one", n);
 		check(gxvk_TestWindowChoice(1000000, 500000) == 1, "%s: a game waiting for the GPU half the time: the wide window", n);
 		check(gxvk_TestWindowChoice(1000000, 18000) == 0, "%s: a game held up by its CPU (2%% of the time waiting, the heavy match): not the wide window", n);
 		check(gxvk_TestWindowChoice(1000000, 0) == 0, "%s: a game that never waits: not the wide window", n);
 		check(gxvk_TestWindowChoice(1000000, 200000) == 1 && gxvk_TestWindowChoice(1000000, 199999) == 0, "%s: the limit is a fifth of the time", n);
+		// Times far beyond any count: nothing overflows on the way.
+		check(gxvk_TestWindowChoice(9000000000000000LL, 2000000000000000LL) == 1 && gxvk_TestWindowChoice(9000000000000000LL, 1799999999999999LL) == 0,
+		      "%s: times whose five-fold is beyond the largest number: still a fifth of the time and more", n);
+		check(gxvk_TestWindowChoice(INT64_MAX, INT64_MAX) == 1 && gxvk_TestWindowChoice(INT64_MAX, 0) == 0 && gxvk_TestWindowChoice(INT64_MIN, INT64_MAX) == 0,
+		      "%s: the largest times there are", n);
+	}
+	// The game's thread's waits for the GPU as each count takes them: a wait
+	// still running when a count ends is split there.
+	{
+		long long taken[4] = {};
+		const long long within[] = {0, 100000, 1, 150000, 0, 300000, 1, 310000, 2, 1000000, 2, 2000000};
+		check(gxvk_TestWaitClock(within, 6, taken) == 2 && taken[0] == 60000 && taken[1] == 0,
+		      "%s: waits that ended within a count are its own (%lld us, then %lld)", n, taken[0], taken[1]);
+		// A wait of 250 ms that began 220 ms before a count's end.
+		const long long across[] = {0, 780000, 2, 1000000, 1, 1030000, 2, 2000000};
+		check(gxvk_TestWaitClock(across, 4, taken) == 2 && taken[0] == 220000 && taken[1] == 30000,
+		      "%s: a wait across a count's end: 220 ms to the count before, 30 ms to the one after (%lld, %lld)", n, taken[0], taken[1]);
+		const long long through[] = {0, 500000, 2, 1000000, 2, 2000000, 1, 2100000, 2, 3000000};
+		check(gxvk_TestWaitClock(through, 5, taken) == 3 && taken[0] == 500000 && taken[1] == 1000000 && taken[2] == 100000,
+		      "%s: a wait through a whole count is all of that count's time (%lld, %lld, %lld)", n, taken[0], taken[1], taken[2]);
+		const long long later[] = {0, 1000100, 2, 1000000, 1, 1000300, 2, 2000000};
+		check(gxvk_TestWaitClock(later, 4, taken) == 2 && taken[0] == 0 && taken[1] == 200,
+		      "%s: a wait begun after the count's end is the next count's (%lld, %lld)", n, taken[0], taken[1]);
 	}
 	// One frame on a thread of its own, which then rests.
 	const auto show = [&](const float *reaim, unsigned *serial) {

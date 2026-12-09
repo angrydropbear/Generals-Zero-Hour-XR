@@ -241,6 +241,36 @@ struct GXVkOrder {
 	unsigned calm = 0, hold = 2, quiet = 1000;
 };
 
+// The game's thread's waits for the GPU's fences in display mode, as each
+// count of frames of eyes takes them (vk_display.cpp, gxvkWindowChoice; times
+// in ns, steady clock). A wait still running when a count ends is split there:
+// what went before goes to that count, the rest to the next.
+struct GXVkWaitClock {
+	bool running = false;
+	int64_t since = 0;  // the running wait, from when it is not taken yet
+	int64_t waited = 0; // finished waits, and parts of the running one, not taken yet
+	void begin(int64_t now)
+	{
+		running = true;
+		since = now;
+	}
+	void end(int64_t now)
+	{
+		if (running && now > since) waited += now - since;
+		running = false;
+	}
+	int64_t take(int64_t now)
+	{
+		if (running && now > since) {
+			waited += now - since;
+			since = now;
+		}
+		const int64_t taken = waited;
+		waited = 0;
+		return taken;
+	}
+};
+
 // Whether a draw with the device's blend state only multiplies what is in the
 // picture already (cloud shadows on the terrain, the second pass of a road):
 // its own colour is taken times nothing, or times the picture's. Where the
@@ -1713,30 +1743,38 @@ private:
 	// The rule now (debug.gxvk.gatewide, m_gateWideMode): it is the window
 	// under rule 3 only while the game's thread waits for the GPU, which is
 	// taken from the last count of 72 frames of eyes: the thread spent at least
-	// a fifth of the count's time at its frame boundaries waiting for an older
-	// generation to finish (m_boundaryWaitNs, gxvkWindowChoice); and never with
-	// one generation in flight (m_flightDepth 1), where the wait may be for a
-	// frame the gate itself still holds back for the eyes.
+	// a fifth of the count's time blocked on the GPU's fences (finish: at its
+	// frame boundaries, and wherever else it waits for the GPU; m_gpuWait,
+	// gxvkWindowChoice); and never with one generation in flight (m_flightDepth
+	// 1), where a boundary waits for the generation that ended at the boundary
+	// before, which the gate itself may have held back for the eyes until
+	// moments before.
 	// 0: never, the window is m_gateWindow. 1: always (as build 41). 2 (as it
 	// is unless set): while m_gateWide.
 	int64_t m_gateWindowLong = 11000000;
 	int m_gateWideMode = 2;
 	bool m_gateWide = false; // the last count found the game's thread waiting for the GPU
 	bool gateBehind() const { return m_gateOne == 3 || (m_gateOne >= 4 && m_gateLong); }
-	int64_t gateWindow() const
-	{
-		return gateBehind() && m_gateWindow > 0 && (m_gateWideMode == 1 || (m_gateWideMode == 2 && m_gateWide)) ? m_gateWindowLong : m_gateWindow;
-	}
+	// Whether the window now is the wide one (as the rules above decide it).
+	bool gateWideNow() const { return gateBehind() && m_gateWindow > 0 && (m_gateWideMode == 1 || (m_gateWideMode == 2 && m_gateWide)); }
+	int64_t gateWindow() const { return gateWideNow() ? m_gateWindowLong : m_gateWindow; }
 	// What rule 4 goes by, counted over 72 frames of eyes at a time: the game's
 	// Presents, and the eyes that found commands of the game's unfinished. And
 	// what the window under rule 3 goes by: when the count began (steady
-	// clock, ns; 0 before the first), and the game's thread's waits at its
-	// frame boundaries, added by that thread without a lock (nextGeneration)
-	// and taken by the count, then kept in m_boundaryWaitAllNs (m_gate held).
+	// clock, ns; 0 before the first and after the display thread rests), and
+	// the game's thread's waits for the GPU's fences, clocked by that thread
+	// (finish) and taken by the count (both with m_gpuWaitLock held), then
+	// kept in m_gpuWaitAllNs (m_gate held).
 	unsigned m_orderEyes = 0, m_orderPresents = 0, m_orderBusy = 0;
 	int64_t m_orderSince = 0;
-	std::atomic<int64_t> m_boundaryWaitNs{0};
-	int64_t m_boundaryWaitAllNs = 0;
+	std::mutex m_gpuWaitLock; // taken after m_gate, never before it
+	GXVkWaitClock m_gpuWait;
+	int64_t m_gpuWaitAllNs = 0;
+	int64_t gpuWaitTake(int64_t now)
+	{
+		std::lock_guard<std::mutex> hold(m_gpuWaitLock);
+		return m_gpuWait.take(now);
+	}
 	GXVkOrder m_order;
 	unsigned m_pubDropped = 0; // publications that went back untaken for want of room (m_published is held)
 	unsigned m_orderBusyAll = 0, m_orderChanges = 0;
@@ -2155,7 +2193,7 @@ bool GXVkPipeline::createDevice()
 	if (m_present && m_gateOne >= 3 && m_gateWindow > 0)
 		gxvkLog("debug.gxvk.gatelong %d, debug.gxvk.gatewide %d: right behind the eyes the window is %d us %s",
 		        (int)(m_gateWindowLong / 1000), m_gateWideMode, (int)(m_gateWindowLong / 1000),
-		        m_gateWideMode == 1 ? "always" : m_gateWideMode == 2 ? "while the game's thread waits for the GPU at its frame boundaries, otherwise as above" : "never, it is as above");
+		        m_gateWideMode == 1 ? "always" : m_gateWideMode == 2 ? "while the game's thread waits for the GPU, otherwise as above" : "never, it is as above");
 	if (m_present) {
 		m_warm = std::min(12000, std::max(0, gxvkSetting("debug.gxvk.warm", "GXVK_WARM")));
 		m_warmAfter = std::min(72, std::max(1, gxvkSetting("debug.gxvk.warmafter", "GXVK_WARMAFTER", 2)));
@@ -2545,7 +2583,13 @@ bool GXVkPipeline::submit()
 }
 
 // Blocks until the GPU has finished these submissions and takes back their
-// command buffers and fences.
+// command buffers and fences. In display mode the time spent blocked on their
+// fences alone (not the wait for one to reach the queue, nor what comes
+// after) is clocked in m_gpuWait: what the window after the eyes under rule 3
+// goes by. Every wait of the game's thread for the GPU comes through here: at
+// a frame boundary (nextGeneration), and in waitForGpu (submitAndWait, a full
+// streaming buffer, too much in flight).
+static int64_t gxvkNanos(); // vk_display.cpp
 bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 {
 	if (submissions.empty()) return true;
@@ -2554,6 +2598,10 @@ bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 	const auto began = std::chrono::steady_clock::now();
 	std::vector<VkFence> fences;
 	for (const Submission &sent : submissions) fences.push_back(sent.fence);
+	if (m_present) {
+		std::lock_guard<std::mutex> hold(m_gpuWaitLock);
+		m_gpuWait.begin(gxvkNanos());
+	}
 	// A wait that runs out is taken again: giving the buffers back while the
 	// GPU may still run them is worse than a long pause. After half a minute
 	// the device is taken for lost and everything goes on as it can.
@@ -2562,6 +2610,10 @@ bool GXVkPipeline::finish(std::vector<Submission> &submissions)
 		waited = vkWaitForFences(m_device, (uint32_t)fences.size(), fences.data(), VK_TRUE, 5000000000ull);
 		if (waited == VK_TIMEOUT)
 			gxvkLog("the GPU has not finished %u submissions after %d seconds", (unsigned)fences.size(), (tries + 1) * 5);
+	}
+	if (m_present) {
+		std::lock_guard<std::mutex> hold(m_gpuWaitLock);
+		m_gpuWait.end(gxvkNanos());
 	}
 	const bool done = gxvkOk(waited, "vkWaitForFences");
 	if (m_present) displayForget(fences); // the display thread asks after none of them from here on
@@ -2658,21 +2710,18 @@ bool GXVkPipeline::waitForGpu()
 // the oldest before it is waited for if there is no room for one more (it has
 // nearly always finished), which frees the part of the streaming buffer the
 // new generation will fill. Nothing may be recorded and not yet handed over
-// when this is called. In display mode the time the wait takes is added to
-// m_boundaryWaitNs: what the window after the eyes under rule 3 goes by. A
-// wait of more than a millisecond is traced (BOUNDARY).
-static int64_t gxvkNanos(); // vk_display.cpp
+// when this is called. (In display mode finish clocks the wait for the window
+// after the eyes under rule 3.) A wait of more than a millisecond is traced
+// (BOUNDARY), all of it.
 void GXVkPipeline::nextGeneration()
 {
 	m_settleDue = false;
 	m_hostEyesInFlight = 0;
 	if (m_flights.size() >= m_flightDepth) {
-		const bool timed = m_present || m_trace;
-		const int64_t began = timed ? gxvkNanos() : 0;
+		const int64_t began = m_trace ? gxvkNanos() : 0;
 		while (m_flights.size() >= m_flightDepth) finishOldest();
-		if (timed) {
+		if (m_trace) {
 			const int64_t waited = gxvkNanos() - began;
-			if (m_present) m_boundaryWaitNs.fetch_add(waited);
 			if (waited > 1000000) trace(GXVK_TRACE_BOUNDARY, 0, waited);
 		}
 	}

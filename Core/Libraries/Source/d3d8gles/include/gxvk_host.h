@@ -173,9 +173,16 @@ void gxvk_DisplayGateStats(unsigned *out);
 int gxvk_TestOrderChoice(int isLong, unsigned eyes, unsigned presents, unsigned busy, unsigned *state);
 // The rig: whether the window after the eyes under rule 3 is the wide one,
 // from one count (vk_display.cpp, gxvkWindowChoice): how long the count took,
-// and how much of that the game's thread waited for the GPU at its frame
-// boundaries, both in microseconds.
+// and how much of that the game's thread was blocked on the GPU's fences, both
+// in microseconds (any values: those too large for nanoseconds are held at the
+// largest that fit).
 int gxvk_TestWindowChoice(long long elapsedMicros, long long waitedMicros);
+// The rig: the game's thread's waits for the GPU as the counts take them
+// (vk_pipeline.cpp, GXVkWaitClock). `count` steps, each two numbers: what
+// happens (0: a wait begins, 1: it ends, 2: a count ends and takes what was
+// waited) and when, in microseconds. What each count took is written to
+// `taken`, in order; returns how many counts took.
+int gxvk_TestWaitClock(const long long *steps, int count, long long *taken);
 // The rig: the warm work's counts (debug.gxvk.warm), ten of them: handed
 // over, microseconds measured on the GPU in all, blits of the last one, frames
 // of eyes since the game's last Present went onto the queue, warm work handed

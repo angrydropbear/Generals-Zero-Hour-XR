@@ -367,10 +367,15 @@ static void xrDisplayLoop(XrHello &x) {
 			// pictures of the game's that went back without the display thread
 			// having had the chance to take them, since the start. wide: whether
 			// the wide window after the eyes holds now (rule 3 and
-			// debug.gxvk.gatewide); waited: how long the game's thread waited for
-			// the GPU at its frame boundaries since the last report (the wide
-			// window goes by the same wait over the last 72 frames of eyes: a
-			// fifth of that time or more). warm (debug.gxvk.warm): how often warm
+			// debug.gxvk.gatewide), as decided at the end of the last count of
+			// 72 frames of eyes (about a second): wide if the game's thread was
+			// blocked on the GPU's fences for a fifth of that count's time or
+			// more. waited: how long the game's thread was blocked on the GPU's
+			// fences over the whole time since the last report (five seconds; a
+			// wait still running is in it up to the last count's end); not the
+			// count's, so wide=1 may come
+			// with less than a fifth of the report's time, and wide=0 with more.
+			// warm (debug.gxvk.warm): how often warm
 			// work went behind the eyes since the last report, how long it took
 			// on the GPU on average in microseconds, the blits the last had, and
 			// how many of the game's Presents waited for it to finish.
