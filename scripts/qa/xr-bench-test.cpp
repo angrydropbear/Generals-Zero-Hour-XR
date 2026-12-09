@@ -1,5 +1,6 @@
 // GeneralsX @test Hands 03/12/2026 Unattended benchmark: property parsing, the
-// phase machine, the busiest-spot search, the fixed seat and window statistics.
+// phase machine, the moving view, the busiest-spot search, the fixed seat and
+// window statistics.
 // Build: c++ -std=c++17 -I GeneralsMD/Code/Main -I <openxr include> scripts/qa/xr-bench-test.cpp
 #include "XrBench.h"
 #include <map>
@@ -89,6 +90,39 @@ int main() {
 		XrBenchState slow;slow.phase=XrBenchPhase::Settle;XrBenchInput paced;paced.inReplay=true;paced.frame=850;
 		for(int i=0;i<3*XrBenchState::kStall && !slow.finished();++i) {if(i%3==0) ++paced.frame;xrBenchStep(slow,cfg,paced);}
 		check(slow.phase==XrBenchPhase::Done,"slow ticking is not a stall");
+	}
+
+	// ---- Sweep (GeneralsX @feature Vulkan 09/12/2026): the moving view. ----
+	{
+		props["debug.gxbench.sweep"]="20";props["debug.gxbench.replay"]="bench-01.rep";
+		check(xrBenchRead(get).sweep==20,"sweep read");
+		props.erase("debug.gxbench.sweep");
+		check(xrBenchRead(get).sweep==0,"no sweep by default");
+		XrBenchConfig w=cfg;w.zoom=0;w.sweep=20; // 600 logic frames: five stops of 120, a 12-frame flick each
+		check(!xrBenchSweeping(cfg,XrBenchPhase::Measure) && !xrBenchSweeping(w,XrBenchPhase::Forward) &&
+			xrBenchSweeping(w,XrBenchPhase::Settle) && xrBenchSweeping(w,XrBenchPhase::Measure),"only while settling and measuring");
+		const long long start=w.from-XrBenchState::kSettle;
+		auto v=xrBenchSweep(w,start+12);
+		check(near(v.x,.5f) && near(v.y,.5f) && near(v.zoom,3),"first stop: the centre, zoomed out to 3 when no zoom is held");
+		v=xrBenchSweep(w,start+120+12);
+		check(near(v.x,.25f) && near(v.y,.25f) && near(v.zoom,1),"second stop: a quarter, zoomed in");
+		v=xrBenchSweep(w,start+120+6);
+		check(v.x>.25f && v.x<.5f && v.zoom>1 && v.zoom<3,"halfway through the flick");
+		v=xrBenchSweep(w,start+120+11);
+		check(near(v.x,.25f,.01) && near(v.zoom,1,.05),"the flick is nearly over by its last frame");
+		const auto again=xrBenchSweep(w,start+120+6+600*7);
+		check(near(again.x,xrBenchSweep(w,start+120+6).x) && near(again.zoom,xrBenchSweep(w,start+120+6).zoom),"repeats every cycle");
+		const auto before=xrBenchSweep(w,start-600+140);
+		check(near(before.x,.25f) && near(before.zoom,1),"frames before settle wrap round");
+		w.zoom=2;check(near(xrBenchSweep(w,start+12).zoom,2),"zoomed out to the held zoom");
+		float lo=9,hi=0;
+		for(long long f=start;f<start+600;++f) {const auto p=xrBenchSweep(w,f);lo=std::min(lo,p.zoom);hi=std::max(hi,p.zoom);
+			check(p.x>=.25f-1e-5f && p.x<=.75f+1e-5f && p.y>=.25f-1e-5f && p.y<=.75f+1e-5f,"stays on the playable area");}
+		check(near(lo,1) && near(hi,2),"zoom swings between 1 and the held zoom");
+		w.sweep=1;double stop=0,flick=0;xrBenchSweepTiming(w,stop,flick);
+		check(near(stop,6) && near(flick,1.5),"a short cycle shortens the flick");
+		char line[200];xrBenchSweepDescribe(w,line,sizeof(line));check(strstr(line,"cycle=1.0s")!=nullptr,"log line");
+		w.sweep=0;xrBenchSweepDescribe(w,line,sizeof(line));check(!line[0],"no line without a sweep");
 	}
 
 	// ---- Busiest spot. ----

@@ -11,6 +11,8 @@
 //   debug.gxbench.from     first logic frame of the measured window
 //   debug.gxbench.frames   length of the window in logic frames
 //   debug.gxbench.look     1 (default) = centre the board on the busiest spot
+//   debug.gxbench.sweep    seconds per cycle of a moving view (0, the default,
+//                          holds one view; see xrBenchSweep)
 //
 // Everything here is pure and host-testable (scripts/qa/xr-bench-test.cpp).
 // Nothing runs unless the replay property is set, and nothing is saved.
@@ -30,6 +32,7 @@ struct XrBenchConfig {
 	int tier=-1;    // -1 = leave the saved tier
 	int from=0,frames=0;
 	int look=1;
+	float sweep=0;  // seconds per cycle of the moving view; 0 = hold one view
 	bool active() const {return replay[0]!=0;}
 };
 
@@ -64,6 +67,7 @@ template<class Get> XrBenchConfig xrBenchRead(Get get) {
 	c.from=int(number("debug.gxbench.from",0,0,2000000));
 	c.frames=int(number("debug.gxbench.frames",0,0,200000));
 	c.look=int(number("debug.gxbench.look",1,0,1));
+	c.sweep=float(number("debug.gxbench.sweep",0,0,600));
 	return c;
 }
 
@@ -136,6 +140,56 @@ inline XrBenchAction xrBenchStep(XrBenchState &s,const XrBenchConfig &c,const Xr
 	default: break;
 	}
 	return action;
+}
+
+// GeneralsX @feature Vulkan 09/12/2026 The sweep (debug.gxbench.sweep): the
+// view moves the way a player moves it, so the GPU load jumps as it does in
+// play rather than holding steady. A cycle has five stops: the centre of the
+// playable area, then the middle of each quarter in turn, corner to opposite
+// corner. The stops are zoomed alternately out (the held zoom, 3 when none is
+// set) and in (1). Getting to a stop is a quick flick (0.4 s, less on short
+// cycles); the rest of the stop's time is a hold. The view follows the logic
+// frame, counted from the start of settle, and not the clock, so the same
+// frame of the replay always sees the same view.
+struct XrBenchView {float x=.5f,y=.5f,zoom=1;}; // x, y: 0..1 across the playable area
+constexpr int kXrBenchSweepStops=5;
+constexpr double kXrBenchLogicRate=30;   // logic frames a second (LOGICFRAMES_PER_SECOND)
+constexpr double kXrBenchFlick=.4*kXrBenchLogicRate;
+inline bool xrBenchSweeping(const XrBenchConfig &c,XrBenchPhase phase) {
+	return c.active() && c.sweep>0 && (phase==XrBenchPhase::Settle || phase==XrBenchPhase::Measure || phase==XrBenchPhase::Done);
+}
+// Logic frames a stop lasts and the flick at its start takes.
+inline void xrBenchSweepTiming(const XrBenchConfig &c,double &stopFrames,double &flickFrames) {
+	stopFrames=std::max(1.0,c.sweep*kXrBenchLogicRate/kXrBenchSweepStops);
+	flickFrames=std::min(kXrBenchFlick,stopFrames*.25);
+}
+inline float xrBenchSweepOut(const XrBenchConfig &c) {return c.zoom>0 ? c.zoom:3;}
+inline XrBenchView xrBenchSweep(const XrBenchConfig &c,long long frame) {
+	struct Stop {float x,y;bool out;}; // out: zoomed out
+	static constexpr Stop stops[kXrBenchSweepStops]={
+		{.5f,.5f,true},{.25f,.25f,false},{.75f,.75f,true},{.25f,.75f,false},{.75f,.25f,true}};
+	double stop=0,flick=0;xrBenchSweepTiming(c,stop,flick);
+	const double cycle=stop*kXrBenchSweepStops;
+	double t=fmod(double(frame-((long long)c.from-XrBenchState::kSettle)),cycle);
+	if(t<0) t+=cycle; // a frame before settle wraps round like any other
+	const int at=std::min(int(t/stop),kXrBenchSweepStops-1);
+	double a=std::min(1.0,(t-at*stop)/flick);
+	a=a*a*(3-2*a); // eased: slow to start and to stop, fastest in between
+	const Stop &from=stops[(at+kXrBenchSweepStops-1)%kXrBenchSweepStops],&to=stops[at];
+	const float out=xrBenchSweepOut(c),fromZoom=from.out ? out:1,toZoom=to.out ? out:1;
+	XrBenchView view;
+	view.x=float(from.x+(to.x-from.x)*a);view.y=float(from.y+(to.y-from.y)*a);
+	view.zoom=float(fromZoom+(toZoom-fromZoom)*a);
+	return view;
+}
+// One line for the log about the sweep ("" when there is none).
+inline void xrBenchSweepDescribe(const XrBenchConfig &c,char *out,size_t size) {
+	if(!out || !size) return;
+	out[0]=0;
+	if(c.sweep<=0) return;
+	double stop=0,flick=0;xrBenchSweepTiming(c,stop,flick);
+	snprintf(out,size,"cycle=%.1fs stops=%d (centre, then the middle of each quarter) zoom=%.2f..1 flick=%.2fs hold=%.2fs counted from lf=%d",
+		c.sweep,kXrBenchSweepStops,xrBenchSweepOut(c),flick/kXrBenchLogicRate,(stop-flick)/kXrBenchLogicRate,c.from-XrBenchState::kSettle);
 }
 
 // The busiest spot: the point with the most neighbours within `radius`.

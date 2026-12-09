@@ -472,11 +472,12 @@ static XrBenchConfig s_benchConfig;
 static XrBenchState s_bench;
 static char s_benchScene[200]="";
 static bool s_benchHeld=false;
+static bool s_benchSweepLocked=false;
 unsigned XrGameBoot_LogicFrame() { return s_booted && TheGameLogic ? TheGameLogic->getFrame() : 0; }
 unsigned long long XrGameBoot_DrawTotal() { return d3d8gles_DrawTotal(); }
 void XrGameBoot_DeferredBinds(unsigned *avoided,unsigned *issued) { d3d8gles_DeferredFramebufferCounts(avoided,issued); }
 void XrGameBoot_BenchConfigure(const XrBenchConfig &config) {
-	s_benchConfig=config;s_bench=XrBenchState{};s_benchScene[0]=0;s_benchHeld=false;
+	s_benchConfig=config;s_bench=XrBenchState{};s_benchScene[0]=0;s_benchHeld=false;s_benchSweepLocked=false;
 }
 XrBenchPhase XrGameBoot_BenchPhase() { return s_bench.phase; }
 const char *XrGameBoot_BenchError() { return s_bench.error; }
@@ -516,6 +517,20 @@ static void xrBenchAim() {
 	snprintf(s_benchScene,sizeof(s_benchScene),"aim=(%.0f,%.0f) near=%d objects=%d height=%.0f",target.x,target.y,
 		neighbours,int(points.size()),TheTacticalView->getHeightAboveGround());
 }
+// GeneralsX @feature Vulkan 09/12/2026 The sweep's pan (XrBench.h): the view
+// goes to this logic frame's point of the playable area through the same
+// camera call a hand dragging the board makes. The host sets the zoom.
+static void xrBenchSweepPan(unsigned frame) {
+	if(!TheTacticalView || !TheTerrainLogic) return;
+	const XrBenchView view=xrBenchSweep(s_benchConfig,frame);
+	Region3D extent;TheTerrainLogic->getExtent(&extent);
+	Coord3D target={extent.lo.x+(extent.hi.x-extent.lo.x)*view.x,extent.lo.y+(extent.hi.y-extent.lo.y)*view.y,0};
+	target.z=TheTerrainLogic->getGroundHeight(target.x,target.y);
+	const bool moved=TheTacticalView->userLookAt(&target);
+	// A script can lock the camera for a while; say so once rather than every frame.
+	if(!moved && !s_benchSweepLocked) GXLOG("B1 sweep: the camera is locked at lf=%u; the view waits for it",frame);
+	s_benchSweepLocked=!moved;
+}
 static void xrBenchBeforeFrame() {
 	if(!s_benchConfig.active() || s_bench.finished() || !TheGameLogic || !TheRecorder || !TheGlobalData) return;
 	XrBenchInput in;
@@ -543,6 +558,7 @@ static void xrBenchBeforeFrame() {
 		else GXLOG("B1 replay %s accepted: %u logic frames (0 = length not written in the file)",s_benchConfig.replay,TheRecorder->getPlaybackFrameCount());
 	}
 	if(action.aim) xrBenchAim();
+	if(xrBenchSweeping(s_benchConfig,s_bench.phase)) xrBenchSweepPan(in.frame);
 	if(action.ticks>0 && TheMessageStream && TheGameClient) {
 		// Fast-forward: extra simulation ticks with no drawing, as the headless
 		// replay simulator runs them, for at most 40 ms per rendered frame.

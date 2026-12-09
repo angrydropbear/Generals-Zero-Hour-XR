@@ -2188,7 +2188,11 @@ static void runLoop(XrHello &x)
 					if(controls.rayHidden) x.rayVisible=false;
 					// GeneralsX @feature Codex 13/09/2026 Locate before rendering:
 					// captured geometry and compositor submission use the SAME eye poses.
-					if(x.bench.zoom>0) x.worldZoom=x.bench.zoom; // The benchmark holds its zoom.
+					// GeneralsX @feature Vulkan 09/12/2026 The benchmark holds its zoom,
+					// or swings it with the sweep (XrBench.h; the engine side pans
+					// the view for the same logic frame).
+					if(xrBenchSweeping(x.bench,XrGameBoot_BenchPhase())) x.worldZoom=xrBenchSweep(x.bench,XrGameBoot_LogicFrame()).zoom;
+					else if(x.bench.zoom>0) x.worldZoom=x.bench.zoom;
 					XrWorldFrame world;world.enabled=x.stereoWorld;world.board=x.surfaces[1];
 					xrStereoExtent(x.viewWidth,x.viewHeight,world.width,world.height,x.layout.resolutionTier);
 					world.coverage=xrMapCoverage(x.worldZoom,x.surfaces[1].width);
@@ -2638,6 +2642,9 @@ Java_com_generalsx_zerohour_XrHelloActivity_runHello(JNIEnv *env, jclass, jobjec
 			XrGameBoot_BenchConfigure(x.bench);
 			XR_LOG("B0 bench replay=%s pose=%d zoom=%.2f tier=%d from=%d frames=%d look=%d",x.bench.replay,x.bench.pose,
 				x.bench.zoom,x.bench.tier,x.bench.from,x.bench.frames,x.bench.look);
+			// GeneralsX @feature Vulkan 09/12/2026 The moving view, when asked for.
+			char sweep[200];xrBenchSweepDescribe(x.bench,sweep,sizeof(sweep));
+			if(sweep[0]) XR_LOG("B0 sweep %s",sweep);
 		}
 		XR_LOG("P20 display: free-standing session geometry; preferences=%s",restored ? "restored/migrated":"defaults");
 		if (x.gameBooted && !buildQuadResources(x)) {
